@@ -1,0 +1,62 @@
+[
+  {
+    "id": "t-01",
+    "title": "Synthetic task 1",
+    "state": "open"
+  },
+  {
+    "id": "t-02",
+    "title": "Synthetic task 2",
+    "state": "open"
+  },
+  {
+    "id": "t-03",
+    "title": "Synthetic task 3",
+    "state": "closed"
+  },
+  {
+    "id": "t-04",
+    "title": "Synthetic task 4",
+    "state": "open"
+  },
+  {
+    "id": "t-05",
+    "title": "Synthetic task 5",
+    "state": "open"
+  },
+  {
+    "id": "t-06",
+    "title": "Synthetic task 6",
+    "state": "closed"
+  },
+  {
+    "id": "t-07",
+    "title": "Synthetic task 7",
+    "state": "open"
+  },
+  {
+    "id": "t-08",
+    "title": "Synthetic task 8",
+    "state": "open"
+  },
+  {
+    "id": "t-09",
+    "title": "Synthetic task 9",
+    "state": "closed"
+  },
+  {
+    "id": "t-10",
+    "title": "Synthetic task 10",
+    "state": "open"
+  },
+  {
+    "id": "t-11",
+    "title": "Synthetic task 11",
+    "state": "open"
+  },
+  {
+    "id": "t-12",
+    "title": "Synthetic task 12",
+    "state": "closed"
+  }
+]

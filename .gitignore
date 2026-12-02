@@ -16,3 +16,9 @@ target/
 dist/
 __pycache__/
 .DS_Store
+*.egg-info/
+.venv/
+*.db
+*.db-wal
+*.db-shm
+build/

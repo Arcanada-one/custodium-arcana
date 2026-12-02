@@ -1,0 +1,421 @@
+"""The governed core behind the three tools: search, describe and execute."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from importlib import resources
+from typing import Any
+
+import jsonschema
+
+from . import PROFILE
+from .catalog import RISK_ORDER, Catalog, now, signature
+from .digest import digest
+from .errors import (
+    ARGUMENTS_REQUIRED, AUTHZ_DENIED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
+    INVALID_REQUEST, NOT_FOUND, OUTCOME_UNKNOWN, PROGRAM_REQUIRED, STALE_CONTRACT, UNAVAILABLE, UPSTREAM_ERROR,
+    CustodiumError, OutcomeUnknown,
+)
+from .ports import Actor, Adapter, CallContext, PolicyPort, SecretsPort
+from .runtime import Limits, RunTrace, run_program
+
+TOKEN_RE = re.compile(r"[a-z0-9]+")
+MODES = ("run", "reuse", "status", "resume", "cancel")
+
+
+def _v1_schema(name: str) -> dict:
+    return json.loads(resources.files("custodium.v1").joinpath(name).read_text())
+
+
+DISCOVERY_V1 = jsonschema.Draft202012Validator(_v1_schema("discovery-result.schema.json"))
+REQUEST_V1 = jsonschema.Draft202012Validator(_v1_schema("capability-request.schema.json"))
+
+
+def _tokens(text: str) -> set[str]:
+    return set(TOKEN_RE.findall(text.lower()))
+
+
+def _validate_args(schema: dict, args: Any, what: str) -> None:
+    v = jsonschema.Draft202012Validator(schema)
+    errors = sorted(v.iter_errors(args), key=lambda e: list(e.path))
+    if not errors:
+        return
+    missing = []
+    for e in errors:
+        if e.validator == "required":
+            m = re.match(r"'([^']+)' is a required property", e.message)
+            if m:
+                missing.append(m.group(1))
+    if missing and len(missing) == len(errors):
+        raise CustodiumError(ARGUMENTS_REQUIRED, f"{what}: required arguments are missing", missing=sorted(missing))
+    raise CustodiumError(INVALID_ARGUMENTS, f"{what}: arguments do not match the declared schema",
+                         errors=[{"path": "/".join(map(str, e.path)), "rule": e.validator} for e in errors[:8]])
+
+
+class Gateway:
+    def __init__(self, catalog: Catalog, policy: PolicyPort, secrets: SecretsPort, adapters: dict[str, Adapter]) -> None:
+        self.catalog = catalog
+        self.policy = policy
+        self.secrets = secrets
+        self.adapters = adapters
+
+    # ================================================================ search
+    def search(self, actor: Actor, query: str, kinds: list[str] | None = None,
+               project_ids: list[str] | None = None, limit: int = 10) -> dict:
+        if not isinstance(query, str) or not query.strip():
+            raise CustodiumError(ARGUMENTS_REQUIRED, "query is required", missing=["query"])
+        kinds = kinds or ["program", "operation"]
+        limit = max(1, min(int(limit), 32))
+        request_id = str(uuid.uuid4())
+        visible = self.policy.visible_projects(actor)
+        if project_ids:
+            visible &= set(project_ids)
+        pool = []
+        if "operation" in kinds:
+            for op in self.catalog.operations(visible):
+                doc = op["doc"]
+                text = " ".join([op["operation_id"], doc.get("title", ""), doc.get("purpose", ""), doc.get("description", ""),
+                                 " ".join(doc.get("tags", [])), " ".join(doc.get("use_cases", [])), op["exec"].get("implements", "")])
+                pool.append({"id": f"{op['project_id']}:{op['operation_id']}", "kind": "operation", "revision": op["version"],
+                             "contract_digest": op["contract_digest"], "project_id": op["project_id"], "title": doc["title"],
+                             "purpose": doc["purpose"], "risk_class": op["exec"]["risk_class"],
+                             "interface": op["exec"].get("implements"), "direct_call": bool(op["exec"].get("direct_call")),
+                             "_text": text})
+        if "program" in kinds:
+            for p in self.catalog.programs():
+                if not self.policy.allows_program(actor, p["program_id"]):
+                    continue
+                projects = self._program_projects(actor, p, visible)
+                if project_ids and not projects:
+                    continue
+                m = p["manifest"]
+                text = " ".join([p["program_id"], m.get("title", ""), m.get("purpose", ""), m.get("description", ""),
+                                 " ".join(m.get("tags", [])), " ".join(m.get("use_cases", [])), " ".join(m["requires"])])
+                pool.append({"id": p["program_id"], "kind": "program", "revision": p["revision"],
+                             "contract_digest": p["contract_digest"], "title": m.get("title", ""), "purpose": m.get("purpose", ""),
+                             "risk_class": m["max_risk_class"], "requires": m["requires"],
+                             "projects": projects, "_text": text})
+        exact = [c for c in pool if c["id"] == query.strip()]
+        if exact:
+            ranked, route = exact, "exact"
+        else:
+            q = _tokens(query)
+            for c in pool:
+                c["_score"] = len(q & _tokens(c["_text"]))
+            ranked = sorted((c for c in pool if c["_score"] > 0), key=lambda c: (-c["_score"], c["kind"] != "program", c["id"]))
+            route = "retrieval" if ranked else "none"
+        ranked = ranked[:limit]
+        programs = [c for c in ranked if c["kind"] == "program"]
+        reasons: list[str] = []
+        if programs:
+            top = programs[0].get("_score")
+            tied = [c for c in programs if c.get("_score") == top]
+            status = "program_match" if len(tied) == 1 or route == "exact" else "ambiguous"
+        elif ranked:
+            status = "method_only"
+            if any(not c["direct_call"] for c in ranked):
+                reasons.append(PROGRAM_REQUIRED)
+        else:
+            status = "no_match"
+        rev = self.catalog.catalog_revision()
+        discovery = {
+            "schema_version": "1", "request_id": request_id, "status": status,
+            "candidates": [{k: c[k] for k in ("id", "kind", "revision", "contract_digest")} for c in ranked],
+            "route": route, "freshness": {"catalog_revision": rev, "index_generation": "lexical-" + rev, "checked_at": now()},
+            "reason_codes": reasons, "continuation_ref": None,
+        }
+        DISCOVERY_V1.validate(discovery)
+        items = [{k: v for k, v in c.items() if not k.startswith("_")} for c in ranked]
+        return {"profile": PROFILE, "discovery": discovery, "items": items}
+
+    def _program_projects(self, actor: Actor, program: dict, visible: set[str]) -> list[str]:
+        """Visible projects with a compatible operation for every interface the program requires."""
+        req = program["manifest"]["requires"]
+        out = []
+        for pid in sorted(visible):
+            if all(self._resolve(pid, iid, program) is not None for iid in req):
+                out.append(pid)
+        return out
+
+    def _resolve(self, pid: str, iid: str, program: dict) -> dict | None:
+        want = program["manifest"]["interface_signatures"][iid]
+        for op in self.catalog.operations([pid]):
+            if op["exec"].get("implements") == iid and digest(signature(op["exec"])) == want:
+                return op
+        return None
+
+    # ================================================================ describe
+    def describe(self, actor: Actor, ref: str, sections: list[str] | None = None) -> dict:
+        if not isinstance(ref, str) or not ref:
+            raise CustodiumError(ARGUMENTS_REQUIRED, "id is required", missing=["id"])
+        sections = sections or ["summary", "input", "output", "effects"]
+        visible = self.policy.visible_projects(actor)
+        if ":" in ref:
+            pid, oid = ref.split(":", 1)
+            op = self.catalog.operation(pid, oid) if pid in visible else None
+            if op is None:
+                raise CustodiumError(NOT_FOUND, "no visible object has this id")
+            ex, doc = op["exec"], op["doc"]
+            out: dict[str, Any] = {"id": ref, "kind": "operation", "revision": op["version"],
+                                   "contract_digest": op["contract_digest"], "doc_digest": op["doc_digest"]}
+            if "summary" in sections:
+                out["summary"] = {"title": doc["title"], "purpose": doc["purpose"], "description": doc.get("description", ""),
+                                  "use_cases": doc.get("use_cases", []), "owner_route": doc.get("owner_route"),
+                                  "interface": ex.get("implements"), "direct_call": bool(ex.get("direct_call"))}
+            if "input" in sections:
+                out["input_schema"] = ex["input_schema"]
+            if "output" in sections:
+                out["output_schema"] = ex["output_schema"]
+            if "effects" in sections:
+                out["effects"] = {"risk_class": ex["risk_class"], "idempotency": ex["idempotency"],
+                                  "data_class": ex.get("data_class", "internal"),
+                                  "allowed_for_caller": self.policy.allows(actor, pid, ex["risk_class"])}
+            if "errors" in sections:
+                out["errors"] = ex.get("errors", [])
+            return {"profile": PROFILE, "object": out}
+        p = self.catalog.program(ref)
+        if p is None or not self.policy.allows_program(actor, ref):
+            raise CustodiumError(NOT_FOUND, "no visible object has this id")
+        m = p["manifest"]
+        out = {"id": ref, "kind": "program", "revision": p["revision"], "contract_digest": p["contract_digest"]}
+        if "summary" in sections:
+            out["summary"] = {"title": m.get("title"), "purpose": m.get("purpose"), "description": m.get("description", ""),
+                              "requires": m["requires"], "projects": self._program_projects(actor, p, visible)}
+        if "input" in sections:
+            out["input_schema"] = m["input_schema"]
+        if "output" in sections:
+            out["output_schema"] = m["output_schema"]
+        if "effects" in sections:
+            out["effects"] = {"max_risk_class": m["max_risk_class"], "limits": m["limits"]}
+        if "source" in sections:
+            out["source"] = p["source"]
+            out["code_digest"] = p["code_digest"]
+        return {"profile": PROFILE, "object": out}
+
+    # ================================================================ execute
+    def execute(self, actor: Actor, req: dict) -> dict:
+        if not isinstance(req, dict):
+            raise CustodiumError(INVALID_REQUEST, "execute takes an object")
+        mode = req.get("mode", "run")
+        if mode not in MODES:
+            raise CustodiumError(INVALID_REQUEST, f"mode must be one of {', '.join(MODES)}")
+        if mode in ("status", "resume", "cancel"):
+            inv_id = req.get("invocation_id")
+            if not inv_id:
+                raise CustodiumError(ARGUMENTS_REQUIRED, "invocation_id is required", missing=["invocation_id"])
+            inv = self.catalog.ledger_get(inv_id)
+            if inv is None or inv["actor"] != actor.actor_id:
+                raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+            if mode == "status":
+                return self._envelope(inv)
+            if mode == "cancel":
+                if inv["state"] in ("succeeded", "failed", "cancelled"):
+                    return self._envelope(inv)
+                self.catalog.ledger_update(inv_id, state="cancelled", steps=inv["steps"],
+                                           error={"code": "CANCELLED", "message": "cancelled; external effects already applied are not rolled back"})
+                return self._envelope(self.catalog.ledger_get(inv_id))
+            if inv["state"] != "outcome_unknown":
+                return self._envelope(inv)
+            return self._drive(actor, inv)
+        if req.get("capability_request") is not None:
+            return self._direct(actor, req)
+        program_id = req.get("program_id")
+        if not program_id:
+            raise CustodiumError(ARGUMENTS_REQUIRED, "program_id is required", missing=["program_id"])
+        p = self.catalog.program(program_id, req.get("revision"))
+        if p is None or not self.policy.allows_program(actor, program_id):
+            raise CustodiumError(NOT_FOUND, "no visible object has this id")
+        expected = req.get("expected_contract_digest")
+        if mode == "reuse" and not expected:
+            raise CustodiumError(ARGUMENTS_REQUIRED, "reuse needs the contract digest the caller already holds",
+                                 missing=["expected_contract_digest"])
+        if expected and expected != p["contract_digest"]:
+            raise CustodiumError(STALE_CONTRACT, "the program contract changed; describe it again",
+                                 current_revision=p["revision"], current_contract_digest=p["contract_digest"])
+        args = req.get("arguments") or {}
+        _validate_args(p["manifest"]["input_schema"], args, program_id)
+        request = {"kind": "program", "program_id": program_id, "revision": p["revision"],
+                   "contract_digest": p["contract_digest"], "arguments": args}
+        return self._start(actor, request, req.get("idempotency_key"))
+
+    def _direct(self, actor: Actor, req: dict) -> dict:
+        cr = req["capability_request"]
+        errs = list(REQUEST_V1.iter_errors(cr))
+        if errs:
+            raise CustodiumError(INVALID_REQUEST, "capability_request does not match CapabilityRequest v1",
+                                 errors=[{"path": "/".join(map(str, e.path)), "rule": e.validator} for e in errs[:8]])
+        pid = cr["context"]["project_id"]
+        if pid not in self.policy.visible_projects(actor):
+            raise CustodiumError(NOT_FOUND, "no visible object has this id")
+        op = self.catalog.operation(pid, cr["operation_id"])
+        if op is None:
+            raise CustodiumError(NOT_FOUND, "no visible object has this id")
+        if op["version"] != cr["operation_version"] or op["contract_digest"] != cr["contract_digest"]:
+            raise CustodiumError(STALE_CONTRACT, "the operation contract changed; describe it again",
+                                 current_revision=op["version"], current_contract_digest=op["contract_digest"])
+        if not op["exec"].get("direct_call"):
+            raise CustodiumError(PROGRAM_REQUIRED, "this operation is reachable only through a registered program")
+        request = {"kind": "operation", "project_id": pid, "operation_id": op["operation_id"],
+                   "revision": op["version"], "contract_digest": op["contract_digest"], "arguments": cr["input"],
+                   "v1_request_id": cr["request_id"], "trace_id": cr["trace_id"]}
+        return self._start(actor, request, cr.get("idempotency_key") or req.get("idempotency_key"))
+
+    def _start(self, actor: Actor, request: dict, key: str | None) -> dict:
+        rdig = digest(request)
+        if key is not None:
+            if not isinstance(key, str) or not 1 <= len(key) <= 256:
+                raise CustodiumError(INVALID_REQUEST, "idempotency_key must be a string of 1-256 characters")
+            prior = self.catalog.ledger_by_key(actor.actor_id, key)
+            if prior is not None:
+                if prior["request_digest"] != rdig:
+                    raise CustodiumError(IDEMPOTENCY_CONFLICT, "this idempotency_key was used for a different request")
+                if prior["state"] == "outcome_unknown":
+                    return self._drive(actor, prior)
+                return self._envelope(prior, replayed=True)
+        inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.actor_id, "idempotency_key": key,
+               "request_digest": rdig, "request": request, "state": "running", "steps": []}
+        self.catalog.ledger_create(inv)
+        return self._drive(actor, inv)
+
+    def _drive(self, actor: Actor, inv: dict) -> dict:
+        request = inv["request"]
+        steps: list[dict] = list(inv["steps"])
+        done = {s["call_key"]: s for s in steps}
+        inv_id = inv["invocation_id"]
+
+        def call_one(call: dict, call_key: str, allowed_ifaces: list[str] | None, program: dict | None) -> Any:
+            pid = call.get("project_id")
+            args = call.get("args") or {}
+            visible = self.policy.visible_projects(actor)
+            if not isinstance(pid, str) or pid not in visible:
+                raise CustodiumError(NOT_FOUND, "a planned call names a project that is not visible")
+            if program is not None:
+                iid = call.get("interface")
+                if iid not in (allowed_ifaces or []):
+                    raise CustodiumError(INCOMPATIBLE_OPERATION, f"program did not declare interface {iid!r}")
+                op = self._resolve(pid, iid, program)
+                if op is None:
+                    raise CustodiumError(INCOMPATIBLE_OPERATION,
+                                         f"project {pid} has no current operation compatible with {iid}", project_id=pid)
+            else:
+                op = self.catalog.operation(pid, call["operation_id"])
+                if op is None:
+                    raise CustodiumError(NOT_FOUND, "no visible object has this id")
+                if op["contract_digest"] != request["contract_digest"]:
+                    raise CustodiumError(STALE_CONTRACT, "the operation contract changed before dispatch",
+                                         current_contract_digest=op["contract_digest"])
+            risk = op["exec"]["risk_class"]
+            if not self.policy.allows(actor, pid, risk):
+                raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
+                                     project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
+            _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
+            prev = done.get(call_key)
+            if prev is not None and prev["state"] == "succeeded":
+                if prev["contract_digest"] != op["contract_digest"]:
+                    raise CustodiumError(STALE_CONTRACT, "an operation changed during a resumed invocation")
+                return prev["_result"]
+            adapter = self.adapters.get(op["exec"]["adapter"]["kind"])
+            if adapter is None:
+                raise CustodiumError(UNAVAILABLE, "no adapter is bound for this operation")
+            ctx = CallContext(actor=actor, invocation_id=inv_id, call_key=call_key, secrets=self.secrets)
+            step = {"call_key": call_key, "project_id": pid, "operation_id": op["operation_id"],
+                    "contract_digest": op["contract_digest"], "args_digest": digest(args), "risk_class": risk,
+                    "state": "dispatched", "at": now()}
+            if prev is not None:  # a step whose outcome was unknown: replace it, never duplicate it
+                steps[:] = [s for s in steps if s["call_key"] != call_key]
+            steps.append(step)
+            done[call_key] = step
+            self.catalog.ledger_update(inv_id, state="running", steps=_store_steps(steps))
+            if prev is not None:
+                idem = op["exec"]["idempotency"]
+                if idem == "reconcile_only":
+                    found, result = adapter.reconcile(op, args, ctx)
+                    if not found:
+                        step["state"] = "outcome_unknown"
+                        raise CustodiumError(OUTCOME_UNKNOWN, "reconciliation found no record; the write was not repeated",
+                                             invocation_id=inv_id)
+                    return self._record(step, op, result, reconciled=True)
+                if idem not in ("target_key", "read_only"):
+                    step["state"] = "outcome_unknown"
+                    raise CustodiumError(OUTCOME_UNKNOWN, "the operation has no idempotency or reconciliation; not retried",
+                                         invocation_id=inv_id)
+            try:
+                result = adapter.invoke(op, args, ctx)
+            except OutcomeUnknown:
+                step["state"] = "outcome_unknown"
+                raise CustodiumError(OUTCOME_UNKNOWN, "the target may have applied the call; use mode=resume",
+                                     invocation_id=inv_id) from None
+            except CustodiumError:
+                step["state"] = "failed"
+                raise
+            return self._record(step, op, result)
+
+        try:
+            if request["kind"] == "operation":
+                result = call_one({"project_id": request["project_id"], "operation_id": request["operation_id"],
+                                   "args": request["arguments"]}, f"{inv_id}:0:0", None, None)
+            else:
+                p = self.catalog.program(request["program_id"], request["revision"])
+                if p is None or p["contract_digest"] != request["contract_digest"]:
+                    raise CustodiumError(STALE_CONTRACT, "the program revision is no longer current")
+                m = p["manifest"]
+                lim = Limits(**{k: m["limits"][k] for k in ("max_calls", "wall_time_ms", "memory_mib", "max_output_bytes")})
+                rounds = {"n": 0}
+
+                def dispatch(calls: list[dict]) -> list[Any]:
+                    r = rounds["n"]
+                    rounds["n"] += 1
+                    out = []
+                    for i, c in enumerate(calls):
+                        if not isinstance(c, dict):
+                            raise CustodiumError(INVALID_REQUEST, "a planned call must be an object")
+                        out.append(call_one(c, f"{inv_id}:{r}:{i}", m["requires"], p))
+                    return out
+
+                result = run_program(p["source"], request["arguments"], lim, dispatch, RunTrace())
+                _validate_args(m["output_schema"], result, request["program_id"] + " output")
+        except CustodiumError as exc:
+            state = "outcome_unknown" if exc.code == OUTCOME_UNKNOWN and any(
+                s["state"] == "outcome_unknown" for s in steps) else "failed"
+            self.catalog.ledger_update(inv_id, state=state, steps=_store_steps(steps), error=exc.to_dict())
+            raise
+        self.catalog.ledger_update(inv_id, state="succeeded", steps=_store_steps(steps), result=result)
+        return self._envelope(self.catalog.ledger_get(inv_id))
+
+    def _record(self, step: dict, op: dict, result: Any, reconciled: bool = False) -> Any:
+        try:
+            jsonschema.validate(result, op["exec"]["output_schema"])
+        except jsonschema.ValidationError:
+            step["state"] = "failed"
+            raise CustodiumError(UPSTREAM_ERROR, "the target answered outside the declared output schema") from None
+        step["state"] = "succeeded"
+        step["result_digest"] = digest(result)
+        step["_result"] = result
+        if reconciled:
+            step["reconciled"] = True
+        return result
+
+    def _envelope(self, inv: dict, replayed: bool = False) -> dict:
+        out = {"profile": PROFILE, "invocation_id": inv["invocation_id"], "state": inv["state"],
+               "request": {k: v for k, v in inv["request"].items() if k != "arguments"},
+               "arguments_digest": digest(inv["request"].get("arguments")),
+               "evidence": _public_steps(inv["steps"])}
+        if replayed:
+            out["replayed"] = True
+        if inv["state"] == "succeeded":
+            out["result"] = inv["result"]
+        if inv.get("error"):
+            out["error"] = inv["error"]
+        return out
+
+
+def _public_steps(steps: list[dict]) -> list[dict]:
+    """Redacted evidence: digests and states only, never arguments or results."""
+    return [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps]
+
+
+def _store_steps(steps: list[dict]) -> list[dict]:
+    """Steps kept in the ledger, including results needed to resume without repeating a call."""
+    return [dict(s) for s in steps]

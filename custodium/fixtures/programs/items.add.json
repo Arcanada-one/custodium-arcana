@@ -1,0 +1,67 @@
+{
+  "program_id": "items.add",
+  "revision": "1",
+  "title": "Add one item",
+  "purpose": "Create one item in a project that implements items.create/1",
+  "description": "A write program; the gateway passes a stable call key as the provider idempotency key.",
+  "tags": [
+    "add",
+    "create",
+    "task",
+    "write"
+  ],
+  "use_cases": [
+    "add a task"
+  ],
+  "requires": [
+    "items.create/1"
+  ],
+  "max_risk_class": "write_reversible",
+  "limits": {
+    "max_calls": 1,
+    "wall_time_ms": 2000,
+    "memory_mib": 16,
+    "max_output_bytes": 8192
+  },
+  "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "project_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "required": [
+      "project_id",
+      "title"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "state": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "title",
+      "state"
+    ]
+  },
+  "source_file": "items.add.js"
+}

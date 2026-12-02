@@ -1,0 +1,160 @@
+import asyncio
+import hashlib
+import json
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+from custodium import TOOL_NAMES
+from custodium.errors import CustodiumError
+from custodium.ports import TokenFileAuth
+from custodium.server import create_app
+from conftest import ALICE, project_card
+
+SEEN = []
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        SEEN.append({"path": u.path, "query": q, "auth": self.headers.get("X-Api-Key")})
+        if self.headers.get("X-Api-Key") != "synthetic-secret-value":
+            self.send_response(401)
+            self.end_headers()
+            return
+        rows = [{"id": f"h-{i}", "title": f"Remote item {i}", "state": "open"} for i in range(1, 6)]
+        start = int(q.get("cursor", 0))
+        lim = int(q["limit"])
+        page = rows[start:start + lim]
+        nxt = str(start + lim) if start + lim < len(rows) else None
+        body = json.dumps({"data": {"items": page, "next_cursor": nxt}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def upstream():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    SEEN.clear()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def http_card(base):
+    card = project_card("demo-notes")
+    card["project_id"] = "demo-http"
+    op = card["operations"][0]
+    op["operation_id"] = "remote.items.list"
+    op["doc"]["title"] = "List remote items"
+    op["exec"]["direct_call"] = True
+    op["exec"]["adapter"] = {"kind": "http", "config": {
+        "base_url": base, "path": "/v1/items", "query": {"state": "state", "limit": "limit", "cursor": "cursor"},
+        "result": "data", "auth": {"header": "X-Api-Key", "secret_ref": "demo-http-key"}}}
+    return card
+
+
+def test_http_adapter_serves_the_same_program_and_keeps_the_secret_out(gateway, catalog, upstream):
+    catalog.register_project(http_card(upstream))
+    out = gateway.execute(ALICE, {"program_id": "items.titles",
+                                  "arguments": {"project_id": "demo-http", "state": "open", "limit": 4, "page_size": 3}})
+    assert out["state"] == "succeeded"
+    assert out["result"] == {"project_id": "demo-http", "titles": [f"Remote item {i}" for i in range(1, 5)],
+                             "complete": False, "continuation": "4"}
+    assert [s["query"] for s in SEEN] == [{"state": "open", "limit": "3"}, {"state": "open", "limit": "1", "cursor": "3"}]
+    assert all(s["auth"] == "synthetic-secret-value" for s in SEEN)
+    assert "synthetic-secret-value" not in json.dumps(out)
+    stored = catalog.ledger_get(out["invocation_id"])
+    assert "synthetic-secret-value" not in json.dumps(stored)
+
+
+def test_unresolvable_secret_stops_before_any_request(gateway, catalog, upstream):
+    card = http_card(upstream)
+    card["operations"][0]["exec"]["adapter"]["config"]["auth"]["secret_ref"] = "unmapped"
+    catalog.register_project(card)
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, {"program_id": "items.titles",
+                                "arguments": {"project_id": "demo-http", "state": "open", "limit": 1}})
+    assert ei.value.code == "UNAVAILABLE"
+    assert SEEN == []  # no request without the secret
+
+
+# ---------------------------------------------------------------- real MCP client over streamable HTTP
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+@pytest.fixture
+def served(gateway, tmp_path):
+    token = "synthetic-test-token-alice"
+    tokens = tmp_path / "tokens.json"
+    tokens.write_text(json.dumps({"tokens": {hashlib.sha256(token.encode()).hexdigest():
+                                             {"actor_id": "alice", "namespace": "demo"}}}))
+    app = create_app(gateway, TokenFileAuth(tokens))
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}", token
+    server.should_exit = True
+    t.join(5)
+
+
+def test_mcp_client_sees_exactly_three_tools_and_runs_a_program(served):
+    base, token = served
+
+    async def go():
+        async with streamablehttp_client(base + "/mcp", headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                tools = (await s.list_tools()).tools
+                names = sorted(t.name for t in tools)
+                schemas = {t.name: t.inputSchema for t in tools}
+                annotations = {t.name: t.annotations for t in tools}
+                found = await s.call_tool(TOOL_NAMES[0], {"query": "list note titles"})
+                ran = await s.call_tool(TOOL_NAMES[2], {"program_id": "items.titles",
+                                                        "arguments": {"project_id": "demo-notes", "state": "open", "limit": 2}})
+                bad = await s.call_tool(TOOL_NAMES[2], {"program_id": "items.titles", "arguments": {"project_id": "demo-notes"}})
+                return names, schemas, annotations, found, ran, bad
+
+    names, schemas, annotations, found, ran, bad = asyncio.run(go())
+    assert names == sorted(TOOL_NAMES)
+    for sch in schemas.values():
+        assert sch["type"] == "object"
+        assert not {"anyOf", "oneOf", "allOf", "not"} & set(sch)
+    assert annotations["custodium.execute"].readOnlyHint is False
+    assert annotations["custodium.execute"].idempotentHint is False
+    assert json.loads(found.content[0].text)["discovery"]["candidates"][0]["id"] == "items.titles"
+    assert json.loads(ran.content[0].text)["result"]["titles"] == ["Synthetic note 1", "Synthetic note 3"]
+    assert bad.isError and "ARGUMENTS_REQUIRED" in bad.content[0].text
+
+
+def test_unauthenticated_requests_are_refused_and_health_is_open(served):
+    base, _ = served
+    assert httpx.post(base + "/mcp", json={}).status_code == 401
+    assert httpx.post(base + "/mcp", json={}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    h = httpx.get(base + "/health").json()
+    assert h["tools"] == list(TOOL_NAMES) and h["profile"] == "custodium.mcp/2"

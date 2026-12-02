@@ -1,0 +1,140 @@
+"""Provider ports. A deployment binds each port to its own identity, policy, secret and target systems.
+
+The portable release ships file-backed implementations for development and self-hosting. They
+are explicit: nothing falls back to a development identity or grant when a real port fails.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from .catalog import RISK_ORDER
+
+
+@dataclass(frozen=True)
+class Actor:
+    actor_id: str
+    namespace: str
+    audience: str = "custodium"
+    expires_at: str | None = None
+
+
+class AuthPort(Protocol):
+    def authenticate(self, bearer: str) -> Actor | None: ...
+
+
+class PolicyPort(Protocol):
+    def visible_projects(self, actor: Actor) -> set[str]: ...
+    def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool: ...
+    def allows_program(self, actor: Actor, program_id: str) -> bool: ...
+
+
+class SecretsPort(Protocol):
+    def resolve(self, ref: str) -> str: ...
+
+
+class TokenFileAuth:
+    """Maps sha256(token) to an actor. The file never holds a token, only its digest.
+
+    File shape: {"tokens": {"<sha256 hex>": {"actor_id": "...", "namespace": "...", "expires_at": null}}}
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        data = json.loads(Path(path).read_text())
+        self._tokens = data.get("tokens", {})
+
+    def authenticate(self, bearer: str) -> Actor | None:
+        if not bearer:
+            return None
+        rec = self._tokens.get(hashlib.sha256(bearer.encode("utf-8")).hexdigest())
+        if rec is None:
+            return None
+        exp = rec.get("expires_at")
+        if exp is not None:
+            from .catalog import now
+
+            if now() >= exp:
+                return None
+        return Actor(actor_id=rec["actor_id"], namespace=rec["namespace"], expires_at=exp)
+
+
+@dataclass
+class FilePolicy:
+    """Default-deny grants.
+
+    {"actors": {"<actor_id>": {"projects": {"<project_id>": ["read", "write_reversible"]},
+                                "visible": ["<project_id>"], "programs": ["<program_id>" | "*"]}}}
+
+    A project the actor may not see behaves exactly like a project that does not exist. A
+    visible project without the needed effect returns AUTHZ_DENIED.
+    """
+
+    actors: dict[str, dict] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "FilePolicy":
+        return cls(actors=json.loads(Path(path).read_text()).get("actors", {}))
+
+    def _grant(self, actor: Actor) -> dict:
+        return self.actors.get(actor.actor_id, {})
+
+    def visible_projects(self, actor: Actor) -> set[str]:
+        g = self._grant(actor)
+        return set(g.get("projects", {})) | set(g.get("visible", []))
+
+    def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
+        effects = self._grant(actor).get("projects", {}).get(project_id, [])
+        if risk_class not in RISK_ORDER:
+            return False
+        return risk_class in effects
+
+    def allows_program(self, actor: Actor, program_id: str) -> bool:
+        allowed = self._grant(actor).get("programs", [])
+        return "*" in allowed or program_id in allowed
+
+
+class EnvSecrets:
+    """Resolves only the secret references the operator mapped explicitly to environment variables."""
+
+    def __init__(self, mapping: dict[str, str] | None = None) -> None:
+        self._mapping = dict(mapping or {})
+
+    def resolve(self, ref: str) -> str:
+        var = self._mapping.get(ref)
+        if var is None:
+            raise KeyError(f"secret reference {ref!r} is not mapped")
+        value = os.environ.get(var)
+        if not value:
+            raise KeyError(f"secret reference {ref!r} has no value")
+        return value
+
+
+class MemorySecrets:
+    def __init__(self, values: dict[str, str]) -> None:
+        self._values = dict(values)
+
+    def resolve(self, ref: str) -> str:
+        if ref not in self._values:
+            raise KeyError(f"secret reference {ref!r} is not mapped")
+        return self._values[ref]
+
+
+@dataclass
+class CallContext:
+    actor: Actor
+    invocation_id: str
+    call_key: str  # stable per planned call; used as the provider idempotency key
+    secrets: SecretsPort
+
+
+class Adapter(Protocol):
+    def invoke(self, operation: dict, args: dict, ctx: CallContext) -> Any: ...
+
+    def reconcile(self, operation: dict, args: dict, ctx: CallContext) -> tuple[bool, Any]:
+        """Return (found, result) for a call whose outcome is unknown."""
+        ...

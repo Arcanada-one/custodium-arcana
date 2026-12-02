@@ -1,0 +1,244 @@
+import copy
+
+import pytest
+
+from custodium.catalog import Catalog
+from custodium.errors import CustodiumError
+from conftest import ALICE, BOB, project_card
+
+TITLES = "items.titles"
+
+
+def run(gw, actor, program, **args):
+    return gw.execute(actor, {"program_id": program, "arguments": args})
+
+
+def code_of(fn):
+    with pytest.raises(CustodiumError) as ei:
+        fn()
+    return ei.value
+
+
+# ---------------------------------------------------------------- reuse with parameters
+def test_one_program_revision_serves_different_projects_and_parameters(gateway, catalog):
+    a = run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=5, page_size=2)
+    b = run(gateway, ALICE, TITLES, project_id="demo-notes", state="closed", limit=50)
+    assert a["state"] == b["state"] == "succeeded"
+    assert a["result"]["titles"] == ["Synthetic task 1", "Synthetic task 2", "Synthetic task 4",
+                                     "Synthetic task 5", "Synthetic task 7"]
+    assert a["result"]["complete"] is False and a["result"]["continuation"] == "5"
+    assert b["result"] == {"project_id": "demo-notes", "titles": ["Synthetic note 2", "Synthetic note 4",
+                                                                  "Synthetic note 6"],
+                           "complete": True, "continuation": None}
+    # same family, same revision, same source digest; three pages were fetched for the first run
+    assert a["request"]["contract_digest"] == b["request"]["contract_digest"]
+    assert [p["revision"] for p in catalog.programs() if p["program_id"] == TITLES] == ["1"]
+    assert len(a["evidence"]) == 3 and {s["operation_id"] for s in a["evidence"]} == {"tasks.list"}
+    assert {s["operation_id"] for s in b["evidence"]} == {"notes.list"}
+
+
+def test_evidence_is_redacted(gateway):
+    r = run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=2)
+    text = repr(r["evidence"])
+    assert "Synthetic task" not in text and "_result" not in text
+    assert all(s["result_digest"].startswith("sha256:") and s["args_digest"].startswith("sha256:") for s in r["evidence"])
+
+
+# ---------------------------------------------------------------- search and describe
+def test_search_returns_valid_v1_discovery_inside_v2_envelope(gateway):
+    out = gateway.search(ALICE, "list open task titles")
+    assert out["profile"] == "custodium.mcp/2"
+    d = out["discovery"]
+    assert d["schema_version"] == "1" and d["status"] == "program_match" and d["route"] == "retrieval"
+    assert d["candidates"][0]["id"] == TITLES
+    assert set(d["candidates"][0]) == {"id", "kind", "revision", "contract_digest"}
+    assert gateway.search(ALICE, TITLES)["discovery"]["route"] == "exact"
+    assert gateway.search(ALICE, "zebra quantum")["discovery"]["status"] == "no_match"
+
+
+def test_operation_only_match_says_program_required(gateway):
+    d = gateway.search(ALICE, "create task", kinds=["operation"])["discovery"]
+    assert d["status"] == "method_only" and "PROGRAM_REQUIRED" in d["reason_codes"]
+
+
+def test_hidden_object_behaves_like_a_nonexistent_one(gateway):
+    assert all(i.get("project_id") != "demo-notes" for i in gateway.search(BOB, "notes list")["items"])
+    hidden = code_of(lambda: gateway.describe(BOB, "demo-notes:notes.list"))
+    missing = code_of(lambda: gateway.describe(BOB, "demo-nothing:notes.list"))
+    assert (hidden.code, hidden.message) == (missing.code, missing.message) == ("NOT_FOUND", "no visible object has this id")
+    hidden = code_of(lambda: run(gateway, BOB, TITLES, project_id="demo-notes", state="open", limit=3))
+    missing = code_of(lambda: run(gateway, BOB, TITLES, project_id="demo-nothing", state="open", limit=3))
+    assert hidden.code == missing.code == "NOT_FOUND"
+    assert code_of(lambda: gateway.describe(BOB, "no.such.program")).code == "NOT_FOUND"
+
+
+def test_describe_returns_only_requested_sections(gateway):
+    o = gateway.describe(ALICE, "demo-work:tasks.create", ["effects"])["object"]
+    assert set(o) == {"id", "kind", "revision", "contract_digest", "doc_digest", "effects"}
+    assert o["effects"] == {"risk_class": "write_reversible", "idempotency": "target_key", "data_class": "internal",
+                            "allowed_for_caller": True}
+
+
+# ---------------------------------------------------------------- denial and input validation
+def test_visible_but_not_granted_effect_is_authz_denied(gateway, fixture_adapter):
+    err = code_of(lambda: run(gateway, BOB, "items.add", project_id="demo-work", title="x"))
+    assert err.code == "AUTHZ_DENIED" and err.details["needed"] == "write_reversible"
+    assert err.details["curator_route"] == "synthetic-owner-queue"
+    assert len(fixture_adapter._data["demo-work"]) == 12  # nothing was written
+
+
+def test_missing_and_invalid_arguments(gateway):
+    err = code_of(lambda: run(gateway, ALICE, TITLES, project_id="demo-work"))
+    assert err.code == "ARGUMENTS_REQUIRED" and err.details["missing"] == ["limit", "state"]
+    err = code_of(lambda: run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=0))
+    assert err.code == "INVALID_ARGUMENTS"
+    err = code_of(lambda: run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=3,
+                              url="https://example.invalid"))
+    assert err.code == "INVALID_ARGUMENTS"  # no arbitrary endpoint argument
+
+
+def v1_request(op, **over):
+    req = {"schema_version": "1", "request_id": "r-1", "operation_id": op["operation_id"],
+           "operation_version": op["version"], "contract_digest": op["contract_digest"],
+           "context": {"project_id": op["project_id"], "environment": "test", "purpose": "fixture check"},
+           "input": {"state": "open", "limit": 2}, "mandate_ref": None, "trace_id": "t-1"}
+    req.update(over)
+    return req
+
+
+def test_direct_v1_call_and_program_required(gateway, catalog):
+    op = catalog.operation("demo-work", "tasks.list")
+    out = gateway.execute(ALICE, {"capability_request": v1_request(op)})
+    assert out["state"] == "succeeded" and len(out["result"]["items"]) == 2
+    create = catalog.operation("demo-work", "tasks.create")
+    err = code_of(lambda: gateway.execute(ALICE, {"capability_request": v1_request(create, input={"title": "x"})}))
+    assert err.code == "PROGRAM_REQUIRED"
+    err = code_of(lambda: gateway.execute(ALICE, {"capability_request": {**v1_request(op), "extra": 1}}))
+    assert err.code == "INVALID_REQUEST"
+
+
+# ---------------------------------------------------------------- stale contracts and registration
+def test_stale_contract_is_refused_before_dispatch(gateway, catalog):
+    op = catalog.operation("demo-work", "tasks.list")
+    prog = catalog.program(TITLES)
+    card = project_card("demo-work")
+    card["operations"][0]["version"] = "2"
+    card["operations"][0]["exec"]["output_schema"]["properties"]["total"] = {"type": "integer"}
+    res = catalog.register_project(card)
+    assert [c["kind"] for c in res["changes"]] == ["contract_changed"]
+    # a direct caller holding the old digest
+    err = code_of(lambda: gateway.execute(ALICE, {"capability_request": v1_request(op)}))
+    assert err.code == "STALE_CONTRACT" and err.details["current_revision"] == "2"
+    # the program's interface no longer matches in demo-work, but still does in demo-notes
+    err = code_of(lambda: run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=2))
+    assert err.code == "INCOMPATIBLE_OPERATION"
+    assert run(gateway, ALICE, TITLES, project_id="demo-notes", state="open", limit=2)["state"] == "succeeded"
+    # a program caller holding a wrong digest
+    err = code_of(lambda: gateway.execute(ALICE, {"mode": "reuse", "program_id": TITLES, "expected_contract_digest": "sha256:" + "0" * 64,
+                                                  "arguments": {"project_id": "demo-notes", "state": "open", "limit": 1}}))
+    assert err.code == "STALE_CONTRACT" and err.details["current_contract_digest"] == prog["contract_digest"]
+    warm = gateway.execute(ALICE, {"mode": "reuse", "program_id": TITLES, "expected_contract_digest": prog["contract_digest"],
+                                   "arguments": {"project_id": "demo-notes", "state": "open", "limit": 1}})
+    assert warm["state"] == "succeeded"
+
+
+def test_documentation_change_keeps_programs_and_contract_digest(gateway, catalog):
+    before = catalog.operation("demo-work", "tasks.list")
+    card = project_card("demo-work")
+    card["operations"][0]["doc"]["description"] = "Reworded documentation only."
+    res = catalog.register_project(card)
+    assert [c["kind"] for c in res["changes"]] == ["documentation_changed"]
+    after = catalog.operation("demo-work", "tasks.list")
+    assert after["contract_digest"] == before["contract_digest"] and after["doc_digest"] != before["doc_digest"]
+    assert run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=1)["state"] == "succeeded"
+
+
+def test_same_version_with_new_executable_contract_is_refused(catalog):
+    card = project_card("demo-work")
+    card["operations"][0]["exec"]["input_schema"]["properties"]["limit"]["maximum"] = 10
+    assert code_of(lambda: catalog.register_project(card)).code == "INVALID_REQUEST"
+
+
+def test_reregistering_unchanged_card_is_a_noop_and_events_are_ordered(catalog):
+    seq = int(catalog.catalog_revision())
+    assert catalog.register_project(project_card("demo-work"))["changed"] is False
+    assert catalog.catalog_revision() == str(seq)
+    seqs = [e["seq"] for e in catalog.events_since(0)]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+
+def test_tombstone_and_dropped_operation(gateway, catalog):
+    card = project_card("demo-work")
+    card["operations"] = card["operations"][:1]
+    res = catalog.register_project(card)
+    assert {"kind": "revoked", "project_id": "demo-work", "operation_id": "tasks.create"}.items() <= res["changes"][0].items()
+    assert catalog.operation("demo-work", "tasks.create") is None
+    snap = catalog.snapshot_digest()
+    catalog.tombstone_project("demo-notes")
+    assert catalog.snapshot_digest() != snap
+    assert catalog.events_since(0)[-1]["kind"] == "revoked"
+    err = code_of(lambda: run(gateway, ALICE, TITLES, project_id="demo-notes", state="open", limit=1))
+    assert err.code == "INCOMPATIBLE_OPERATION"
+
+
+def test_program_revision_is_immutable(catalog):
+    p = catalog.program(TITLES)
+    m = copy.deepcopy(p["manifest"])
+    for k in ("code_digest", "interface_signatures"):
+        m.pop(k)
+    assert catalog.register_program(m, p["source"])["changed"] is False
+    assert code_of(lambda: catalog.register_program(m, p["source"] + "\n// edit")).code == "INVALID_REQUEST"
+
+
+def test_catalog_survives_reopen(tmp_path, catalog):
+    again = Catalog(catalog.path)
+    assert again.snapshot_digest() == catalog.snapshot_digest()
+
+
+# ---------------------------------------------------------------- unknown outcome and safe retry
+def test_lost_reply_is_outcome_unknown_and_resume_does_not_duplicate(gateway, fixture_adapter):
+    req = {"program_id": "items.add", "arguments": {"project_id": "demo-work", "title": "Synthetic new task"},
+           "idempotency_key": "add-1"}
+    err = code_of(lambda: gateway.execute(ALICE, req))
+    assert err.code == "OUTCOME_UNKNOWN"
+    inv_id = err.details["invocation_id"]
+    assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["state"] == "outcome_unknown"
+    assert len(fixture_adapter._data["demo-work"]) == 13  # the write did happen
+    out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})
+    assert out["state"] == "succeeded" and out["result"]["title"] == "Synthetic new task"
+    assert len(fixture_adapter._data["demo-work"]) == 13  # resume did not write twice
+    assert [s["state"] for s in out["evidence"]] == ["succeeded"]
+    # the same key and request replays; the same key with other arguments is refused
+    again = gateway.execute(ALICE, req)
+    assert again["replayed"] is True and again["invocation_id"] == inv_id
+    err = code_of(lambda: gateway.execute(ALICE, {**req, "arguments": {"project_id": "demo-work", "title": "other"}}))
+    assert err.code == "IDEMPOTENCY_CONFLICT"
+    # another actor cannot see this invocation
+    assert code_of(lambda: gateway.execute(BOB, {"mode": "status", "invocation_id": inv_id})).code == "NOT_FOUND"
+
+
+def test_cancel_records_state_without_claiming_rollback(gateway):
+    err = code_of(lambda: gateway.execute(ALICE, {"program_id": "items.add",
+                                                  "arguments": {"project_id": "demo-work", "title": "t"}}))
+    out = gateway.execute(ALICE, {"mode": "cancel", "invocation_id": err.details["invocation_id"]})
+    assert out["state"] == "cancelled" and "not rolled back" in out["error"]["message"]
+
+
+def test_write_without_idempotency_is_never_retried_on_resume(gateway, catalog, fixture_adapter):
+    card = project_card("demo-work")
+    card["project_id"] = "demo-raw"
+    op = card["operations"][1]
+    op["exec"].update({"idempotency": "unsupported", "direct_call": True, "implements": "raw.create/1"})
+    op["exec"]["adapter"]["config"]["dataset"] = "demo-raw"
+    card["operations"] = [op]
+    catalog.register_project(card)
+    cur = catalog.operation("demo-raw", "tasks.create")
+    req = v1_request(cur, input={"title": "raw"})
+    err = code_of(lambda: gateway.execute(ALICE, {"capability_request": req}))
+    assert err.code == "OUTCOME_UNKNOWN"
+    assert len(fixture_adapter._data["demo-raw"]) == 1
+    inv_id = err.details["invocation_id"]
+    err = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert err.code == "OUTCOME_UNKNOWN" and "not retried" in err.message
+    assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["state"] == "outcome_unknown"
+    assert len(fixture_adapter._data["demo-raw"]) == 1

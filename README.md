@@ -11,7 +11,9 @@ Custodium Arcana is an open-source design for a self-hosted capability gateway a
 
 ## Project status
 
-This repository contains the implementation specification, proposed contracts, integration plan and acceptance criteria. It does **not** contain a production gateway. No existing deployment, security guarantee, performance improvement or autonomy level is implied by these documents.
+This repository contains the implementation specification, proposed contracts, integration plan and acceptance criteria, and a first runnable portable gateway (`custodium/`, version 0.1.0). The gateway serves exactly three MCP tools — `custodium.search`, `custodium.describe` and `custodium.execute` (profile `custodium.mcp/2`) — over a SQLite catalog of registered project contracts and parameterized programs. It runs without any Arcanada service and without a language model: see [Run the portable gateway](docs/how-to/run-the-gateway.md).
+
+Version 0.1.0 is a development release. Its search is exact and lexical; vector, graph and Scrutator adapters, OAuth client admission and an OS-level sandbox are not implemented yet. No production deployment, security certification, performance improvement or autonomy level is implied.
 
 The design extends the Custodium product concept. It integrates with identity, capability, search and execution authorities instead of replacing them. Implementations can provide equivalent conforming adapters outside the Arcanada ecosystem.
 
@@ -48,6 +50,7 @@ Embeddings and neural rerankers are distinct from generative model calls. A norm
 
 ### How-to
 
+- [Run the portable gateway](docs/how-to/run-the-gateway.md)
 - [Prepare the first implementation](docs/how-to/implementation-handoff.md)
 - [Publish the project card](docs/how-to/project-card.md)
 

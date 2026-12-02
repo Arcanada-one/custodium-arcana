@@ -1,0 +1,107 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "demo",
+  "project_id": "demo-notes",
+  "title": "Demo notes",
+  "purpose": "Synthetic notes collection used to test cross-project program reuse.",
+  "owner_route": "synthetic-owner-queue",
+  "operations": [
+    {
+      "operation_id": "notes.list",
+      "version": "1",
+      "doc": {
+        "title": "List notes",
+        "purpose": "List notes by state",
+        "description": "Synthetic fixture notes.",
+        "tags": [
+          "notes",
+          "list",
+          "read"
+        ],
+        "use_cases": [
+          "show notes"
+        ],
+        "owner_route": "synthetic-owner-queue"
+      },
+      "exec": {
+        "implements": "items.list/1",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "enum": [
+                "open",
+                "closed"
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            }
+          },
+          "required": [
+            "limit"
+          ]
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "title",
+                  "state"
+                ]
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "items",
+            "next_cursor"
+          ]
+        },
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "internal",
+        "adapter": {
+          "kind": "fixture",
+          "config": {
+            "dataset": "demo-notes",
+            "action": "list"
+          }
+        }
+      }
+    }
+  ]
+}

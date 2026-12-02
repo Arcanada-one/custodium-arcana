@@ -1,0 +1,381 @@
+"""SQLite catalog: interfaces, project/operation contracts, programs, outbox and invocation ledger.
+
+Every published object is an immutable revision row. A current-pointer row names the live
+revision. Publishing a revision, moving the pointer and appending the outbox event happen in
+one SQLite transaction, so a consumer either sees all three or none.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+import jsonschema
+
+from .digest import digest, digest_bytes
+from .errors import INVALID_REQUEST, CustodiumError
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
+RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privileged": 3}
+IDEMPOTENCY = {"read_only", "target_key", "reconcile_only", "unsupported"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS interfaces (
+  interface_id TEXT PRIMARY KEY, body TEXT NOT NULL, signature_digest TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects (
+  project_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, card TEXT NOT NULL, card_digest TEXT NOT NULL,
+  state TEXT NOT NULL, epoch INTEGER NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operation_revisions (
+  rev_id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+  version TEXT NOT NULL, doc TEXT NOT NULL, doc_digest TEXT NOT NULL, exec TEXT NOT NULL,
+  exec_digest TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operation_current (
+  project_id TEXT NOT NULL, operation_id TEXT NOT NULL, rev_id INTEGER, state TEXT NOT NULL,
+  PRIMARY KEY (project_id, operation_id));
+CREATE TABLE IF NOT EXISTS programs (
+  program_id TEXT NOT NULL, revision TEXT NOT NULL, manifest TEXT NOT NULL, source TEXT NOT NULL,
+  code_digest TEXT NOT NULL, contract_digest TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY (program_id, revision));
+CREATE TABLE IF NOT EXISTS outbox (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS invocations (
+  invocation_id TEXT PRIMARY KEY, actor TEXT NOT NULL, idempotency_key TEXT, request_digest TEXT NOT NULL,
+  request TEXT NOT NULL, state TEXT NOT NULL, steps TEXT NOT NULL, result TEXT, error TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS invocations_idem ON invocations(actor, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+"""
+
+_META_SCHEMA = jsonschema.Draft202012Validator.META_SCHEMA
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_id(value: Any, what: str) -> str:
+    if not isinstance(value, str) or not ID_RE.match(value):
+        raise CustodiumError(INVALID_REQUEST, f"{what} must match {ID_RE.pattern}")
+    return value
+
+
+def _check_schema(value: Any, what: str) -> dict:
+    if not isinstance(value, dict) or value.get("type") != "object":
+        raise CustodiumError(INVALID_REQUEST, f"{what} must be a JSON Schema with type object")
+    try:
+        jsonschema.Draft202012Validator.check_schema(value)
+    except jsonschema.SchemaError as exc:
+        raise CustodiumError(INVALID_REQUEST, f"{what} is not a valid JSON Schema: {exc.message}") from None
+    return value
+
+
+def signature(body: dict) -> dict:
+    """The executable signature an operation must share with the interface it implements."""
+    return {k: body[k] for k in ("input_schema", "output_schema", "risk_class", "idempotency")}
+
+
+class Catalog:
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(SCHEMA)
+
+    # ---------------------------------------------------------------- transactions
+    def _tx(self):
+        catalog = self
+
+        class _Tx:
+            def __enter__(self_inner):
+                catalog._lock.acquire()
+                catalog.db.execute("BEGIN IMMEDIATE")
+                return catalog.db
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                try:
+                    catalog.db.execute("COMMIT" if exc_type is None else "ROLLBACK")
+                finally:
+                    catalog._lock.release()
+                return False
+
+        return _Tx()
+
+    def _emit(self, db: sqlite3.Connection, event: dict) -> None:
+        event = {"schema_version": "1", "occurred_at": now(), **event}
+        db.execute("INSERT INTO outbox(event, created_at) VALUES (?, ?)", (json.dumps(event, sort_keys=True), now()))
+
+    # ---------------------------------------------------------------- interfaces
+    def register_interface(self, body: dict) -> dict:
+        iid = _check_id(body.get("interface_id"), "interface_id")
+        _check_schema(body.get("input_schema"), "input_schema")
+        if not isinstance(body.get("output_schema"), dict):
+            raise CustodiumError(INVALID_REQUEST, "output_schema must be a JSON Schema")
+        jsonschema.Draft202012Validator.check_schema(body["output_schema"])
+        if body.get("risk_class") not in RISK_ORDER or body.get("idempotency") not in IDEMPOTENCY:
+            raise CustodiumError(INVALID_REQUEST, "risk_class or idempotency is not a declared value")
+        sig = digest(signature(body))
+        with self._tx() as db:
+            row = db.execute("SELECT signature_digest FROM interfaces WHERE interface_id=?", (iid,)).fetchone()
+            if row is not None:
+                if row["signature_digest"] != sig:
+                    raise CustodiumError(INVALID_REQUEST, f"interface {iid} is immutable; publish a new interface id")
+                return {"interface_id": iid, "signature_digest": sig, "changed": False}
+            db.execute("INSERT INTO interfaces VALUES (?,?,?,?)", (iid, json.dumps(body, sort_keys=True), sig, now()))
+            self._emit(db, {"kind": "interface_published", "interface_id": iid, "signature_digest": sig})
+        return {"interface_id": iid, "signature_digest": sig, "changed": True}
+
+    def interface(self, iid: str) -> dict | None:
+        row = self.db.execute("SELECT body, signature_digest FROM interfaces WHERE interface_id=?", (iid,)).fetchone()
+        if row is None:
+            return None
+        return {**json.loads(row["body"]), "signature_digest": row["signature_digest"]}
+
+    # ---------------------------------------------------------------- projects
+    def register_project(self, card: dict) -> dict:
+        """Publish a project card and its operations. Idempotent for unchanged content."""
+        pid = _check_id(card.get("project_id"), "project_id")
+        ns = _check_id(card.get("namespace"), "namespace")
+        ops = card.get("operations")
+        if not isinstance(ops, list) or not ops:
+            raise CustodiumError(INVALID_REQUEST, "a project card needs at least one operation")
+        prepared = []
+        seen = set()
+        for op in ops:
+            oid = _check_id(op.get("operation_id"), "operation_id")
+            if oid in seen:
+                raise CustodiumError(INVALID_REQUEST, f"duplicate operation_id {oid}")
+            seen.add(oid)
+            version = str(op.get("version", ""))
+            if not version:
+                raise CustodiumError(INVALID_REQUEST, f"{oid}: version is required")
+            doc, ex = op.get("doc"), op.get("exec")
+            if not isinstance(doc, dict) or not isinstance(ex, dict):
+                raise CustodiumError(INVALID_REQUEST, f"{oid}: doc and exec sections are required")
+            for key in ("title", "purpose"):
+                if not isinstance(doc.get(key), str) or not doc[key]:
+                    raise CustodiumError(INVALID_REQUEST, f"{oid}: doc.{key} is required")
+            _check_schema(ex.get("input_schema"), f"{oid}: exec.input_schema")
+            jsonschema.Draft202012Validator.check_schema(ex.get("output_schema", {}))
+            if ex.get("risk_class") not in RISK_ORDER or ex.get("idempotency") not in IDEMPOTENCY:
+                raise CustodiumError(INVALID_REQUEST, f"{oid}: risk_class or idempotency is not a declared value")
+            adapter = ex.get("adapter")
+            if not isinstance(adapter, dict) or not isinstance(adapter.get("kind"), str):
+                raise CustodiumError(INVALID_REQUEST, f"{oid}: exec.adapter.kind is required")
+            prepared.append((oid, version, doc, ex, digest(doc), digest(ex)))
+
+        card_body = {k: v for k, v in card.items() if k != "operations"}
+        card_digest = digest(card)
+        changes: list[dict] = []
+        with self._tx() as db:
+            prow = db.execute("SELECT card_digest, epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
+            if prow is not None and prow["card_digest"] == card_digest and prow["state"] == "active":
+                return {"project_id": pid, "changed": False, "changes": []}
+            epoch = (prow["epoch"] + 1) if prow else 1
+            db.execute(
+                "INSERT INTO projects VALUES (?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET "
+                "namespace=excluded.namespace, card=excluded.card, card_digest=excluded.card_digest, "
+                "state=excluded.state, epoch=excluded.epoch, updated_at=excluded.updated_at",
+                (pid, ns, json.dumps(card_body, sort_keys=True), card_digest, "active", epoch, now()),
+            )
+            for oid, version, doc, ex, ddig, xdig in prepared:
+                cur = db.execute(
+                    "SELECT r.version, r.doc_digest, r.exec_digest, c.state FROM operation_current c "
+                    "LEFT JOIN operation_revisions r ON r.rev_id=c.rev_id WHERE c.project_id=? AND c.operation_id=?",
+                    (pid, oid),
+                ).fetchone()
+                if cur is not None and cur["state"] == "active" and cur["doc_digest"] == ddig and cur["exec_digest"] == xdig and cur["version"] == version:
+                    continue
+                if cur is not None and cur["state"] == "active" and cur["version"] == version and cur["exec_digest"] != xdig:
+                    raise CustodiumError(
+                        INVALID_REQUEST,
+                        f"{oid}: version {version} already has a different executable contract; bump the version",
+                    )
+                rev = db.execute(
+                    "INSERT INTO operation_revisions(project_id, operation_id, version, doc, doc_digest, exec, exec_digest, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (pid, oid, version, json.dumps(doc, sort_keys=True), ddig, json.dumps(ex, sort_keys=True), xdig, now()),
+                ).lastrowid
+                db.execute(
+                    "INSERT INTO operation_current VALUES (?,?,?,'active') ON CONFLICT(project_id, operation_id) "
+                    "DO UPDATE SET rev_id=excluded.rev_id, state='active'",
+                    (pid, oid, rev),
+                )
+                exec_changed = cur is None or cur["exec_digest"] != xdig or cur["state"] != "active"
+                kind = "contract_changed" if exec_changed else "documentation_changed"
+                change = {"kind": kind, "project_id": pid, "operation_id": oid, "version": version,
+                          "contract_digest": xdig, "doc_digest": ddig, "project_epoch": epoch}
+                changes.append(change)
+                self._emit(db, change)
+            # operations missing from the new card are tombstoned, never deleted
+            for row in db.execute(
+                "SELECT operation_id FROM operation_current WHERE project_id=? AND state='active'", (pid,)
+            ).fetchall():
+                if row["operation_id"] not in seen:
+                    db.execute("UPDATE operation_current SET state='tombstoned' WHERE project_id=? AND operation_id=?",
+                               (pid, row["operation_id"]))
+                    change = {"kind": "revoked", "project_id": pid, "operation_id": row["operation_id"], "project_epoch": epoch}
+                    changes.append(change)
+                    self._emit(db, change)
+        return {"project_id": pid, "changed": True, "changes": changes, "project_epoch": epoch}
+
+    def tombstone_project(self, pid: str) -> dict:
+        with self._tx() as db:
+            row = db.execute("SELECT epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
+            if row is None or row["state"] != "active":
+                return {"project_id": pid, "changed": False}
+            db.execute("UPDATE projects SET state='tombstoned', epoch=epoch+1, updated_at=? WHERE project_id=?", (now(), pid))
+            db.execute("UPDATE operation_current SET state='tombstoned' WHERE project_id=?", (pid,))
+            self._emit(db, {"kind": "revoked", "project_id": pid, "project_epoch": row["epoch"] + 1})
+        return {"project_id": pid, "changed": True}
+
+    def project(self, pid: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM projects WHERE project_id=?", (pid,)).fetchone()
+        if row is None:
+            return None
+        return {**json.loads(row["card"]), "state": row["state"], "project_epoch": row["epoch"], "card_digest": row["card_digest"]}
+
+    def operations(self, project_ids: Iterable[str] | None = None) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT c.project_id, c.operation_id, c.state, r.version, r.doc, r.doc_digest, r.exec, r.exec_digest, p.namespace, p.epoch "
+            "FROM operation_current c JOIN operation_revisions r ON r.rev_id=c.rev_id "
+            "JOIN projects p ON p.project_id=c.project_id WHERE c.state='active' AND p.state='active' "
+            "ORDER BY c.project_id, c.operation_id"
+        ).fetchall()
+        wanted = set(project_ids) if project_ids is not None else None
+        out = []
+        for r in rows:
+            if wanted is not None and r["project_id"] not in wanted:
+                continue
+            out.append({
+                "project_id": r["project_id"], "namespace": r["namespace"], "operation_id": r["operation_id"],
+                "version": r["version"], "doc": json.loads(r["doc"]), "doc_digest": r["doc_digest"],
+                "exec": json.loads(r["exec"]), "contract_digest": r["exec_digest"], "project_epoch": r["epoch"],
+            })
+        return out
+
+    def operation(self, pid: str, oid: str) -> dict | None:
+        for op in self.operations([pid]):
+            if op["operation_id"] == oid:
+                return op
+        return None
+
+    # ---------------------------------------------------------------- programs
+    def register_program(self, manifest: dict, source: str) -> dict:
+        fam = _check_id(manifest.get("program_id"), "program_id")
+        rev = str(manifest.get("revision", ""))
+        if not rev:
+            raise CustodiumError(INVALID_REQUEST, "revision is required")
+        _check_schema(manifest.get("input_schema"), "program input_schema")
+        jsonschema.Draft202012Validator.check_schema(manifest.get("output_schema", {}))
+        requires = manifest.get("requires")
+        if not isinstance(requires, list) or not requires:
+            raise CustodiumError(INVALID_REQUEST, "requires must list at least one interface")
+        sigs = {}
+        for iid in requires:
+            iface = self.interface(iid)
+            if iface is None:
+                raise CustodiumError(INVALID_REQUEST, f"required interface {iid} is not registered")
+            sigs[iid] = iface["signature_digest"]
+        max_risk = max(RISK_ORDER[self.interface(i)["risk_class"]] for i in requires)
+        declared = manifest.get("max_risk_class")
+        if declared not in RISK_ORDER or RISK_ORDER[declared] < max_risk:
+            raise CustodiumError(INVALID_REQUEST, "max_risk_class must cover every required interface")
+        limits = manifest.get("limits") or {}
+        for key in ("max_calls", "wall_time_ms", "memory_mib", "max_output_bytes"):
+            if not isinstance(limits.get(key), int) or limits[key] <= 0:
+                raise CustodiumError(INVALID_REQUEST, f"limits.{key} must be a positive integer")
+        code_digest = digest_bytes(source.encode("utf-8"))
+        body = {k: v for k, v in manifest.items() if k not in ("source_file",)}
+        body["code_digest"] = code_digest
+        body["interface_signatures"] = sigs
+        contract = digest(body)
+        with self._tx() as db:
+            row = db.execute("SELECT contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+            if row is not None:
+                if row["contract_digest"] != contract:
+                    raise CustodiumError(INVALID_REQUEST, f"program {fam} revision {rev} is immutable; publish a new revision")
+                return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": False}
+            db.execute("INSERT INTO programs VALUES (?,?,?,?,?,?,?,?)",
+                       (fam, rev, json.dumps(body, sort_keys=True), source, code_digest, contract, "approved", now()))
+            self._emit(db, {"kind": "program_published", "program_id": fam, "revision": rev, "contract_digest": contract})
+        return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": True}
+
+    def programs(self) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM programs WHERE state='approved' ORDER BY program_id, revision").fetchall()
+        return [self._program_row(r) for r in rows]
+
+    def program(self, fam: str, rev: str | None = None) -> dict | None:
+        if rev is None:
+            rows = [p for p in self.programs() if p["program_id"] == fam]
+            if not rows:
+                return None
+            return max(rows, key=lambda p: _rev_key(p["revision"]))
+        row = self.db.execute("SELECT * FROM programs WHERE program_id=? AND revision=? AND state='approved'", (fam, rev)).fetchone()
+        return self._program_row(row) if row else None
+
+    @staticmethod
+    def _program_row(r: sqlite3.Row) -> dict:
+        return {"program_id": r["program_id"], "revision": r["revision"], "manifest": json.loads(r["manifest"]),
+                "source": r["source"], "code_digest": r["code_digest"], "contract_digest": r["contract_digest"]}
+
+    # ---------------------------------------------------------------- outbox
+    def events_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
+        rows = self.db.execute("SELECT seq, event FROM outbox WHERE seq>? ORDER BY seq LIMIT ?", (seq, limit)).fetchall()
+        return [{"seq": r["seq"], **json.loads(r["event"])} for r in rows]
+
+    def catalog_revision(self) -> str:
+        row = self.db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM outbox").fetchone()
+        return str(row["s"])
+
+    def snapshot_digest(self) -> str:
+        """Digest of every live pointer; a consumer that missed events compares this to reconcile."""
+        ops = [(o["project_id"], o["operation_id"], o["contract_digest"], o["doc_digest"]) for o in self.operations()]
+        progs = [(p["program_id"], p["revision"], p["contract_digest"]) for p in self.programs()]
+        return digest({"operations": ops, "programs": progs})
+
+    # ---------------------------------------------------------------- ledger
+    def ledger_get(self, invocation_id: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
+        return _inv_row(row) if row else None
+
+    def ledger_by_key(self, actor: str, key: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM invocations WHERE actor=? AND idempotency_key=?", (actor, key)).fetchone()
+        return _inv_row(row) if row else None
+
+    def ledger_create(self, inv: dict) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO invocations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (inv["invocation_id"], inv["actor"], inv.get("idempotency_key"), inv["request_digest"],
+                 json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
+                 None, None, now(), now()),
+            )
+
+    def ledger_update(self, invocation_id: str, *, state: str, steps: list, result: Any = None, error: dict | None = None) -> None:
+        with self._tx() as db:
+            db.execute(
+                "UPDATE invocations SET state=?, steps=?, result=?, error=?, updated_at=? WHERE invocation_id=?",
+                (state, json.dumps(steps), None if result is None else json.dumps(result),
+                 None if error is None else json.dumps(error), now(), invocation_id),
+            )
+
+
+def _inv_row(r: sqlite3.Row) -> dict:
+    return {
+        "invocation_id": r["invocation_id"], "actor": r["actor"], "idempotency_key": r["idempotency_key"],
+        "request_digest": r["request_digest"], "request": json.loads(r["request"]), "state": r["state"],
+        "steps": json.loads(r["steps"]), "result": json.loads(r["result"]) if r["result"] else None,
+        "error": json.loads(r["error"]) if r["error"] else None, "created_at": r["created_at"], "updated_at": r["updated_at"],
+    }
+
+
+def _rev_key(rev: str):
+    return tuple(int(p) if p.isdigit() else p for p in re.split(r"[.]", rev))
