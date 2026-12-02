@@ -52,6 +52,12 @@ class TokenFileAuth:
     def __init__(self, path: str | Path) -> None:
         data = json.loads(Path(path).read_text())
         self._tokens = data.get("tokens", {})
+        for rec in self._tokens.values():
+            for part in ("actor_id", "namespace"):
+                if not isinstance(rec.get(part), str) or not rec[part] or "/" in rec[part]:
+                    # the principal is "<namespace>/<actor_id>"; a slash in either part would make two
+                    # different identities spell the same principal
+                    raise ValueError(f"token file: {part} must be a non-empty string without '/'")
 
     def authenticate(self, bearer: str) -> Actor | None:
         if not bearer:

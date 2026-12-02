@@ -31,6 +31,18 @@ def test_status_and_replay_release_results_only_under_current_rights(gateway, ca
            "arguments": {"project_id": "demo-notes", "state": "open", "limit": 3}}
     first = gateway.execute(ALICE, req)
     inv_id = first["invocation_id"]
+    real, calls = gateway.adapters["fixture"], []
+
+    class Counting:
+        def invoke(self, op, args, ctx):
+            calls.append(ctx.call_key)
+            return real.invoke(op, args, ctx)
+
+        def reconcile(self, op, args, ctx):
+            calls.append(ctx.call_key)
+            return real.reconcile(op, args, ctx)
+
+    gateway.adapters["fixture"] = Counting()
     assert gateway.execute(ALICE, req)["replayed"] is True
     grant = gateway.policy.actors["demo/alice"]
 
@@ -51,6 +63,7 @@ def test_status_and_replay_release_results_only_under_current_rights(gateway, ca
     # history is kept, and full rights release it again unchanged
     grant["programs"] = ["*"]
     assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["result"] == first["result"]
+    assert calls == []  # no denied or released read touched the target
 
 
 def test_principal_is_namespace_qualified(gateway):
@@ -146,3 +159,84 @@ def test_generation_not_state_decides_who_holds_an_invocation(catalog):
     # a resume that read the earlier unknown state cannot claim the later one
     assert catalog.ledger_claim("inv-gen", stale_reader["generation"], ("outcome_unknown",), "running") is None
     assert catalog.ledger_get("inv-gen")["state"] == "outcome_unknown"
+
+
+def test_a_claim_keeps_a_step_the_holder_dispatched_after_the_claimer_read(gateway, catalog, fixture_adapter):
+    from conftest import project_card
+    from test_gateway import v1_request
+
+    card = project_card("demo-work")  # a direct write with no idempotency and no reconciliation
+    card["project_id"] = "demo-raw"
+    op = card["operations"][1]
+    op["exec"].update({"idempotency": "unsupported", "direct_call": True, "implements": "raw.create/1"})
+    op["exec"]["adapter"]["config"]["dataset"] = "demo-raw"
+    card["operations"] = [op]
+    catalog.register_project(card)
+    real = gateway.adapters["fixture"]
+    entered, release, calls, box = threading.Event(), threading.Event(), [], {}
+
+    class Holder:
+        def invoke(self, op, args, ctx):
+            calls.append(ctx.call_key)
+            box["id"] = ctx.invocation_id
+            entered.set()
+            release.wait(5)
+            return real.invoke(op, args, ctx)
+
+        def reconcile(self, op, args, ctx):
+            return real.reconcile(op, args, ctx)
+
+    gateway.adapters["fixture"] = Holder()
+    cur = catalog.operation("demo-raw", "tasks.create")
+    req = v1_request(cur, input={"title": "raw"})
+    t = threading.Thread(target=lambda: box.update(
+        err=code_of(lambda: gateway.execute(ALICE, {"capability_request": req})).code))
+    t.start()
+    assert entered.wait(5)
+    # the claimer read the invocation before the holder recorded its dispatched step
+    read_before = {"generation": 1}
+    assert catalog.ledger_claim(box["id"], read_before["generation"], ("running",), "outcome_unknown",
+                                unknown_dispatched=True) == 2
+    assert [s["state"] for s in catalog.ledger_get(box["id"])["steps"]] == ["outcome_unknown"]
+    release.set()
+    t.join(5)
+    assert box["err"] == "INVOCATION_CLAIMED"
+    e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": box["id"]}))
+    assert e.code == "OUTCOME_UNKNOWN" and "not retried" in e.message
+    assert len(calls) == 1
+
+
+def test_token_identities_cannot_contain_the_principal_separator(tmp_path):
+    import json
+    from custodium.ports import TokenFileAuth
+
+    f = tmp_path / "tokens.json"
+    f.write_text(json.dumps({"tokens": {"0" * 64: {"actor_id": "b/c", "namespace": "a"}}}))
+    with pytest.raises(ValueError):
+        TokenFileAuth(f)
+
+
+def test_concurrent_first_requests_with_one_key_become_a_replay(gateway, catalog, monkeypatch):
+    req = {"program_id": TITLES, "idempotency_key": "same",
+           "arguments": {"project_id": "demo-work", "state": "open", "limit": 1}}
+    first = gateway.execute(ALICE, req)
+    real = catalog.ledger_by_key
+    seen = []
+
+    def raced(actor, key):  # the second request looked up the key before the first one inserted it
+        seen.append(key)
+        return None if len(seen) == 1 else real(actor, key)
+
+    monkeypatch.setattr(catalog, "ledger_by_key", raced)
+    out = gateway.execute(ALICE, req)
+    assert out["replayed"] is True and out["invocation_id"] == first["invocation_id"]
+
+
+def test_cancel_with_a_stale_read_retries_and_still_cancels(gateway, catalog):
+    inv_id = unknown_add(gateway, "stale-cancel")
+    stale = catalog.ledger_get(inv_id)
+    # another call takes the invocation over after the cancel read it
+    assert catalog.ledger_claim(inv_id, stale["generation"], ("outcome_unknown",), "running") is not None
+    out = gateway._cancel(stale)
+    assert out["state"] == "cancelled"
+    assert catalog.ledger_get(inv_id)["state"] == "cancelled"

@@ -252,7 +252,8 @@ def test_invocation_left_running_by_a_crash_resumes_as_unknown(gateway, catalog,
     inv = catalog.ledger_get(err.details["invocation_id"])
     # simulate a gateway that died after dispatch: the step stays dispatched, the invocation running
     steps = [dict(s, state="dispatched") for s in inv["steps"]]
-    assert catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running", steps=steps)
+    g = catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running")
+    catalog.ledger_update(inv["invocation_id"], g, state="running", steps=steps)
     assert gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv["invocation_id"]})["state"] == "running"
     monkeypatch.setattr(gw_mod, "STALE_RUNNING_S", 0)
     out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv["invocation_id"]})

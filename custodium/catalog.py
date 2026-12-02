@@ -370,7 +370,7 @@ class Catalog:
         inv["generation"] = 1
 
     def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
-                     steps: list | None = None, error: dict | None = None) -> int | None:
+                     unknown_dispatched: bool = False, error: dict | None = None) -> int | None:
         """Take an invocation over: succeeds only if nobody changed it since `generation` was read.
 
         Returns the new generation, or None when another call claimed or finished it first. Every
@@ -378,13 +378,20 @@ class Catalog:
         """
         marks = ",".join("?" * len(from_states))
         sets, params = ["state=?", "generation=generation+1", "updated_at=?"], [state, now()]
-        if steps is not None:
-            sets.append("steps=?")
-            params.append(json.dumps(steps))
         if error is not None:
             sets.append("error=?")
             params.append(json.dumps(error))
         with self._tx() as db:
+            if unknown_dispatched:
+                # Read the steps inside this transaction. The holder writes steps without changing the
+                # generation, so a copy read before the claim could drop a step it dispatched meanwhile,
+                # and a later resume would then call that operation again without its idempotency guard.
+                row = db.execute("SELECT steps FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
+                if row is not None:
+                    steps = [dict(s, state="outcome_unknown") if s["state"] == "dispatched" else s
+                             for s in json.loads(row["steps"])]
+                    sets.append("steps=?")
+                    params.append(json.dumps(steps))
             cur = db.execute(f"UPDATE invocations SET {', '.join(sets)} WHERE invocation_id=? AND generation=? "
                              f"AND state IN ({marks})", (*params, invocation_id, generation, *from_states))
             return generation + 1 if cur.rowcount == 1 else None

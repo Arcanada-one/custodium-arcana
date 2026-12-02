@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import re
 import uuid
 from importlib import resources
@@ -224,7 +225,7 @@ class Gateway:
                 # The holder has not written for a long time. That is not proof it stopped, so the takeover
                 # is a conditional claim: the old holder's next write fails and it cannot dispatch again.
                 g = self.catalog.ledger_claim(inv_id, inv["generation"], ("running",), "outcome_unknown",
-                                              steps=_unknown_dispatched(inv["steps"]))
+                                              unknown_dispatched=True)
                 inv = self.catalog.ledger_get(inv_id)
                 if g is None and inv["state"] == "running":
                     raise CustodiumError(INVOCATION_CLAIMED, "another call holds this invocation", invocation_id=inv_id)
@@ -289,7 +290,11 @@ class Gateway:
                 return self._envelope(prior, replayed=True)
         inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.principal, "idempotency_key": key,
                "request_digest": rdig, "request": request, "state": "running", "steps": []}
-        self.catalog.ledger_create(inv)
+        try:
+            self.catalog.ledger_create(inv)
+        except sqlite3.IntegrityError:
+            # a concurrent first request with the same key won the insert: answer as its replay
+            return self._start(actor, request, key)
         return self._drive(actor, inv, inv["generation"])
 
     def _release_check(self, actor: Actor, inv: dict) -> None:
@@ -318,7 +323,7 @@ class Gateway:
         while inv["state"] in ("running", "outcome_unknown"):
             g = self.catalog.ledger_claim(
                 inv["invocation_id"], inv["generation"], ("running", "outcome_unknown"), "cancelled",
-                steps=_unknown_dispatched(inv["steps"]),
+                unknown_dispatched=True,
                 error={"code": "CANCELLED", "message": "cancelled; external effects already applied are not rolled back"})
             inv = self.catalog.ledger_get(inv["invocation_id"])
             if g is not None:
@@ -472,10 +477,6 @@ class Gateway:
 def _public_steps(steps: list[dict]) -> list[dict]:
     """Redacted evidence: digests and states only, never arguments or results."""
     return [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps]
-
-
-def _unknown_dispatched(steps: list[dict]) -> list[dict]:
-    return [dict(s, state="outcome_unknown") if s["state"] == "dispatched" else s for s in steps]
 
 
 def _store_steps(steps: list[dict]) -> list[dict]:
