@@ -19,6 +19,7 @@ Read the README, technical specification, security model, cache contract and the
 ## Change discipline
 
 - For work managed by Arcanada, follow the owner's canonical main-only delivery policy supplied through the authorized project bootstrap. Coordinate changes in the existing main checkout with one integrator, run the minimum checks relevant to the change, and publish only by fast-forward to main. Do not create feature branches or new PR/MRs. Preserve other contributors' work, authorized access, public-content hygiene and concrete changed security or data-risk checks. Never approve your own protected change.
+- For Arcanada-managed implementation, use the one canonical physical source directory on main, shared by all agents. Name it and assigned paths in implementation briefs; only the integrator mutates Git state. Never create an additional clone, worktree, copied or exported implementation source, or alternate checkout/index, including temporary, detached, container or second-host variants. Coordinate contention in the existing directory.
 - Follow the implementation environment and native task tracker required by the deployment owner. Documentation package identifiers are not task records.
 - Include the concrete compatibility impact, verification and migration path for contract changes.
 - Keep authoritative metadata and derived search projections separate. A search-index hit is not authorization or version truth.
