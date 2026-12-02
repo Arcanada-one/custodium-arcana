@@ -23,6 +23,11 @@ class Actor:
     audience: str = "custodium"
     expires_at: str | None = None
 
+    @property
+    def principal(self) -> str:
+        """The namespace-qualified identity that owns invocations and keys policy grants."""
+        return f"{self.namespace}/{self.actor_id}"
+
 
 class AuthPort(Protocol):
     def authenticate(self, bearer: str) -> Actor | None: ...
@@ -67,10 +72,11 @@ class TokenFileAuth:
 class FilePolicy:
     """Default-deny grants.
 
-    {"actors": {"<actor_id>": {"projects": {"<project_id>": ["read", "write_reversible"]},
+    {"actors": {"<namespace>/<actor_id>": {"projects": {"<project_id>": ["read", "write_reversible"]},
                                 "visible": ["<project_id>"], "programs": ["<program_id>" | "*"]}}}
 
-    A project the actor may not see behaves exactly like a project that does not exist. A
+    Grants are keyed by the namespace-qualified principal, so the same actor_id in another
+    namespace gets nothing. A project the actor may not see behaves exactly like a project that does not exist. A
     visible project without the needed effect returns AUTHZ_DENIED.
     """
 
@@ -81,7 +87,7 @@ class FilePolicy:
         return cls(actors=json.loads(Path(path).read_text()).get("actors", {}))
 
     def _grant(self, actor: Actor) -> dict:
-        return self.actors.get(actor.actor_id, {})
+        return self.actors.get(actor.principal, {})
 
     def visible_projects(self, actor: Actor) -> set[str]:
         g = self._grant(actor)

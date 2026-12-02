@@ -15,7 +15,7 @@ from .catalog import RISK_ORDER, Catalog, now, signature
 from .digest import digest
 from .errors import (
     ARGUMENTS_REQUIRED, AUTHZ_DENIED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
-    INVALID_REQUEST, NOT_FOUND, OUTCOME_UNKNOWN, PROGRAM_REQUIRED, STALE_CONTRACT, UNAVAILABLE, UPSTREAM_ERROR,
+    INVALID_REQUEST, INVOCATION_CLAIMED, NOT_FOUND, OUTCOME_UNKNOWN, PROGRAM_REQUIRED, STALE_CONTRACT, UNAVAILABLE, UPSTREAM_ERROR,
     CustodiumError, OutcomeUnknown,
 )
 from .ports import Actor, Adapter, CallContext, PolicyPort, SecretsPort
@@ -213,24 +213,24 @@ class Gateway:
             if not inv_id:
                 raise CustodiumError(ARGUMENTS_REQUIRED, "invocation_id is required", missing=["invocation_id"])
             inv = self.catalog.ledger_get(inv_id)
-            if inv is None or inv["actor"] != actor.actor_id:
+            if inv is None or inv["actor"] != actor.principal:
                 raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+            self._release_check(actor, inv)
             if mode == "status":
                 return self._envelope(inv)
             if mode == "cancel":
-                if inv["state"] in ("succeeded", "failed", "cancelled"):
-                    return self._envelope(inv)
-                self.catalog.ledger_update(inv_id, state="cancelled", steps=inv["steps"],
-                                           error={"code": "CANCELLED", "message": "cancelled; external effects already applied are not rolled back"})
-                return self._envelope(self.catalog.ledger_get(inv_id))
+                return self._cancel(inv)
             if inv["state"] == "running" and _age_s(inv["updated_at"]) >= STALE_RUNNING_S:
-                # the gateway stopped mid-invocation: a dispatched call may or may not have landed
-                steps = [dict(s, state="outcome_unknown") if s["state"] == "dispatched" else s for s in inv["steps"]]
-                self.catalog.ledger_update(inv_id, state="outcome_unknown", steps=steps)
+                # The holder has not written for a long time. That is not proof it stopped, so the takeover
+                # is a conditional claim: the old holder's next write fails and it cannot dispatch again.
+                g = self.catalog.ledger_claim(inv_id, inv["generation"], ("running",), "outcome_unknown",
+                                              steps=_unknown_dispatched(inv["steps"]))
                 inv = self.catalog.ledger_get(inv_id)
+                if g is None and inv["state"] == "running":
+                    raise CustodiumError(INVOCATION_CLAIMED, "another call holds this invocation", invocation_id=inv_id)
             if inv["state"] != "outcome_unknown":
                 return self._envelope(inv)
-            return self._drive(actor, inv)
+            return self._resume(actor, inv)
         if req.get("capability_request") is not None:
             return self._direct(actor, req)
         program_id = req.get("program_id")
@@ -279,19 +279,60 @@ class Gateway:
         if key is not None:
             if not isinstance(key, str) or not 1 <= len(key) <= 256:
                 raise CustodiumError(INVALID_REQUEST, "idempotency_key must be a string of 1-256 characters")
-            prior = self.catalog.ledger_by_key(actor.actor_id, key)
+            prior = self.catalog.ledger_by_key(actor.principal, key)
             if prior is not None:
                 if prior["request_digest"] != rdig:
                     raise CustodiumError(IDEMPOTENCY_CONFLICT, "this idempotency_key was used for a different request")
+                self._release_check(actor, prior)
                 if prior["state"] == "outcome_unknown":
-                    return self._drive(actor, prior)
+                    return self._resume(actor, prior)
                 return self._envelope(prior, replayed=True)
-        inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.actor_id, "idempotency_key": key,
+        inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.principal, "idempotency_key": key,
                "request_digest": rdig, "request": request, "state": "running", "steps": []}
         self.catalog.ledger_create(inv)
-        return self._drive(actor, inv)
+        return self._drive(actor, inv, inv["generation"])
 
-    def _drive(self, actor: Actor, inv: dict) -> dict:
+    def _release_check(self, actor: Actor, inv: dict) -> None:
+        """Owning an invocation is not enough: its state and result are released only under current rights.
+
+        A project the caller can no longer see makes the invocation look nonexistent; a visible project
+        whose effect was withdrawn answers AUTHZ_DENIED. The stored history itself is never erased.
+        """
+        request = inv["request"]
+        visible = self.policy.visible_projects(actor)
+        if request["kind"] == "program" and not self.policy.allows_program(actor, request["program_id"]):
+            raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+        needs = [(s["project_id"], s["risk_class"]) for s in inv["steps"]]
+        if request["kind"] == "operation":
+            op = self.catalog.operation(request["project_id"], request["operation_id"])
+            needs.append((request["project_id"], op["exec"]["risk_class"] if op else "read"))
+        for pid, _ in needs:
+            if pid not in visible:
+                raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+        for pid, risk in needs:
+            if not self.policy.allows(actor, pid, risk):
+                raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
+                                     project_id=pid, needed=risk)
+
+    def _cancel(self, inv: dict) -> dict:
+        while inv["state"] in ("running", "outcome_unknown"):
+            g = self.catalog.ledger_claim(
+                inv["invocation_id"], inv["generation"], ("running", "outcome_unknown"), "cancelled",
+                steps=_unknown_dispatched(inv["steps"]),
+                error={"code": "CANCELLED", "message": "cancelled; external effects already applied are not rolled back"})
+            inv = self.catalog.ledger_get(inv["invocation_id"])
+            if g is not None:
+                break
+        return self._envelope(inv)
+
+    def _resume(self, actor: Actor, inv: dict) -> dict:
+        g = self.catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running")
+        if g is None:
+            raise CustodiumError(INVOCATION_CLAIMED, "another call resumed or finished this invocation first",
+                                 invocation_id=inv["invocation_id"])
+        return self._drive(actor, inv, g)
+
+    def _drive(self, actor: Actor, inv: dict, gen: int) -> dict:
         request = inv["request"]
         steps: list[dict] = list(inv["steps"])
         done = {s["call_key"]: s for s in steps}
@@ -339,7 +380,8 @@ class Gateway:
                 steps[:] = [s for s in steps if s["call_key"] != call_key]
             steps.append(step)
             done[call_key] = step
-            self.catalog.ledger_update(inv_id, state="running", steps=_store_steps(steps))
+            # the pre-dispatch write is the fence: a holder that lost its claim fails here and never dispatches
+            self.catalog.ledger_update(inv_id, gen, state="running", steps=_store_steps(steps))
             if prev is not None:
                 idem = op["exec"]["idempotency"]
                 if idem == "reconcile_only":
@@ -369,6 +411,8 @@ class Gateway:
                 result = call_one({"project_id": request["project_id"], "operation_id": request["operation_id"],
                                    "args": request["arguments"]}, f"{inv_id}:0:0", None, None)
             else:
+                if not self.policy.allows_program(actor, request["program_id"]):
+                    raise CustodiumError(NOT_FOUND, "no visible object has this id")
                 p = self.catalog.program(request["program_id"], request["revision"])
                 if p is None or p["contract_digest"] != request["contract_digest"]:
                     raise CustodiumError(STALE_CONTRACT, "the program revision is no longer current")
@@ -389,11 +433,13 @@ class Gateway:
                 result = run_program(p["source"], request["arguments"], lim, dispatch, RunTrace())
                 _validate_args(m["output_schema"], result, request["program_id"] + " output")
         except CustodiumError as exc:
+            if exc.code == INVOCATION_CLAIMED:
+                raise  # the new holder owns the record now
             state = "outcome_unknown" if exc.code == OUTCOME_UNKNOWN and any(
                 s["state"] == "outcome_unknown" for s in steps) else "failed"
-            self.catalog.ledger_update(inv_id, state=state, steps=_store_steps(steps), error=exc.to_dict())
+            self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
             raise
-        self.catalog.ledger_update(inv_id, state="succeeded", steps=_store_steps(steps), result=result)
+        self.catalog.ledger_update(inv_id, gen, state="succeeded", steps=_store_steps(steps), result=result)
         return self._envelope(self.catalog.ledger_get(inv_id))
 
     def _record(self, step: dict, op: dict, result: Any, reconciled: bool = False) -> Any:
@@ -426,6 +472,10 @@ class Gateway:
 def _public_steps(steps: list[dict]) -> list[dict]:
     """Redacted evidence: digests and states only, never arguments or results."""
     return [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps]
+
+
+def _unknown_dispatched(steps: list[dict]) -> list[dict]:
+    return [dict(s, state="outcome_unknown") if s["state"] == "dispatched" else s for s in steps]
 
 
 def _store_steps(steps: list[dict]) -> list[dict]:

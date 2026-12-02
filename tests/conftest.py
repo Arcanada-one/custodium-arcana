@@ -13,11 +13,11 @@ ALICE = Actor("alice", "demo")
 BOB = Actor("bob", "demo")
 
 POLICY = {
-    "alice": {"projects": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"], "demo-http": ["read"],
+    "demo/alice": {"projects": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"], "demo-http": ["read"],
                            "demo-raw": ["write_reversible"]},
               "programs": ["*"]},
     # bob sees demo-work metadata and may read it, but may not write; demo-notes is hidden from him
-    "bob": {"projects": {"demo-work": ["read"]}, "programs": ["items.titles", "items.add"]},
+    "demo/bob": {"projects": {"demo-work": ["read"]}, "programs": ["items.titles", "items.add"]},
 }
 
 

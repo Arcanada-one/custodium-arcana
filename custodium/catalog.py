@@ -18,7 +18,7 @@ from typing import Any, Iterable
 import jsonschema
 
 from .digest import digest, digest_bytes
-from .errors import INVALID_REQUEST, CustodiumError
+from .errors import INVALID_REQUEST, INVOCATION_CLAIMED, CustodiumError
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privileged": 3}
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS invocations (
   invocation_id TEXT PRIMARY KEY, actor TEXT NOT NULL, idempotency_key TEXT, request_digest TEXT NOT NULL,
   request TEXT NOT NULL, state TEXT NOT NULL, steps TEXT NOT NULL, result TEXT, error TEXT,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1);
 CREATE UNIQUE INDEX IF NOT EXISTS invocations_idem ON invocations(actor, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
 """
@@ -88,6 +88,9 @@ class Catalog:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(invocations)")}
+        if "generation" not in cols:  # catalogs created by 0.1.0
+            self.db.execute("ALTER TABLE invocations ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
 
     def _q(self, sql: str, params: tuple = ()) -> "_Rows":
         """Reads take the same lock as write transactions, so a reader never sees half a publication."""
@@ -358,19 +361,47 @@ class Catalog:
     def ledger_create(self, inv: dict) -> None:
         with self._tx() as db:
             db.execute(
-                "INSERT INTO invocations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO invocations (invocation_id, actor, idempotency_key, request_digest, request, state, steps,"
+                " result, error, created_at, updated_at, generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
                 (inv["invocation_id"], inv["actor"], inv.get("idempotency_key"), inv["request_digest"],
                  json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
+        inv["generation"] = 1
 
-    def ledger_update(self, invocation_id: str, *, state: str, steps: list, result: Any = None, error: dict | None = None) -> None:
+    def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
+                     steps: list | None = None, error: dict | None = None) -> int | None:
+        """Take an invocation over: succeeds only if nobody changed it since `generation` was read.
+
+        Returns the new generation, or None when another call claimed or finished it first. Every
+        later write by the previous holder fails, so at most one holder can dispatch or finish it.
+        """
+        marks = ",".join("?" * len(from_states))
+        sets, params = ["state=?", "generation=generation+1", "updated_at=?"], [state, now()]
+        if steps is not None:
+            sets.append("steps=?")
+            params.append(json.dumps(steps))
+        if error is not None:
+            sets.append("error=?")
+            params.append(json.dumps(error))
         with self._tx() as db:
-            db.execute(
-                "UPDATE invocations SET state=?, steps=?, result=?, error=?, updated_at=? WHERE invocation_id=?",
+            cur = db.execute(f"UPDATE invocations SET {', '.join(sets)} WHERE invocation_id=? AND generation=? "
+                             f"AND state IN ({marks})", (*params, invocation_id, generation, *from_states))
+            return generation + 1 if cur.rowcount == 1 else None
+
+    def ledger_update(self, invocation_id: str, generation: int, *, state: str, steps: list, result: Any = None,
+                      error: dict | None = None) -> None:
+        """Write by the current holder only: a running invocation at the generation it claimed."""
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE invocations SET state=?, steps=?, result=?, error=?, updated_at=? "
+                "WHERE invocation_id=? AND generation=? AND state='running'",
                 (state, json.dumps(steps), None if result is None else json.dumps(result),
-                 None if error is None else json.dumps(error), now(), invocation_id),
+                 None if error is None else json.dumps(error), now(), invocation_id, generation),
             )
+            if cur.rowcount != 1:
+                raise CustodiumError(INVOCATION_CLAIMED, "another call took this invocation over; this one stopped",
+                                     invocation_id=invocation_id)
 
 
 def _inv_row(r: sqlite3.Row) -> dict:
@@ -379,6 +410,7 @@ def _inv_row(r: sqlite3.Row) -> dict:
         "request_digest": r["request_digest"], "request": json.loads(r["request"]), "state": r["state"],
         "steps": json.loads(r["steps"]), "result": json.loads(r["result"]) if r["result"] else None,
         "error": json.loads(r["error"]) if r["error"] else None, "created_at": r["created_at"], "updated_at": r["updated_at"],
+        "generation": r["generation"],
     }
 
 

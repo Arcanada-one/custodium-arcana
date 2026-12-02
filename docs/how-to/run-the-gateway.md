@@ -1,6 +1,6 @@
 # Run the portable gateway
 
-This guide starts Custodium 0.1.0 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
+This guide starts Custodium 0.2.0 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
 
 ## 1. Install
 
@@ -30,7 +30,7 @@ import hashlib, json, sys
 print(json.dumps({"tokens": {hashlib.sha256(sys.argv[1].encode()).hexdigest(): {"actor_id": "dev", "namespace": "demo"}}}))
 PY
 cat > ./runtime-data/policy.json <<'JSON'
-{"actors": {"dev": {"projects": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"]}, "programs": ["*"]}}}
+{"actors": {"demo/dev": {"projects": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"]}, "programs": ["*"]}}}
 JSON
 ```
 
@@ -47,8 +47,8 @@ curl -s http://127.0.0.1:8790/health
 With Docker, build the image and mount the same directory:
 
 ```bash
-docker build -t custodium:0.1.0 .
-docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.1.0 \
+docker build -t custodium:0.2.0 .
+docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.2.0 \
   serve --catalog /srv/data/catalog.db --policy /srv/data/policy.json --tokens /srv/data/tokens.json --fixtures --host 0.0.0.0
 ```
 
@@ -65,6 +65,10 @@ Then ask the agent, for example, to list the titles of open tasks in `demo-work`
 - `mode: run` runs a program with typed `arguments`; `mode: reuse` does the same but requires the `expected_contract_digest` you already hold and returns `STALE_CONTRACT` if it changed.
 - `capability_request` takes a CapabilityRequest v1 for an operation registered with `direct_call: true`; other operations answer `PROGRAM_REQUIRED`.
 - A write whose reply is lost returns `OUTCOME_UNKNOWN` with an `invocation_id`. `mode: resume` retries only operations with `target_key` idempotency (the same provider key is reused) or reconciles `reconcile_only` operations; others stay unknown and are not repeated. `mode: status` and `mode: cancel` take the same id. Cancel never claims a rollback.
+- Policy grants are keyed by the namespace-qualified principal `<namespace>/<actor_id>`. The same `actor_id` in another namespace gets no grant and sees no invocation.
+- Owning an invocation is not enough to read it. `status`, `resume`, `cancel` and an idempotent replay re-check current rights: the program grant and every project and effect the invocation touched. A project the caller can no longer see makes the invocation look nonexistent (`NOT_FOUND`); a withdrawn effect on a visible project returns `AUTHZ_DENIED`. The stored history is kept.
+- Each invocation has a generation. A resume, a stale-running takeover and a cancel take it over with a conditional write against the generation they read. Every later write by the previous holder fails with `INVOCATION_CLAIMED`, and the holder's write before each dispatch is that fence, so a fenced holder never dispatches again. A call already in flight when the fence moved stays `outcome_unknown` and is retried only under the rules above. No database transaction is held across an external call.
+- Upgrading from 0.1.0: the catalog gains the `generation` column on first open. Grant keys must be renamed to `<namespace>/<actor_id>`. Invocations recorded by 0.1.0 stay in the ledger but are owned by the bare `actor_id`, so callers no longer see them. Rolling back to 0.1.0 needs the catalog file from before the upgrade, because 0.1.0 cannot insert into the wider table.
 - Returned evidence holds digests of arguments and results, never their values or any credential.
 
 ## Program confinement
