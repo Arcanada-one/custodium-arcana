@@ -1,0 +1,586 @@
+{
+  "schema": "CustodiumEcosystemCoverage/v1",
+  "observed_date": "2026-12-01",
+  "document_status": "design_baseline_not_runtime_attestation",
+  "public_source": "https://arcanada.ai/en/ecosystem",
+  "scope_rule": "Every agent and cross-project API effect in the adopted Arcanada scope uses the common authorization and execution boundary. Library, static, research and archived repositories receive explicit applicability dispositions.",
+  "observed_populations": {
+    "space_registry_project_records": 17,
+    "public_catalogue_records": 51,
+    "accessible_organization_repositories": 92
+  },
+  "count_semantics": "These overlapping populations count different entities. They cannot be added together or used interchangeably as a migration denominator. The new Custodium repository is excluded from the pre-bootstrap snapshot.",
+  "repository_coverage_summary": [
+    {
+      "category": "runtime_foundations",
+      "repository_count": 10,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "runtime_products_or_candidates",
+      "repository_count": 20,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "agent_workers_or_orchestrators",
+      "repository_count": 7,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "observability_infrastructure",
+      "repository_count": 5,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "libraries_build_tools_and_clients",
+      "repository_count": 9,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "websites_and_frontends",
+      "repository_count": 18,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "knowledge_research_and_governance",
+      "repository_count": 19,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "archives_and_test_fixtures",
+      "repository_count": 3,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    },
+    {
+      "category": "owner_classification_required",
+      "repository_count": 1,
+      "classification_basis": "preliminary repository-purpose assessment; owner validation required"
+    }
+  ],
+  "public_projects": [
+    {
+      "project_id": "contract-place",
+      "display_name": "Knowledge Contract Arcana",
+      "integration_class": "knowledge_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Package metadata, access-checked retrieval and knowledge ingestion; retain the knowledge owner's admission rules.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "canon-arcana",
+      "display_name": "Canon Arcana",
+      "integration_class": "governance_source",
+      "proposed_wave": "W4",
+      "integration_requirement": "Versioned policy source and package publication; compiled policy remains independently admitted.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "doclab-arcana",
+      "display_name": "Doclab Arcana",
+      "integration_class": "local_stand",
+      "proposed_wave": "W4",
+      "integration_requirement": "Bounded job submission, status and artifact handles through an approved local adapter; preserve local processing placement.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "prime-agent",
+      "display_name": "Prime Agent",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W2",
+      "integration_requirement": "Knowledge-collection requests and evidence intake through the shared client.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "verdicus",
+      "display_name": "Verdicus",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Translation and analysis requests through registered model and document operations.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "auth-arcana",
+      "display_name": "Auth Arcana",
+      "integration_class": "foundation_authority",
+      "proposed_wave": "W0",
+      "integration_requirement": "Identity, audience, scopes, membership and revocation; use fixed trusted bootstrap clients.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "transcribator",
+      "display_name": "Transcribator",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Transcription job lifecycle and authorized media handles; preserve stream and job semantics.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "ops-bot",
+      "display_name": "Arcanada Ops Bot",
+      "integration_class": "operations_service",
+      "proposed_wave": "W3",
+      "integration_requirement": "Read status first; commands and incident actions keep their existing effect policy.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "datarim",
+      "display_name": "Datarim",
+      "integration_class": "library_framework",
+      "proposed_wave": "W4",
+      "integration_requirement": "Its API-using adapters consume the shared client; no requirement to turn a framework into a network service.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "disk-arcana",
+      "display_name": "Disk Arcana",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W3",
+      "integration_requirement": "Authorize file operations and transfer handles; keep large data out of model context.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "munera",
+      "display_name": "Muneral",
+      "integration_class": "task_authority",
+      "proposed_wave": "W1",
+      "integration_requirement": "Pilot task reads, then bounded writes in W2; task lifecycle authority stays with Muneral.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "support",
+      "display_name": "Arcanada Support Center",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Access-checked ticket search, updates and engineering handoffs.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "agent-dreamer",
+      "display_name": "Agent Dreamer",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W2",
+      "integration_requirement": "Search and approved organization of knowledge; reusable programs retain source dependencies.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "email-agent",
+      "display_name": "Email Agent",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W3",
+      "integration_requirement": "Read and classification separately from send/archive/delete effects.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "scrutator",
+      "display_name": "Scrutator",
+      "integration_class": "retrieval_projection",
+      "proposed_wave": "W0",
+      "integration_requirement": "First retrieval stage for both method descriptors and approved reusable programs; no authorization authority.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "long-term-memory",
+      "display_name": "Long Term Memory",
+      "integration_class": "knowledge_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Scoped recall and ingestion; no implicit use of generative LTM reranking for tool discovery.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "model-connector",
+      "display_name": "Model Connector",
+      "integration_class": "foundation_authority",
+      "proposed_wave": "W0",
+      "integration_requirement": "Model/provider routing and metering; Jev ambiguity fallback uses its admitted typed decision surface.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arca-assistant",
+      "display_name": "Arcanada Assistant",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W1",
+      "integration_requirement": "Thin discovery/execute client; no provider credentials in prompts or tool code.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arcanada-status",
+      "display_name": "Arcanada Status",
+      "integration_class": "public_status_surface",
+      "proposed_wave": "W1",
+      "integration_requirement": "Sanitized read-only status adapter; infrastructure changes are separate operations.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arcanada-agent-system",
+      "display_name": "Arcanada Agent System",
+      "integration_class": "agent_runtime",
+      "proposed_wave": "W1",
+      "integration_requirement": "Reuse the capability execution boundary; bind every nested operation to its authorization and receipt.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "adsessor",
+      "display_name": "Adsessor",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W4",
+      "integration_requirement": "Meeting and live-assistance operations when admitted; consent and media scope remain enforced.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "legal-arcana",
+      "display_name": "Legal Arcana",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W4",
+      "integration_requirement": "Versioned policy retrieval and consent operations when admitted; search results do not authorize effects.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "cubrim",
+      "display_name": "Cubrim",
+      "integration_class": "research_and_runtime",
+      "proposed_wave": "W4",
+      "integration_requirement": "Bounded compression/experiment jobs and artifact handles; benchmark claims need their own evidence.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arcanada-ecosystem",
+      "display_name": "Arcanada Ecosystem",
+      "integration_class": "portfolio",
+      "proposed_wave": "W0",
+      "integration_requirement": "Own the scope reconciliation and rollout policy; the catalogue is not a runtime service.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "billing-arcana",
+      "display_name": "Billing Arcana",
+      "integration_class": "high_impact_product",
+      "proposed_wave": "W3",
+      "integration_requirement": "Usage/account reads before financial mutations; require idempotency and reconciliation.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "conversion-arcana",
+      "display_name": "Conversion Arcana",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Bounded conversion jobs with schema-checked inputs and artifact references.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "overlook",
+      "display_name": "Overlook",
+      "integration_class": "observability_surface",
+      "proposed_wave": "W4",
+      "integration_requirement": "Read-only incident/status views when available; separate control actions.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "consilium",
+      "display_name": "Consilium",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W2",
+      "integration_requirement": "Model orchestration and evidence retrieval through the common client and budgets.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "voice-agent",
+      "display_name": "Voice Agent",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W4",
+      "integration_requirement": "Speech and commands through approved model/media operations when available.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "argana-ai",
+      "display_name": "Argana AI",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W2",
+      "integration_requirement": "Personal-assistant requests with end-user and agent identities preserved.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "publisher",
+      "display_name": "Publisher",
+      "integration_class": "high_impact_product",
+      "proposed_wave": "W3",
+      "integration_requirement": "Retain the existing publication authority and destination rules; Code Mode cannot bypass them.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "managed-spaces",
+      "display_name": "Managed Project Spaces",
+      "integration_class": "configuration_source",
+      "proposed_wave": "W0",
+      "integration_requirement": "Resolve private routes from the existing configuration authority; never put infrastructure values in public manifests.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "shared-component-library",
+      "display_name": "Shared Component Library",
+      "integration_class": "library_framework",
+      "proposed_wave": "W0",
+      "integration_requirement": "Reusable typed clients, validators and policy adapters; avoid copying them into every project.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "control-arcana",
+      "display_name": "Control Arcana",
+      "integration_class": "operator_surface",
+      "proposed_wave": "W3",
+      "integration_requirement": "Show the same request, effect and policy state; administrator UI does not bypass server authorization.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "wiki-arcana",
+      "display_name": "Wiki Arcana",
+      "integration_class": "knowledge_product",
+      "proposed_wave": "W2",
+      "integration_requirement": "Namespace-aware search, ingestion and graph traversal within admitted operations.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "talomnia",
+      "display_name": "Talomnia",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W3",
+      "integration_requirement": "Customer/worker identities, scoped work requests and evidence; preserve tenant and business boundaries.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "coworker",
+      "display_name": "Coworker",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W1",
+      "integration_requirement": "Delegated tool requests use the shared execution client and task-bound budgets.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arcanada-llm-proxy",
+      "display_name": "Arcanada LLM Proxy",
+      "integration_class": "compatibility_adapter",
+      "proposed_wave": "W2",
+      "integration_requirement": "Preserve compatibility and streaming while routing provider operations through admitted internal adapters.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "output-guard",
+      "display_name": "Output Guard",
+      "integration_class": "library_framework",
+      "proposed_wave": "W0",
+      "integration_requirement": "Reuse structured-output validation; repair never changes authorization or invents a successful effect.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "arcanada-dev-agent",
+      "display_name": "Arcanada Dev Agent",
+      "integration_class": "agent_consumer",
+      "proposed_wave": "W1",
+      "integration_requirement": "Use discovery and execution clients; disable ungoverned direct provider access after canary migration.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "fleet-watcher",
+      "display_name": "Fleet Watcher",
+      "integration_class": "observability_service",
+      "proposed_wave": "W3",
+      "integration_requirement": "Read-only health first; reversible control actions require explicit effect profiles.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "observability-stack",
+      "display_name": "Observability Stack",
+      "integration_class": "observability_service",
+      "proposed_wave": "W1",
+      "integration_requirement": "Ingest sanitized receipts and expose authorized queries; keep telemetry transport independent of LLM orchestration.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "infra-watchdog",
+      "display_name": "Infra Watchdog",
+      "integration_class": "observability_service",
+      "proposed_wave": "W3",
+      "integration_requirement": "Constrained scans/status; network and repair actions require separately admitted adapters.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "conversation-to-markdown",
+      "display_name": "Conversation to Markdown",
+      "integration_class": "local_client",
+      "proposed_wave": "W4",
+      "integration_requirement": "No runtime dependency for local export; any future remote operation uses the common adapter.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "orchestrator",
+      "display_name": "Orchestrator",
+      "integration_class": "planned_concept",
+      "proposed_wave": "W4",
+      "integration_requirement": "Apply the policy to future integrations; do not create a duplicate runtime under this catalogue concept.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "roles",
+      "display_name": "AI Agents Catalog",
+      "integration_class": "planned_surface",
+      "proposed_wave": "W4",
+      "integration_requirement": "Public catalogue content may be read without private capability enumeration; future actions use the shared boundary.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "academy",
+      "display_name": "Academy",
+      "integration_class": "planned_surface",
+      "proposed_wave": "W4",
+      "integration_requirement": "Static learning content needs no MCP server; future remote effects follow the common policy.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "store",
+      "display_name": "Store",
+      "integration_class": "planned_surface",
+      "proposed_wave": "W4",
+      "integration_requirement": "Future marketplace operations retain payment, entitlement and publication boundaries.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "community",
+      "display_name": "Community",
+      "integration_class": "planned_surface",
+      "proposed_wave": "W4",
+      "integration_requirement": "Future moderation/member actions use Auth identities and bounded effect profiles.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "collective",
+      "display_name": "Collective 2.0",
+      "integration_class": "coordination_service",
+      "proposed_wave": "W2",
+      "integration_requirement": "Mailbox reads and scoped writes through an adapter; delivery never grants permission.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    },
+    {
+      "project_id": "combateka",
+      "display_name": "Combateka",
+      "integration_class": "runtime_product",
+      "proposed_wave": "W4",
+      "integration_requirement": "Game/tournament operations when admitted; respect per-user and service permissions.",
+      "method_inventory": "NOT_VERIFIED",
+      "migration_evidence": "NOT_MEASURED"
+    }
+  ],
+  "additional_integration_classes": [
+    {
+      "class_id": "capability_authority",
+      "requirement": "Reuse the existing revisioned capability authority. Scrutator receives a one-way non-authorizing projection."
+    },
+    {
+      "class_id": "context_compiler",
+      "requirement": "Expose bounded context compilation as a registered operation without taking task or policy authority."
+    },
+    {
+      "class_id": "secret_providers",
+      "requirement": "Use opaque provider bindings and trusted adapter execution. No secret values in discovery or generated programs."
+    },
+    {
+      "class_id": "mail_transport",
+      "requirement": "Preserve sender/recipient authorization, delivery receipts and distinct send/read permissions."
+    },
+    {
+      "class_id": "embedding_service",
+      "requirement": "Use existing approved non-generative embedding infrastructure and bounded, tenant-aware requests."
+    },
+    {
+      "class_id": "fleet_and_deployment_control",
+      "requirement": "Separate health reads from privileged mutations. Preserve existing host, release and review authority."
+    },
+    {
+      "class_id": "shared_knowledge_corpora",
+      "requirement": "Use existing corpus ownership, generation and access rules. An index cannot become the source of knowledge authority."
+    },
+    {
+      "class_id": "downstream_spaces",
+      "requirement": "Adopt through each space's owners, policies and credentials; no automatic cross-space access or assertion of completed migration."
+    }
+  ],
+  "mandatory_inventory_fields": [
+    "logical_service_id",
+    "service_owner",
+    "scope_owner",
+    "applicability",
+    "operation_manifest_ref",
+    "operation_revision",
+    "input_schema_digest",
+    "output_schema_digest",
+    "effect_profile",
+    "auth_issuer_and_audience",
+    "tenant_resource_constraints",
+    "private_route_ref",
+    "opaque_credential_binding_ref",
+    "idempotency_and_reconciliation",
+    "artifact_dependencies",
+    "cache_namespace",
+    "change_event_producer",
+    "canary_and_rollback_evidence"
+  ],
+  "dispositions": [
+    "runtime_adapter_required",
+    "consumer_client_required",
+    "build_or_automation_only",
+    "static_no_runtime_api",
+    "research_no_runtime_api",
+    "archived_no_execution",
+    "out_of_scope_with_owner",
+    "unknown_requires_inventory"
+  ],
+  "closure_rule": "An operation counts as migrated only after the deployed consumer uses the private governed route, direct bypass is denied, negative authorization cases pass, results reconcile with the target, and rollback is demonstrated."
+}

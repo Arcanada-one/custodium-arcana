@@ -1,0 +1,17 @@
+{
+  "schema_version": "1",
+  "request_id": "synthetic-request-001",
+  "operation_id": "demo.tasks.list",
+  "operation_version": "1",
+  "contract_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+  "context": {
+    "project_id": "demo-work",
+    "environment": "test",
+    "purpose": "List visible open task titles"
+  },
+  "input": {
+    "state": "open"
+  },
+  "mandate_ref": null,
+  "trace_id": "synthetic-trace-001"
+}

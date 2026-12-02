@@ -1,0 +1,3 @@
+# No dependency vulnerability exceptions have been accepted.
+# A production implementation must validate this register with its adopted policy.
+risks: []

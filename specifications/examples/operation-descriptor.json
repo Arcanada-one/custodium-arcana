@@ -1,0 +1,76 @@
+{
+  "schema_version": "1",
+  "project_id": "demo-work",
+  "service_id": "demo-tasks",
+  "operation_id": "demo.tasks.list",
+  "operation_version": "1",
+  "purpose": "List visible tasks by state",
+  "title": "List tasks",
+  "description": "Synthetic fixture. No production endpoint or account is represented.",
+  "tags": [
+    "demo",
+    "tasks",
+    "read"
+  ],
+  "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "state": {
+        "type": "string",
+        "enum": [
+          "open",
+          "closed"
+        ]
+      }
+    },
+    "required": [
+      "state"
+    ]
+  },
+  "output_schema": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ]
+    }
+  },
+  "error_schema": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string"
+      }
+    }
+  },
+  "schema_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "contract_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+  "semantic_revision": "1",
+  "operation_epoch": 1,
+  "project_epoch": 1,
+  "adapter_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "risk_class": "read",
+  "data_class": "internal",
+  "network_class": "mesh_only",
+  "idempotency": "read_only",
+  "required_capabilities": [
+    "demo.tasks.read"
+  ],
+  "response_policy_revision": "1",
+  "status": "active",
+  "published_at": "2026-12-01T00:00:00Z",
+  "environment": "test",
+  "target_binding_id": "synthetic-target-a"
+}

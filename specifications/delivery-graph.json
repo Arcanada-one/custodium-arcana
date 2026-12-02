@@ -1,0 +1,129 @@
+{
+  "schema_version": "1",
+  "kind": "proposed_delivery_dependencies",
+  "task_state_authority": "deployment_owner_native_tracker",
+  "nodes": [
+    {
+      "id": "foundation",
+      "priority": "P0",
+      "depends_on": []
+    },
+    {
+      "id": "identity-policy",
+      "priority": "P0",
+      "depends_on": [
+        "foundation"
+      ]
+    },
+    {
+      "id": "registry",
+      "priority": "P0",
+      "depends_on": [
+        "foundation"
+      ]
+    },
+    {
+      "id": "private-transport",
+      "priority": "P0",
+      "depends_on": [
+        "foundation"
+      ]
+    },
+    {
+      "id": "secret-broker",
+      "priority": "P0",
+      "depends_on": [
+        "identity-policy",
+        "private-transport"
+      ]
+    },
+    {
+      "id": "execution",
+      "priority": "P0",
+      "depends_on": [
+        "identity-policy",
+        "registry",
+        "private-transport",
+        "secret-broker"
+      ]
+    },
+    {
+      "id": "program-lifecycle",
+      "priority": "P0",
+      "depends_on": [
+        "registry",
+        "execution"
+      ]
+    },
+    {
+      "id": "scrutator-retrieval",
+      "priority": "P0",
+      "depends_on": [
+        "identity-policy",
+        "registry",
+        "program-lifecycle"
+      ]
+    },
+    {
+      "id": "mcp-sdk",
+      "priority": "P0",
+      "depends_on": [
+        "execution",
+        "scrutator-retrieval"
+      ]
+    },
+    {
+      "id": "read-pilot",
+      "priority": "P0",
+      "depends_on": [
+        "mcp-sdk",
+        "program-lifecycle"
+      ]
+    },
+    {
+      "id": "jev-fallback",
+      "priority": "P1",
+      "depends_on": [
+        "scrutator-retrieval",
+        "identity-policy"
+      ]
+    },
+    {
+      "id": "write-pilot",
+      "priority": "P1",
+      "depends_on": [
+        "read-pilot"
+      ]
+    },
+    {
+      "id": "operations",
+      "priority": "P1",
+      "depends_on": [
+        "read-pilot",
+        "write-pilot"
+      ]
+    },
+    {
+      "id": "ecosystem-migration",
+      "priority": "P1",
+      "depends_on": [
+        "operations"
+      ]
+    },
+    {
+      "id": "external-edge",
+      "priority": "P2",
+      "depends_on": [
+        "operations",
+        "identity-policy"
+      ]
+    },
+    {
+      "id": "release",
+      "priority": "P1",
+      "depends_on": [
+        "ecosystem-migration"
+      ]
+    }
+  ]
+}

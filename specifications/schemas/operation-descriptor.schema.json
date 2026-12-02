@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arcanada:custodium:operation-descriptor:v1",
+  "title": "OperationDescriptor v1",
+  "description": "Proposed authoritative operation metadata. Discovery returns a policy-filtered projection. No secret values or route URLs are permitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "project_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "service_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "operation_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "uniqueItems": true,
+      "maxItems": 32
+    },
+    "input_schema": {
+      "type": "object"
+    },
+    "output_schema": {
+      "type": "object"
+    },
+    "error_schema": {
+      "type": "object"
+    },
+    "schema_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "contract_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "semantic_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "operation_epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "project_epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "adapter_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "risk_class": {
+      "enum": [
+        "read",
+        "write_reversible",
+        "write_irreversible",
+        "privileged"
+      ]
+    },
+    "data_class": {
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
+    },
+    "network_class": {
+      "enum": [
+        "mesh_only",
+        "edge_allowed",
+        "provider_egress"
+      ]
+    },
+    "idempotency": {
+      "enum": [
+        "read_only",
+        "target_key",
+        "reconcile_only",
+        "unsupported"
+      ]
+    },
+    "required_capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "response_policy_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "status": {
+      "enum": [
+        "candidate",
+        "active",
+        "deprecated",
+        "revoked"
+      ]
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "environment": {
+      "enum": [
+        "test",
+        "production"
+      ]
+    },
+    "target_binding_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Opaque immutable deployment/account binding selected by trusted resolution. No URL, credential or secret-store path. Part of epoch and contract identity."
+    }
+  },
+  "required": [
+    "schema_version",
+    "project_id",
+    "service_id",
+    "operation_id",
+    "operation_version",
+    "purpose",
+    "title",
+    "description",
+    "tags",
+    "input_schema",
+    "output_schema",
+    "error_schema",
+    "schema_digest",
+    "contract_digest",
+    "semantic_revision",
+    "operation_epoch",
+    "project_epoch",
+    "adapter_digest",
+    "risk_class",
+    "data_class",
+    "network_class",
+    "idempotency",
+    "required_capabilities",
+    "response_policy_revision",
+    "status",
+    "published_at",
+    "environment",
+    "target_binding_id"
+  ]
+}

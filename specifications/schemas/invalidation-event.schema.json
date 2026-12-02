@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arcanada:custodium:invalidation-event:v1",
+  "title": "InvalidationEvent v1",
+  "description": "Reliable projection notification. Authorization and dispatch depend on authoritative current epochs even if this event is not delivered.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tenant_scope_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "environment": {
+          "enum": [
+            "test",
+            "production"
+          ]
+        }
+      },
+      "required": [
+        "tenant_scope_ref",
+        "environment"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "project",
+            "service",
+            "operation",
+            "program",
+            "runtime",
+            "policy",
+            "credential",
+            "model",
+            "index"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "project_id"
+      ]
+    },
+    "new_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "published_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "reason": {
+      "enum": [
+        "contract_changed",
+        "semantic_changed",
+        "adapter_changed",
+        "revoked",
+        "expired",
+        "model_changed",
+        "index_changed",
+        "policy_changed",
+        "credential_rotated",
+        "recovery"
+      ]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "authority_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    }
+  },
+  "required": [
+    "schema_version",
+    "event_id",
+    "scope",
+    "target",
+    "new_epoch",
+    "published_revision",
+    "reason",
+    "occurred_at",
+    "authority_ref"
+  ]
+}

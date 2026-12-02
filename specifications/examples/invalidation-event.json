@@ -1,0 +1,18 @@
+{
+  "schema_version": "1",
+  "event_id": "synthetic-event-001",
+  "scope": {
+    "tenant_scope_ref": "synthetic-tenant-a",
+    "environment": "test"
+  },
+  "target": {
+    "kind": "operation",
+    "id": "demo.tasks.list",
+    "project_id": "demo-work"
+  },
+  "new_epoch": 2,
+  "published_revision": "2",
+  "reason": "contract_changed",
+  "occurred_at": "2026-12-02T00:00:00Z",
+  "authority_ref": "synthetic-registry"
+}

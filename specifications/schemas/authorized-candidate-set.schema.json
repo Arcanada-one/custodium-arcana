@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arcanada:custodium:authorized-candidate-set:v1",
+  "title": "AuthorizedCandidateSet v1",
+  "description": "Proposed server-created binding for Model Connector registered templates. Not the current Model Connector request DTO. Verify issuer, expiry and authorization before use.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "candidate_set_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "principal_scope_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "tenant_scope_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "environment": {
+      "enum": [
+        "test",
+        "production"
+      ]
+    },
+    "candidates": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "kind": {
+            "enum": [
+              "project",
+              "purpose",
+              "operation",
+              "program"
+            ]
+          },
+          "safe_description": {
+            "type": "string",
+            "maxLength": 1200
+          },
+          "contract_digest": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "safe_description",
+          "contract_digest"
+        ]
+      }
+    },
+    "catalog_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "retrieval_policy_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "template_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "template_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "binding_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    }
+  },
+  "required": [
+    "schema_version",
+    "candidate_set_ref",
+    "request_id",
+    "principal_scope_digest",
+    "tenant_scope_ref",
+    "environment",
+    "candidates",
+    "catalog_revision",
+    "retrieval_policy_revision",
+    "template_id",
+    "template_revision",
+    "issued_at",
+    "expires_at",
+    "binding_digest"
+  ]
+}

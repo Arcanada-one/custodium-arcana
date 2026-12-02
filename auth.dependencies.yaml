@@ -1,0 +1,15 @@
+# Design-time declaration. This is not a service enrollment or a credential.
+service: custodium-arcana
+profile: proposed
+identity_provider: auth-arcana
+auth_arcana_min_version: null
+last_validated: null
+authorization_model: rebac-with-capability-constraints
+requires:
+  - agent-and-workload-identity
+  - gateway-audience-token-validation
+  - current-revocation-and-delegation
+  - per-operation-and-response-authorization
+  - scoped-downstream-credential-leases
+# Resolve concrete versions and validate the producer's native manifest schema
+# before enrolling this service. Null fields mean NOT_VERIFIED, never compatible.

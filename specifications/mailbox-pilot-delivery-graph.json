@@ -1,0 +1,254 @@
+{
+  "schema_version": "custodium-pilot-design-dag/1.1",
+  "status": "SPECIFICATION_NOT_RUNTIME",
+  "native_muneral_task_id": "NOT_MEASURED",
+  "cost": "NOT_MEASURED",
+  "runtime_acceptance": "NOT_MEASURED",
+  "ids_are": "design_package_identifiers_not_native_task_state",
+  "first_pilot": "universal-mailbox-pilot",
+  "nodes": [
+    {
+      "id": "foundation",
+      "diagram_id": "F",
+      "priority": "P0",
+      "output": "Source, route and canonical-contract inventory; owners; threat model; coverage denominator; producer gaps"
+    },
+    {
+      "id": "identity-namespace",
+      "diagram_id": "I",
+      "priority": "P0",
+      "output": "Auth-owned personal key/delegation integration and stable OAuth subject binding; namespace isolation for records, counts, broadcasts, task references and events; mandatory before new cross-galaxy credential admission; explicit legacy scope/key migration, bounded credential lifetime/grants and fail-before-inheritance reply visibility",
+      "existing_lane": "Reconcile existing producer authentication work and normalize validated issuer/client/subject/grant; no duplicate issuer or ACL authority"
+    },
+    {
+      "id": "registry-private-routes",
+      "diagram_id": "R",
+      "priority": "P0",
+      "output": "Pinned operation/adapter/route contracts, environment binding, epochs, private target routes and scoped secret leases"
+    },
+    {
+      "id": "official-client-profiles",
+      "diagram_id": "C",
+      "priority": "P0",
+      "output": "Official documentation evidence for ChatGPT OAuth, Codex environment bearer/headers, Claude Code headers/environment or OAuth, and Claude remote conditional shared headers versus personal OAuth; all exact-client interoperability NOT_MEASURED; pin legacy MCP profile and qualify 2026-07-28 separately"
+    },
+    {
+      "id": "execution-outbox",
+      "diagram_id": "E",
+      "priority": "P0",
+      "output": "CapabilityExecutor, isolated sandbox, whole-run taint, per-call policy, durable audit/journal, producer atomic outbox, target idempotency, dispatch fences and reconciliation"
+    },
+    {
+      "id": "programs-retrieval",
+      "diagram_id": "P",
+      "priority": "P0",
+      "output": "Immutable program lifecycle and invalidation; Scrutator retrieval over methods and approved programs; caller code on method-only; no mandatory Jev"
+    },
+    {
+      "id": "mailbox-ingress",
+      "diagram_id": "N",
+      "priority": "P0",
+      "output": "Mailbox-only external MCP admission with Auth-owned credentials, audience, network classes, namespace policy, rate/size/origin controls; no mesh-only exposure"
+    },
+    {
+      "id": "mcp-typed-parity",
+      "diagram_id": "M",
+      "priority": "P0",
+      "output": "Existing discover/execute MCP and REST/SDK converge before admission with identical policy and receipts"
+    },
+    {
+      "id": "mailbox-read",
+      "diagram_id": "V",
+      "priority": "P0",
+      "output": "Actual bounded inbox/thread/status reads and minimized recipient resolution across admitted namespaces"
+    },
+    {
+      "id": "mailbox-send",
+      "diagram_id": "W",
+      "priority": "P0",
+      "output": "Actual cross-collective message/reply; separate acceptance, per-recipient delivery and processed acknowledgments; dedup, UNKNOWN and target reconciliation"
+    },
+    {
+      "id": "pilot-recovery-events",
+      "diagram_id": "O",
+      "priority": "P0",
+      "output": "Narrow pilot crash/failover, revocation, fence, retention, cursor/SSE and backpressure evidence; measured active-client latency and cost; explicit per-consumer versus competing-consumer cursor policy, unread/processed separation, durable vault-bound notification destinations and preview release checks"
+    },
+    {
+      "id": "legacy-bridge",
+      "diagram_id": "B",
+      "priority": "P0",
+      "output": "Lossless envelope/thread/archive mapping, read comparison, single-writer canary and rollback; no destructive cutover or dual-send; explicit namespaced migration/quarantine of global IDs, cursors and credential grants"
+    },
+    {
+      "id": "universal-mailbox-pilot",
+      "diagram_id": "G",
+      "priority": "P0",
+      "output": "Independent first-pilot acceptance across all admitted collective-mailbox and existing cross-mailbox routes, with actual producer read/send receipts and no new authority"
+    },
+    {
+      "id": "broader-operations-migration",
+      "diagram_id": "Z",
+      "priority": "P1",
+      "output": "Broader operational recovery, later other application writes and ecosystem migration under existing per-action gates"
+    },
+    {
+      "id": "broad-external-edge",
+      "diagram_id": "X",
+      "priority": "P2",
+      "output": "Separately admitted broad optional external exposure; mailbox pilot does not assert this readiness"
+    },
+    {
+      "id": "jev-fallback",
+      "diagram_id": "J",
+      "priority": "P1",
+      "optional": true,
+      "output": "Existing Model Connector registered-template shadow evaluation and bounded optional promotion; never required for first pilot"
+    }
+  ],
+  "edges": [
+    [
+      "foundation",
+      "identity-namespace"
+    ],
+    [
+      "foundation",
+      "registry-private-routes"
+    ],
+    [
+      "foundation",
+      "official-client-profiles"
+    ],
+    [
+      "identity-namespace",
+      "execution-outbox"
+    ],
+    [
+      "registry-private-routes",
+      "execution-outbox"
+    ],
+    [
+      "execution-outbox",
+      "programs-retrieval"
+    ],
+    [
+      "identity-namespace",
+      "programs-retrieval"
+    ],
+    [
+      "identity-namespace",
+      "mailbox-ingress"
+    ],
+    [
+      "official-client-profiles",
+      "mailbox-ingress"
+    ],
+    [
+      "registry-private-routes",
+      "mailbox-ingress"
+    ],
+    [
+      "programs-retrieval",
+      "mcp-typed-parity"
+    ],
+    [
+      "mailbox-ingress",
+      "mcp-typed-parity"
+    ],
+    [
+      "execution-outbox",
+      "mcp-typed-parity"
+    ],
+    [
+      "mcp-typed-parity",
+      "mailbox-read"
+    ],
+    [
+      "mailbox-read",
+      "mailbox-send"
+    ],
+    [
+      "execution-outbox",
+      "mailbox-send"
+    ],
+    [
+      "mailbox-send",
+      "pilot-recovery-events"
+    ],
+    [
+      "identity-namespace",
+      "legacy-bridge"
+    ],
+    [
+      "registry-private-routes",
+      "legacy-bridge"
+    ],
+    [
+      "mailbox-read",
+      "legacy-bridge"
+    ],
+    [
+      "mailbox-send",
+      "legacy-bridge"
+    ],
+    [
+      "pilot-recovery-events",
+      "universal-mailbox-pilot"
+    ],
+    [
+      "legacy-bridge",
+      "universal-mailbox-pilot"
+    ],
+    [
+      "official-client-profiles",
+      "universal-mailbox-pilot"
+    ],
+    [
+      "universal-mailbox-pilot",
+      "broader-operations-migration"
+    ],
+    [
+      "broader-operations-migration",
+      "broad-external-edge"
+    ],
+    [
+      "programs-retrieval",
+      "jev-fallback"
+    ],
+    [
+      "pilot-recovery-events",
+      "legacy-bridge"
+    ]
+  ],
+  "invariants": [
+    "No cross-galaxy credentials admitted to the any global unisolated mailbox surface",
+    "Auth issuer and deterministic policy remain authoritative; no second identity, task or mailbox authority",
+    "Every mailbox operation uses CapabilityExecutor and current resource authorization",
+    "Cross-tenant send authority does not grant foreign inbox, thread history or event read authority",
+    "First pilot closure requires actual message-send lifecycle, not only external reads or mocks",
+    "Whole-run source release constraints apply to cross-collective sends and events",
+    "All baseline secret brokerage, isolation, effect fencing and durable audit requirements remain prerequisites",
+    "Unknown outbound effects require reconciliation; expired leases do not prove cancellation",
+    "No dual-send shadowing or destructive legacy/archive cutover",
+    "No claimed guaranteed wake for idle assistant chats",
+    "Dependencies are not permission grants or native task completion",
+    "Reply-parent visibility checked before metadata inheritance or linkage",
+    "Unread cursor advancement is not a processing acknowledgment; multiple chats require explicit subscription ownership policy",
+    "Webhook destinations are approved bindings; no arbitrary endpoint or raw auth in user payload; previews obey release policy",
+    "Source audit and official documentation do not establish deployed behavior or tested client interoperability",
+    "Read-only bridge preparation may begin early; any live bridge canary or rollback trial requires pilot recovery/event acceptance",
+    "Known, admitted and measured route denominators remain separate; subset acceptance is never universal deployment evidence"
+  ],
+  "official_sources": [
+    "https://developers.openai.com/plugins/build/auth",
+    "https://developers.openai.com/api/docs/guides/custom-mcp-server",
+    "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+    "https://code.claude.com/docs/en/mcp",
+    "https://claude.com/docs/connectors/custom/add-unlisted",
+    "https://modelcontextprotocol.io/specification/2026-07-28/basic/transports"
+  ],
+  "interoperability": "NOT_MEASURED",
+  "acceptance_document": "docs/reference/11-universal-mailbox-pilot.md",
+  "acceptance_scenario_count": 29,
+  "baseline_specification_version": "1.0"
+}
