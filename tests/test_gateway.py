@@ -242,3 +242,57 @@ def test_write_without_idempotency_is_never_retried_on_resume(gateway, catalog, 
     assert err.code == "OUTCOME_UNKNOWN" and "not retried" in err.message
     assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["state"] == "outcome_unknown"
     assert len(fixture_adapter._data["demo-raw"]) == 1
+
+
+def test_invocation_left_running_by_a_crash_resumes_as_unknown(gateway, catalog, fixture_adapter, monkeypatch):
+    import custodium.gateway as gw_mod
+
+    err = code_of(lambda: gateway.execute(ALICE, {"program_id": "items.add",
+                                                  "arguments": {"project_id": "demo-work", "title": "crash"}}))
+    inv = catalog.ledger_get(err.details["invocation_id"])
+    # simulate a gateway that died after dispatch: the step stays dispatched, the invocation running
+    steps = [dict(s, state="dispatched") for s in inv["steps"]]
+    catalog.ledger_update(inv["invocation_id"], state="running", steps=steps)
+    assert gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv["invocation_id"]})["state"] == "running"
+    monkeypatch.setattr(gw_mod, "STALE_RUNNING_S", 0)
+    out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv["invocation_id"]})
+    assert out["state"] == "succeeded" and len(fixture_adapter._data["demo-work"]) == 13
+
+
+def test_concurrent_execute_and_registration(gateway, catalog):
+    import threading
+
+    errors, results = [], []
+
+    def reader():
+        for _ in range(15):
+            try:
+                results.append(run(gateway, ALICE, TITLES, project_id="demo-notes", state="open", limit=3)["state"])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+    def writer():
+        for i in range(15):
+            card = project_card("demo-work")
+            card["operations"][0]["doc"]["description"] = f"edit {i}"
+            catalog.register_project(card)
+
+    ts = [threading.Thread(target=reader) for _ in range(3)] + [threading.Thread(target=writer)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert errors == [] and results == ["succeeded"] * 45
+    kinds = [e["kind"] for e in catalog.events_since(0)]
+    assert kinds.count("documentation_changed") == 15
+
+
+def test_shipped_v1_schemas_equal_the_specification():
+    from pathlib import Path
+
+    import custodium
+
+    pkg = Path(custodium.__file__).parent / "v1"
+    spec = Path(__file__).resolve().parents[1] / "specifications" / "schemas"
+    for f in pkg.glob("*.json"):
+        assert f.read_bytes() == (spec / f.name).read_bytes(), f.name

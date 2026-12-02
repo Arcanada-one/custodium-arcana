@@ -13,31 +13,27 @@ The host performs every call after resolving, authorizing and validating it.
       // or: return { result: {...} };
     }
 
-Each step runs in a fresh context with memory, stack and CPU time limits. This is a language
-boundary inside one OS process, not an OS sandbox: deployments that execute untrusted or
-model-generated programs should additionally run the gateway with OS-level confinement.
+Each step runs in a fresh child process (custodium.jsworker) with memory, stack and CPU limits,
+a wall-clock deadline enforced by the parent, an empty environment, and no new files or
+processes. This is not a full OS sandbox: deployments that execute unreviewed or
+model-generated programs should additionally run the gateway under OS-level confinement.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-import quickjs
 
 from .errors import BUDGET_EXCEEDED, PROGRAM_FAILED, CustodiumError
 
-PRELUDE = """
-"use strict";
-Math.random = function () { throw new Error("randomness is not available to programs"); };
-Date.now = function () { throw new Error("the clock is not available to programs"); };
-Date = function () { throw new Error("the clock is not available to programs"); };
-"""
-
-MAX_STACK = 512 * 1024
-
+# the worker inherits no credentials from the gateway environment
+_WORKER_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
 
 @dataclass
 class Limits:
@@ -56,23 +52,24 @@ class RunTrace:
 
 
 def _run_step(source: str, input_json: str, state_json: str, limits: Limits, remaining_s: float) -> Any:
-    ctx = quickjs.Context()
-    ctx.set_memory_limit(limits.memory_mib * 1024 * 1024)
-    ctx.set_max_stack_size(MAX_STACK)
-    ctx.set_time_limit(max(0.05, remaining_s))
+    job = json.dumps({"source": source, "input": input_json, "state": state_json,
+                      "memory_mib": limits.memory_mib, "time_s": max(0.05, remaining_s)})
     try:
-        ctx.eval(PRELUDE)
-        ctx.eval(source)
-        out = ctx.eval(
-            "JSON.stringify(step(JSON.parse(" + json.dumps(input_json) + "), JSON.parse(" + json.dumps(state_json) + ")))"
-        )
-    except quickjs.JSException as exc:
-        text = str(exc).splitlines()[0][:300]
-        if "interrupted" in text:
-            raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its wall-time budget") from None
-        if "out of memory" in text:
-            raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its memory budget") from None
-        raise CustodiumError(PROGRAM_FAILED, f"program raised: {text}") from None
+        proc = subprocess.run([sys.executable, "-I", "-m", "custodium.jsworker"], input=job, capture_output=True,
+                              text=True, timeout=remaining_s + 0.5, env=_WORKER_ENV)
+    except subprocess.TimeoutExpired:
+        raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its wall-time budget") from None
+    try:
+        answer = json.loads(proc.stdout)
+    except ValueError:
+        raise CustodiumError(PROGRAM_FAILED, f"program worker failed (exit {proc.returncode})") from None
+    if "error" in answer:
+        if answer["error"] == "time":
+            raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its wall-time budget")
+        if answer["error"] == "memory":
+            raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its memory budget")
+        raise CustodiumError(PROGRAM_FAILED, f"program raised: {answer.get('message', '')}")
+    out = answer["ok"]
     if not isinstance(out, str):
         raise CustodiumError(PROGRAM_FAILED, "step() must return an object")
     if len(out.encode("utf-8")) > limits.max_output_bytes:

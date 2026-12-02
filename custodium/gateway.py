@@ -23,6 +23,13 @@ from .runtime import Limits, RunTrace, run_program
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 MODES = ("run", "reuse", "status", "resume", "cancel")
+STALE_RUNNING_S = 120
+
+
+def _age_s(stamp: str) -> float:
+    from datetime import datetime, timezone
+
+    return (datetime.now(timezone.utc) - datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)).total_seconds()
 
 
 def _v1_schema(name: str) -> dict:
@@ -216,6 +223,11 @@ class Gateway:
                 self.catalog.ledger_update(inv_id, state="cancelled", steps=inv["steps"],
                                            error={"code": "CANCELLED", "message": "cancelled; external effects already applied are not rolled back"})
                 return self._envelope(self.catalog.ledger_get(inv_id))
+            if inv["state"] == "running" and _age_s(inv["updated_at"]) >= STALE_RUNNING_S:
+                # the gateway stopped mid-invocation: a dispatched call may or may not have landed
+                steps = [dict(s, state="outcome_unknown") if s["state"] == "dispatched" else s for s in inv["steps"]]
+                self.catalog.ledger_update(inv_id, state="outcome_unknown", steps=steps)
+                inv = self.catalog.ledger_get(inv_id)
             if inv["state"] != "outcome_unknown":
                 return self._envelope(inv)
             return self._drive(actor, inv)

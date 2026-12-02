@@ -89,6 +89,11 @@ class Catalog:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
 
+    def _q(self, sql: str, params: tuple = ()) -> "_Rows":
+        """Reads take the same lock as write transactions, so a reader never sees half a publication."""
+        with self._lock:
+            return _Rows(self.db.execute(sql, params).fetchall())
+
     # ---------------------------------------------------------------- transactions
     def _tx(self):
         catalog = self
@@ -133,7 +138,7 @@ class Catalog:
         return {"interface_id": iid, "signature_digest": sig, "changed": True}
 
     def interface(self, iid: str) -> dict | None:
-        row = self.db.execute("SELECT body, signature_digest FROM interfaces WHERE interface_id=?", (iid,)).fetchone()
+        row = self._q("SELECT body, signature_digest FROM interfaces WHERE interface_id=?", (iid,)).fetchone()
         if row is None:
             return None
         return {**json.loads(row["body"]), "signature_digest": row["signature_digest"]}
@@ -237,13 +242,13 @@ class Catalog:
         return {"project_id": pid, "changed": True}
 
     def project(self, pid: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM projects WHERE project_id=?", (pid,)).fetchone()
+        row = self._q("SELECT * FROM projects WHERE project_id=?", (pid,)).fetchone()
         if row is None:
             return None
         return {**json.loads(row["card"]), "state": row["state"], "project_epoch": row["epoch"], "card_digest": row["card_digest"]}
 
     def operations(self, project_ids: Iterable[str] | None = None) -> list[dict]:
-        rows = self.db.execute(
+        rows = self._q(
             "SELECT c.project_id, c.operation_id, c.state, r.version, r.doc, r.doc_digest, r.exec, r.exec_digest, p.namespace, p.epoch "
             "FROM operation_current c JOIN operation_revisions r ON r.rev_id=c.rev_id "
             "JOIN projects p ON p.project_id=c.project_id WHERE c.state='active' AND p.state='active' "
@@ -309,7 +314,7 @@ class Catalog:
         return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": True}
 
     def programs(self) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM programs WHERE state='approved' ORDER BY program_id, revision").fetchall()
+        rows = self._q("SELECT * FROM programs WHERE state='approved' ORDER BY program_id, revision").fetchall()
         return [self._program_row(r) for r in rows]
 
     def program(self, fam: str, rev: str | None = None) -> dict | None:
@@ -318,7 +323,7 @@ class Catalog:
             if not rows:
                 return None
             return max(rows, key=lambda p: _rev_key(p["revision"]))
-        row = self.db.execute("SELECT * FROM programs WHERE program_id=? AND revision=? AND state='approved'", (fam, rev)).fetchone()
+        row = self._q("SELECT * FROM programs WHERE program_id=? AND revision=? AND state='approved'", (fam, rev)).fetchone()
         return self._program_row(row) if row else None
 
     @staticmethod
@@ -328,11 +333,11 @@ class Catalog:
 
     # ---------------------------------------------------------------- outbox
     def events_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
-        rows = self.db.execute("SELECT seq, event FROM outbox WHERE seq>? ORDER BY seq LIMIT ?", (seq, limit)).fetchall()
+        rows = self._q("SELECT seq, event FROM outbox WHERE seq>? ORDER BY seq LIMIT ?", (seq, limit)).fetchall()
         return [{"seq": r["seq"], **json.loads(r["event"])} for r in rows]
 
     def catalog_revision(self) -> str:
-        row = self.db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM outbox").fetchone()
+        row = self._q("SELECT COALESCE(MAX(seq),0) AS s FROM outbox").fetchone()
         return str(row["s"])
 
     def snapshot_digest(self) -> str:
@@ -343,11 +348,11 @@ class Catalog:
 
     # ---------------------------------------------------------------- ledger
     def ledger_get(self, invocation_id: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
+        row = self._q("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
         return _inv_row(row) if row else None
 
     def ledger_by_key(self, actor: str, key: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM invocations WHERE actor=? AND idempotency_key=?", (actor, key)).fetchone()
+        row = self._q("SELECT * FROM invocations WHERE actor=? AND idempotency_key=?", (actor, key)).fetchone()
         return _inv_row(row) if row else None
 
     def ledger_create(self, inv: dict) -> None:
@@ -379,3 +384,11 @@ def _inv_row(r: sqlite3.Row) -> dict:
 
 def _rev_key(rev: str):
     return tuple(int(p) if p.isdigit() else p for p in re.split(r"[.]", rev))
+
+
+class _Rows(list):
+    def fetchone(self):
+        return self[0] if self else None
+
+    def fetchall(self):
+        return list(self)

@@ -75,3 +75,23 @@ def test_state_crosses_steps_only_as_plain_json():
     out = _run(src, dispatch=lambda calls: [{"ok": True}])
     # each step runs in a fresh context: module-level state does not survive
     assert out == {"memo": {"seen": 1}, "leaked": 1, "answer": {"ok": True}}
+
+
+def test_busy_gateway_threads_do_not_shorten_a_program_budget():
+    import hashlib
+
+    stop = []
+
+    def spin():
+        while not stop:
+            hashlib.sha256(b"x" * 1_000_000).digest()
+
+    ts = [threading.Thread(target=spin, daemon=True) for _ in range(4)]
+    for t in ts:
+        t.start()
+    try:
+        # about 0.3 s of CPU in the program; a process-wide CPU clock would have tripped 1.5 s early
+        src = "function step(){ var x=0; for (var i=0;i<30000000;i++) x+=i%7; return {result: x > 0}; }"
+        assert run_program(src, {}, Limits(1, 1500, 16, 4096), lambda c: []) is True
+    finally:
+        stop.append(1)
