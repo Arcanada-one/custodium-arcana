@@ -370,10 +370,18 @@ class Gateway:
                                      project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
             prev = done.get(call_key)
-            if prev is not None and prev["state"] == "succeeded":
-                if prev["contract_digest"] != op["contract_digest"]:
-                    raise CustodiumError(STALE_CONTRACT, "an operation changed during a resumed invocation")
-                return prev["_result"]
+            if prev is not None:
+                # A call key keeps the binding it was first dispatched with: the same operation, executable
+                # contract (adapter, retry semantics) and arguments. A rebinding is never dispatched in its place.
+                same = (prev["project_id"], prev["operation_id"], prev["contract_digest"], prev["args_digest"]) == (
+                    pid, op["operation_id"], op["contract_digest"], digest(args))
+                if prev["state"] == "succeeded":
+                    if not same:
+                        raise CustodiumError(STALE_CONTRACT, "an operation or its arguments changed during a resumed invocation")
+                    return prev["_result"]
+                if not same:
+                    raise CustodiumError(OUTCOME_UNKNOWN, "the call whose outcome is unknown now resolves to a different "
+                                         "operation, contract or arguments; nothing was dispatched", invocation_id=inv_id)
             adapter = self.adapters.get(op["exec"]["adapter"]["kind"])
             if adapter is None:
                 raise CustodiumError(UNAVAILABLE, "no adapter is bound for this operation")
@@ -395,7 +403,7 @@ class Gateway:
                         step["state"] = "outcome_unknown"
                         raise CustodiumError(OUTCOME_UNKNOWN, "reconciliation found no record; the write was not repeated",
                                              invocation_id=inv_id)
-                    return self._record(step, op, result, reconciled=True)
+                    return self._record(step, op, result, inv_id, reconciled=True)
                 if idem not in ("target_key", "read_only"):
                     step["state"] = "outcome_unknown"
                     raise CustodiumError(OUTCOME_UNKNOWN, "the operation has no idempotency or reconciliation; not retried",
@@ -409,7 +417,7 @@ class Gateway:
             except CustodiumError:
                 step["state"] = "failed"
                 raise
-            return self._record(step, op, result)
+            return self._record(step, op, result, inv_id)
 
         try:
             if request["kind"] == "operation":
@@ -440,19 +448,34 @@ class Gateway:
         except CustodiumError as exc:
             if exc.code == INVOCATION_CLAIMED:
                 raise  # the new holder owns the record now
-            state = "outcome_unknown" if exc.code == OUTCOME_UNKNOWN and any(
-                s["state"] == "outcome_unknown" for s in steps) else "failed"
+            # The terminal state follows the step evidence, not the error code: a call that may have applied
+            # keeps the invocation resumable whatever error ended this attempt.
+            state = "outcome_unknown" if any(s["state"] in ("dispatched", "outcome_unknown") for s in steps) else "failed"
             self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
+            # a failed invocation is not a zero-effect receipt: name it and what it may have changed
+            exc.details.setdefault("invocation_id", inv_id)
+            exc.details["effects"] = _effects(steps)
             raise
         self.catalog.ledger_update(inv_id, gen, state="succeeded", steps=_store_steps(steps), result=result)
-        return self._envelope(self.catalog.ledger_get(inv_id))
+        inv = self.catalog.ledger_get(inv_id)
+        # the effects are recorded; the result is released only under the caller's rights at this moment
+        self._release_check(actor, inv)
+        return self._envelope(inv)
 
-    def _record(self, step: dict, op: dict, result: Any, reconciled: bool = False) -> Any:
+    def _record(self, step: dict, op: dict, result: Any, inv_id: str, reconciled: bool = False) -> Any:
         try:
             jsonschema.validate(result, op["exec"]["output_schema"])
         except jsonschema.ValidationError:
-            step["state"] = "failed"
-            raise CustodiumError(UPSTREAM_ERROR, "the target answered outside the declared output schema") from None
+            step["response_digest"] = digest(result)
+            step["response_valid"] = False
+            if op["exec"]["risk_class"] == "read":
+                step["state"] = "failed"
+                raise CustodiumError(UPSTREAM_ERROR, "the target answered outside the declared output schema") from None
+            # A malformed answer does not show that a write was not applied. Keep it as an unknown effect;
+            # the raw answer is neither stored nor released.
+            step["state"] = "outcome_unknown"
+            raise CustodiumError(OUTCOME_UNKNOWN, "the target answered a write outside the declared output schema; "
+                                 "the effect may have applied", invocation_id=inv_id) from None
         step["state"] = "succeeded"
         step["result_digest"] = digest(result)
         step["_result"] = result
@@ -471,7 +494,23 @@ class Gateway:
             out["result"] = inv["result"]
         if inv.get("error"):
             out["error"] = inv["error"]
+        out["effects"] = _effects(inv["steps"])
         return out
+
+
+def _effects(steps: list[dict]) -> dict:
+    """Coarse effect classes by call key: applied (a write answered), possible (intent committed, outcome
+    unknown) and none (reads, and writes the target refused). An empty "possible" list is not proof of
+    zero effect outside the recorded steps."""
+    out: dict[str, list[str]] = {"applied": [], "possible": [], "none": []}
+    for s in steps:
+        if s.get("risk_class") == "read" or s["state"] == "failed":
+            out["none"].append(s["call_key"])
+        elif s["state"] == "succeeded":
+            out["applied"].append(s["call_key"])
+        else:
+            out["possible"].append(s["call_key"])
+    return out
 
 
 def _public_steps(steps: list[dict]) -> list[dict]:

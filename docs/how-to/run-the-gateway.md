@@ -1,6 +1,6 @@
 # Run the portable gateway
 
-This guide starts Custodium 0.2.0 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
+This guide starts Custodium 0.3.0 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
 
 ## 1. Install
 
@@ -47,8 +47,8 @@ curl -s http://127.0.0.1:8790/health
 With Docker, build the image and mount the same directory:
 
 ```bash
-docker build -t custodium:0.2.0 .
-docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.2.0 \
+docker build -t custodium:0.3.0 .
+docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.3.0 \
   serve --catalog /srv/data/catalog.db --policy /srv/data/policy.json --tokens /srv/data/tokens.json --fixtures --host 0.0.0.0
 ```
 
@@ -70,6 +70,13 @@ Then ask the agent, for example, to list the titles of open tasks in `demo-work`
 - Each invocation has a generation. A resume, a stale-running takeover and a cancel take it over with a conditional write against the generation they read. Every later write by the previous holder fails with `INVOCATION_CLAIMED`, and the holder's write before each dispatch is that fence, so a fenced holder never dispatches again. A call already in flight when the fence moved stays `outcome_unknown` and is retried only under the rules above. No database transaction is held across an external call.
 - Upgrading from 0.1.0: the catalog gains the `generation` column on first open. Grant keys must be renamed to `<namespace>/<actor_id>`. Invocations recorded by 0.1.0 stay in the ledger but are owned by the bare `actor_id`, so callers no longer see them. Rolling back to 0.1.0 needs the catalog file from before the upgrade, because 0.1.0 cannot insert into the wider table.
 - Returned evidence holds digests of arguments and results, never their values or any credential.
+- The write that records a dispatched step is the point from which the target may have applied the call. A cancel or takeover after that point cannot stop the call already sent: the cancel stops later steps and reports that call under `effects.possible`. Exclusive or hard cancellation needs semantics enforced by the target, not a local check.
+- Every envelope and every error raised after an invocation started carries `effects`: call keys whose write answered (`applied`), whose outcome is unknown (`possible`), and reads or writes the target refused (`none`). A `failed` or `cancelled` invocation is not a zero-effect receipt; an empty `possible` list says nothing about calls outside the record. Errors also carry the `invocation_id`.
+- The terminal state follows the steps, not the error: while any step may have applied, the invocation stays `outcome_unknown` and resumable, whatever error ended the attempt.
+- A call key keeps the binding it was first dispatched with: project, operation, executable contract digest (adapter and retry semantics) and argument digest. If a resume resolves it to anything else, nothing is dispatched; the call stays unknown with its original evidence.
+- A write that answers outside its output schema is `outcome_unknown` (the answer does not show the write was not applied); the raw answer is neither stored nor returned, only its digest and `response_valid: false`. A read with a malformed answer fails with `UPSTREAM_ERROR`.
+- A finished result is released only under the caller's rights at that moment. If rights were withdrawn while a call was in flight, the receipt is stored and the call answers `AUTHZ_DENIED` or `NOT_FOUND` without the result.
+- Upgrading from 0.2.0: no catalog change. Clients see the new `effects` field, `invocation_id` and `effects` in error details, and `OUTCOME_UNKNOWN` instead of `UPSTREAM_ERROR` for a malformed answer to a write. Rolling back to 0.2.0 needs no data step.
 
 ## Program confinement
 
