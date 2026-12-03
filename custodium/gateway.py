@@ -398,7 +398,15 @@ class Gateway:
             if prev is not None:
                 idem = op["exec"]["idempotency"]
                 if idem == "reconcile_only":
-                    found, result = adapter.reconcile(op, args, ctx)
+                    try:
+                        found, result = adapter.reconcile(op, args, ctx)
+                    except CustodiumError:
+                        step["state"] = "outcome_unknown"  # a failed lookup settles nothing about the original call
+                        raise
+                    except Exception:
+                        step["state"] = "outcome_unknown"
+                        raise CustodiumError(OUTCOME_UNKNOWN, "reconciliation did not answer; the write was not repeated",
+                                             invocation_id=inv_id) from None
                     if not found:
                         step["state"] = "outcome_unknown"
                         raise CustodiumError(OUTCOME_UNKNOWN, "reconciliation found no record; the write was not repeated",
@@ -415,8 +423,16 @@ class Gateway:
                 raise CustodiumError(OUTCOME_UNKNOWN, "the target may have applied the call; use mode=resume",
                                      invocation_id=inv_id) from None
             except CustodiumError:
-                step["state"] = "failed"
+                # A CustodiumError from an adapter asserts that the target did not apply THIS attempt. It says
+                # nothing about an earlier attempt under the same call key, so a refused retry keeps the
+                # earlier possible effect until the target settles the original key.
+                step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
                 raise
+            except Exception:
+                # any other failure after dispatch is ambiguous: the call may have reached the target
+                step["state"] = "outcome_unknown"
+                raise CustodiumError(OUTCOME_UNKNOWN, "the adapter failed after dispatch; the target may have applied "
+                                     "the call; use mode=resume", invocation_id=inv_id) from None
             return self._record(step, op, result, inv_id)
 
         try:

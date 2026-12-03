@@ -377,3 +377,84 @@ def test_a_recorded_answer_is_not_reused_for_other_arguments(gateway, catalog):
     gateway.adapters["fixture"] = wrap
     e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
     assert e.code == "STALE_CONTRACT" and wrap.calls == []
+
+
+# ---------------------------------------------------------------- certainty across attempts
+
+
+class Refusing:
+    def invoke(self, op, args, ctx):
+        raise CustodiumError("UPSTREAM_ERROR", "the target refused this attempt")
+
+    def reconcile(self, op, args, ctx):
+        raise CustodiumError("UPSTREAM_ERROR", "the target refused the lookup")
+
+
+def test_a_refused_retry_keeps_the_first_attempt_possible(gateway, catalog, fixture_adapter):
+    before = records(fixture_adapter)
+    inv_id = unknown_add(gateway, "refused-retry")  # the first attempt applied and lost its reply
+    real = gateway.adapters["fixture"]
+    gateway.adapters["fixture"] = Refusing()
+    e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e.code == "UPSTREAM_ERROR"
+    key = f"{inv_id}:0:0"
+    assert e.details["effects"]["possible"] == [key] and e.details["effects"]["none"] == []
+    status = gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})
+    assert status["state"] == "outcome_unknown" and status["effects"]["possible"] == [key]
+    wrap = Wrap(real)
+    gateway.adapters["fixture"] = wrap
+    out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})  # the target settles the original key
+    assert out["state"] == "succeeded" and out["effects"]["applied"] == [key]
+    assert wrap.calls == [key] and records(fixture_adapter) == before + 1
+
+
+def test_an_ambiguous_adapter_failure_after_dispatch_is_possible_and_not_retried(gateway, catalog, fixture_adapter):
+    from test_gateway import v1_request
+
+    direct_write_project(catalog, idempotency="unsupported", fault=False)
+    real = gateway.adapters["fixture"]
+
+    def lost(out):
+        raise ConnectionResetError("connection reset after the request was sent")
+
+    gateway.adapters["fixture"] = Wrap(real, answer=lost)
+    req = v1_request(catalog.operation("demo-raw", "tasks.create"), input={"title": "reset"})
+    e = code_of(lambda: gateway.execute(ALICE, {"capability_request": req}))
+    inv_id = e.details["invocation_id"]
+    assert e.code == "OUTCOME_UNKNOWN" and e.details["effects"]["possible"] == [f"{inv_id}:0:0"]
+    wrap = Wrap(real)
+    gateway.adapters["fixture"] = wrap
+    e2 = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e2.code == "OUTCOME_UNKNOWN" and "not retried" in e2.message
+    assert wrap.calls == [] and records(fixture_adapter, "demo-raw") == 1
+
+
+def test_a_failed_reconciliation_keeps_the_write_possible(gateway, catalog, fixture_adapter):
+    from test_gateway import v1_request
+
+    direct_write_project(catalog, idempotency="reconcile_only")
+    req = v1_request(catalog.operation("demo-raw", "tasks.create"), input={"title": "lookup"})
+    e = code_of(lambda: gateway.execute(ALICE, {"capability_request": req}))
+    inv_id = e.details["invocation_id"]
+    real = gateway.adapters["fixture"]
+    gateway.adapters["fixture"] = Refusing()
+    e2 = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e2.code == "UPSTREAM_ERROR" and e2.details["effects"]["possible"] == [f"{inv_id}:0:0"]
+    gateway.adapters["fixture"] = real
+    out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})
+    assert out["state"] == "succeeded" and records(fixture_adapter, "demo-raw") == 1
+
+
+
+def test_a_refused_read_retry_ends_the_invocation(gateway, catalog):
+    real_update = catalog.ledger_update
+    barrier_after_intent(catalog, take_over(catalog))
+    e = code_of(lambda: gateway.execute(ALICE, {"program_id": TITLES, "arguments": {
+        "project_id": "demo-work", "state": "open", "limit": 1}}))
+    assert e.code == "INVOCATION_CLAIMED"
+    inv_id = e.details["invocation_id"]
+    catalog.ledger_update = real_update
+    gateway.adapters["fixture"] = Refusing()
+    e2 = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e2.code == "UPSTREAM_ERROR"
+    assert catalog.ledger_get(inv_id)["state"] == "failed"  # a read has no effect to keep open

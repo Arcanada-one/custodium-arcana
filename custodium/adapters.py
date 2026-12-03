@@ -1,4 +1,17 @@
-"""Portable adapters: an in-memory fixture provider and a registered-endpoint HTTP reader."""
+"""Portable adapters: an in-memory fixture provider and a registered-endpoint HTTP reader.
+
+Adapter contract for effect certainty. ``invoke`` returns the target's answer, or raises:
+- ``OutcomeUnknown`` when the call may have reached the target and its outcome is not known;
+- ``CustodiumError`` only when the target did not apply this attempt (a refusal before or at the target);
+- anything else is treated by the gateway as ``OutcomeUnknown``.
+A refusal covers the attempt that raised it, never an earlier attempt under the same call key; only a
+successful answer, or ``reconcile`` finding the original key, settles an earlier unknown attempt.
+``reconcile`` returns ``(found, result)`` for the original call key.
+
+The fixture provider keeps its records and its idempotency keys in process memory. Deduplication by
+call key therefore holds within one gateway process only; after a restart the fixture starts from the
+bundled datasets again, and no restart-safe recovery is claimed for it.
+"""
 
 from __future__ import annotations
 
