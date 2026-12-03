@@ -126,6 +126,17 @@ An HTTP operation can bind a credential to each caller instead of sharing one: `
 - The identity check trusts the target's own report of who it answered as. It shows that the credential maps to the expected principal at the target; it is not an independent proof of the target's internal authorization.
 - Evidence class: source tests against a synthetic local target with three fixture principals in two namespaces (`tests/test_personal_binding.py`). No real provider, live credential, fixture deployment of a personal binding or independent client has been measured.
 
+Discovery treats effect permission and the presence of the caller's own binding as two separate prerequisites
+for a personal operation. A caller the policy allows but who has no entry in `auth.callers` is shown the operation
+with `allowed_for_caller: false` (search status `denied`), is not listed among a program's eligible projects, and a
+direct call answers `AUTHZ_DENIED`, never `PROGRAM_REQUIRED`. Discovery resolves no credential and makes no upstream
+request; dispatch and release check the binding again.
+
+When a shared operation becomes personal, results made before the change carry no binding. They are not relabelled
+as personally scoped: their state and result are withheld with `AUTHZ_DENIED`, the stored receipt is kept, and the
+same idempotency key does not replay them under the new binding. A different policy for historical service-scope
+results is the owner's decision.
+
 ## Program confinement
 
 The HTTP adapter accepts only a 2xx answer as a result and never follows a redirect, even with an injected client that would: a 1xx or 3xx answer is an upstream error whatever body it carries, so a credential bound to the registered URL is never sent elsewhere.

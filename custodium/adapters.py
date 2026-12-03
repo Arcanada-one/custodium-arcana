@@ -54,6 +54,21 @@ def check_personal_auth(auth: dict, where: str) -> None:
                                  f"identity (1-{MAX_IDENTITY} chars) and a non-negative integer epoch")
 
 
+def is_personal(operation: dict | None) -> bool:
+    """The operation binds credentials per caller (auth.callers), so effect permission alone does not admit a caller."""
+    cfg = (((operation or {}).get("exec") or {}).get("adapter") or {}).get("config") or {}
+    return isinstance(cfg, dict) and (cfg.get("auth") or {}).get("callers") is not None
+
+
+def has_caller_binding(operation: dict, actor: Actor) -> bool:
+    """Discovery-time check: a shared operation, or a personal one with an entry for this caller. Resolves no secret."""
+    try:
+        caller_binding(operation, actor)
+    except CustodiumError:
+        return False
+    return True
+
+
 def caller_binding(operation: dict, actor: Actor) -> dict | None:
     """The personal credential binding of the verified caller for this operation, or None for a shared binding.
 

@@ -13,7 +13,7 @@ import jsonschema
 
 from . import PROFILE
 from .catalog import RISK_ORDER, Catalog, now, signature
-from .adapters import caller_binding
+from .adapters import caller_binding, has_caller_binding, is_personal
 from .digest import digest
 from .errors import (
     ARGUMENTS_REQUIRED, AUTHZ_DENIED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
@@ -91,8 +91,9 @@ class Gateway:
                              "contract_digest": op["contract_digest"], "project_id": op["project_id"], "title": doc["title"],
                              "purpose": doc["purpose"], "risk_class": op["exec"]["risk_class"],
                              "interface": op["exec"].get("implements"), "direct_call": bool(op["exec"].get("direct_call")),
-                             # current permission for this effect, decided before any missing-program classification
-                             "allowed_for_caller": self.policy.allows(actor, op["project_id"], op["exec"]["risk_class"]),
+                             # current permission for this effect and, for a personal operation, the caller's own
+                             # binding, decided before any missing-program classification
+                             "allowed_for_caller": self._may_use(actor, op["project_id"], op),
                              "_text": text})
         if "program" in kinds:
             for p in self.catalog.programs():
@@ -176,9 +177,14 @@ class Gateway:
         """Every operation the program requires resolves on this project and is permitted for its effect now."""
         for iid in program["manifest"]["requires"]:
             op = self._resolve(pid, iid, program)
-            if op is None or not self.policy.allows(actor, pid, op["exec"]["risk_class"]):
+            if op is None or not self._may_use(actor, pid, op):
                 return False
         return True
+
+    def _may_use(self, actor: Actor, pid: str, op: dict) -> bool:
+        """Effect permission and, for a personal operation, presence of the caller's own binding: separate
+        prerequisites, both required. No credential is resolved here; dispatch and release check again."""
+        return self.policy.allows(actor, pid, op["exec"]["risk_class"]) and has_caller_binding(op, actor)
 
     def _resolve(self, pid: str, iid: str, program: dict) -> dict | None:
         want = program["manifest"]["interface_signatures"][iid]
@@ -212,7 +218,7 @@ class Gateway:
             if "effects" in sections:
                 out["effects"] = {"risk_class": ex["risk_class"], "idempotency": ex["idempotency"],
                                   "data_class": ex.get("data_class", "internal"),
-                                  "allowed_for_caller": self.policy.allows(actor, pid, ex["risk_class"])}
+                                  "allowed_for_caller": self._may_use(actor, pid, op)}
             if "errors" in sections:
                 out["errors"] = ex.get("errors", [])
             return {"profile": PROFILE, "object": out}
@@ -308,6 +314,10 @@ class Gateway:
             # permission is decided before the route: a denied caller must not be told to write a program
             raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
                                  project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
+        if not has_caller_binding(op, actor):
+            # a missing personal binding is a denial too, never PROGRAM_REQUIRED or executable readiness
+            raise CustodiumError(AUTHZ_DENIED, "no personal credential binding exists for this caller",
+                                 project_id=pid, curator_route=op["doc"].get("owner_route"))
         if not op["exec"].get("direct_call"):
             raise CustodiumError(PROGRAM_REQUIRED, "this operation is reachable only through a registered program")
         request = {"kind": "operation", "project_id": pid, "operation_id": op["operation_id"],
@@ -359,9 +369,15 @@ class Gateway:
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
                                      project_id=pid, needed=risk)
         for s in inv["steps"]:
-            if s.get("_binding") is None:
-                continue
             op = self.catalog.operation(s["project_id"], s["operation_id"])
+            if s.get("_binding") is None:
+                # a result made without a personal binding (a shared credential, or before the operation became
+                # personal) is never relabelled as personally scoped: once the operation is personal it is withheld.
+                # The receipt is kept; another policy for historical service-scope results is the owner's decision.
+                if is_personal(op):
+                    raise CustodiumError(AUTHZ_DENIED, "this result was made without a personal credential binding and "
+                                         "the operation now requires one; it is not released", project_id=s["project_id"])
+                continue
             try:
                 current = caller_binding(op, actor) if op else None
             except CustodiumError:

@@ -90,14 +90,18 @@ CALLERS = {"demo/alice": {"secret_ref": "ref-alice", "identity": "svc-alice", "e
            "other/alice": {"secret_ref": "ref-other", "identity": "svc-other-alice", "epoch": 1}}
 
 
-def card(port, callers=None, version="1", host="127.0.0.1"):
+def card(port, callers=None, version="1", host="127.0.0.1", shared_ref=None, direct=False):
     c = project_card("demo-notes")
     c["project_id"] = "demo-http"
     op = c["operations"][0]
     op["operation_id"] = "remote.items.list"
     op["version"] = version
-    auth = {"header": "X-Api-Key", "identity_field": "name",
-            "callers": copy.deepcopy(CALLERS) if callers is None else callers}
+    if shared_ref:  # a service-scoped operation with one shared credential, no callers map
+        auth = {"header": "X-Api-Key", "secret_ref": shared_ref}
+    else:
+        auth = {"header": "X-Api-Key", "identity_field": "name",
+                "callers": copy.deepcopy(CALLERS) if callers is None else callers}
+    op["exec"]["direct_call"] = direct
     op["exec"]["adapter"] = {"kind": "http", "config": {
         "base_url": f"http://{host}:{port}", "path": "/v1/items",
         "query": {"state": "state", "limit": "limit", "cursor": "cursor"}, "result": "data", "auth": auth}}
@@ -226,3 +230,50 @@ def test_a_malformed_personal_binding_is_refused_at_registration(catalog, target
     c = card(target)
     mutate(c["operations"][0]["exec"]["adapter"]["config"]["auth"])
     assert code_of(lambda: catalog.register_project(c)).code == "INVALID_REQUEST"
+
+
+OP_ID = "demo-http:remote.items.list"
+
+
+def unmapped_bob(target, catalog, direct=False):
+    callers = copy.deepcopy(CALLERS)
+    del callers["demo/bob"]
+    catalog.register_project(card(target, callers, direct=direct))
+
+
+def test_a_caller_without_its_binding_is_not_discovered_as_eligible(gw, catalog, target):
+    unmapped_bob(target, catalog)
+    out = gw.search(BOB, OP_ID)
+    assert [(c["id"], c["allowed_for_caller"]) for c in out["items"]] == [(OP_ID, False)]
+    assert out["discovery"]["status"] == "denied"
+    assert gw.describe(BOB, OP_ID, ["effects"])["object"]["effects"]["allowed_for_caller"] is False
+    assert "demo-http" not in gw.describe(BOB, "items.titles")["object"]["summary"]["projects"]
+    # the policy grant alone is unchanged, and mapped callers stay eligible
+    assert gw.describe(ALICE, OP_ID, ["effects"])["object"]["effects"]["allowed_for_caller"] is True
+    assert "demo-http" in gw.describe(ALICE, "items.titles")["object"]["summary"]["projects"]
+    assert SEEN == []  # discovery made no upstream request and resolved no credential
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_a_direct_call_without_a_binding_is_denied_not_routed(gw, catalog, target, direct):
+    from test_gateway import v1_request
+
+    unmapped_bob(target, catalog, direct=direct)
+    req = v1_request(catalog.operation("demo-http", "remote.items.list"))
+    assert code_of(lambda: gw.execute(BOB, {"capability_request": req})).code == "AUTHZ_DENIED"
+    assert SEEN == []
+
+
+def test_shared_results_are_not_released_once_the_operation_becomes_personal(gw, catalog, target, secrets):
+    secrets["ref-service"] = "alice-key-1"
+    catalog.register_project(card(target, shared_ref="ref-service"))
+    first = run(gw, ALICE, key="shared-1")
+    assert first["state"] == "succeeded" and status(gw, ALICE, first["invocation_id"])["state"] == "succeeded"
+    catalog.register_project(card(target, version="2"))  # the same operation now binds credentials per caller
+    n = len(SEEN)
+    assert code_of(lambda: status(gw, ALICE, first["invocation_id"])).code == "AUTHZ_DENIED"
+    assert code_of(lambda: run(gw, ALICE, key="shared-1")).code == "AUTHZ_DENIED"  # no silent replay
+    assert len(SEEN) == n
+    assert catalog.ledger_get(first["invocation_id"])["state"] == "succeeded"  # the receipt is kept
+    fresh = run(gw, ALICE)  # a new invocation runs under the caller's own binding
+    assert fresh["state"] == "succeeded" and SEEN[-1]["key"] == "alice-key-1"
