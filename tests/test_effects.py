@@ -506,3 +506,31 @@ def test_a_denied_call_inside_a_run_discloses_no_effects(gateway, fixture_adapte
     gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read"]
     e = code_of(lambda: add(gateway, "denied-inside"))
     assert e.code == "AUTHZ_DENIED" and "effects" not in e.details and "invocation_id" in e.details
+
+
+def test_a_lost_resume_claim_is_pending_on_the_same_invocation(gateway, catalog, fixture_adapter):
+    """INVOCATION_CLAIMED is not a terminal code: the client reads status on the same id and starts nothing new."""
+    before = records(fixture_adapter)
+    inv_id = unknown_add(gateway, "claim-lost")
+    assert records(fixture_adapter) == before + 1  # the first write applied; its reply was lost
+    gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read"]
+    assert code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})).code == "AUTHZ_DENIED"
+    gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read", "write_reversible"]
+    wrap = Wrap(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = wrap
+    real_claim = catalog.ledger_claim
+
+    def concurrent_claim(inv, gen, from_states, to_state, **kw):
+        # another resume claims the invocation between this call's read and its own claim
+        catalog.ledger_claim = real_claim
+        assert real_claim(inv, gen, from_states, to_state, **kw) is not None
+        return real_claim(inv, gen, from_states, to_state, **kw)
+
+    catalog.ledger_claim = concurrent_claim
+    e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e.code == "INVOCATION_CLAIMED" and e.details["invocation_id"] == inv_id
+    status = gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})
+    assert status["invocation_id"] == inv_id and status["state"] == "running"
+    assert status["effects"]["possible"] == [f"{inv_id}:0:0"]  # still in doubt, not a zero-effect receipt
+    assert wrap.calls == [] and records(fixture_adapter) == before + 1  # no second write, no new invocation
+    assert len(catalog.ledger_get(inv_id)["steps"]) == 1
