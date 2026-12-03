@@ -19,6 +19,10 @@
 #   CUSTODIUM_FIXTURE_UNIT  systemd user unit name                     (default: custodium-fixture)
 #   CUSTODIUM_FIXTURE_PORT  loopback port                              (default: 8795)
 #   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
+#   CUSTODIUM_FIXTURE_RECEIPT_FAULT test only: any value makes the final receipt publication fail
+#
+# Exit codes: 0 delivered; 1 activation failed (fallback restored, or instance stopped); 2 usage; 3 refused before any
+# switch; 4 stop could not be verified; 5 activated and checked, but the receipt was not published (retry re-checks).
 #
 # The instance binds only to 127.0.0.1, registers only the bundled synthetic fixtures in a fresh catalog, has no
 # secrets map, and its single synthetic token may read the two fixture projects and nothing else (default deny).
@@ -120,8 +124,29 @@ source_query() {  # <source> ancestor <old> <new> | tree <rev>; prints the answe
   esac
 }
 
+release_digest() {  # <release dir>: "<sha256> <file>" of the wheel installed in that release
+  [ -f "$1/artifact/SHA256SUMS" ] && head -1 "$1/artifact/SHA256SUMS" | awk '{print $1, $2}'
+}
+
+publish_receipt() {  # <smoke receipt> <release dir> <tree> <final receipt>; atomic replace, never in place
+  local tmp
+  tmp=$(mktemp "$(dirname "$4")/.receipt.XXXXXX") || return 1
+  python3 -I - "$1" "$2/artifact/SHA256SUMS" "$3" > "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
+import json, sys
+smoke, sums, tree = sys.argv[1:4]
+r = json.load(open(smoke))
+digest, name = open(sums).read().split()[:2]
+r["artifact"] = {"file": name, "sha256": digest}
+r["source_tree"] = tree or None
+print(json.dumps(r, indent=1, sort_keys=True))
+PY
+  [ -n "${CUSTODIUM_FIXTURE_RECEIPT_FAULT:-}" ] && { log "injected receipt publication fault"; rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$4" || { rm -f "$tmp"; return 1; }
+  cat "$4"
+}
+
 deliver() {
-  local wheel=$1 rev=$2 src=${3:-} cur rel tree verdict
+  local wheel=$1 rev=$2 src=${3:-} cur rel tree verdict prev fb smoke incoming
   [[ $rev =~ ^[0-9a-f]{40}$ ]] || { log "revision must be a full commit sha"; exit 2; }
   [ -n "$src" ] || { log "a trusted source (github:<owner>/<repo> or git:<dir>) is required"; exit 2; }
   mkdir -p "$ROOT/releases" "$ROOT/receipts"
@@ -133,9 +158,19 @@ deliver() {
     verdict=$(source_query "$src" ancestor "$cur" "$rev") || { log "ancestry of $cur -> $rev is unknown; refusing"; exit 3; }
     [ "$verdict" = yes ] || { log "served revision $cur is not an ancestor of $rev; refusing to replace it"; exit 3; }
   fi
+  # the release to fall back to: the current one when it is replaced, else the recorded previous one
+  prev=$( [ -L "$ROOT/previous" ] && basename "$(readlink "$ROOT/previous")" || true)
+  if [ -n "$cur" ] && [ "$cur" != "$rev" ]; then fb=$cur; else fb=$prev; fi
+  if [ -n "$fb" ] && { [ "$fb" = "$rev" ] || [ ! -d "$ROOT/releases/$fb" ]; }; then
+    log "fallback release ${fb} is not usable; continuing without one"; fb=""
+  fi
   rel=$ROOT/releases/$rev
+  incoming="$(sha256sum < "$wheel" | cut -d' ' -f1) $(basename "$wheel")"
   if [ "$cur" = "$rev" ]; then
-    log "revision $rev is already the current release; re-checking it"
+    # a re-delivery of the current revision re-checks it, and only with the very bytes it runs
+    [ "$(release_digest "$rel")" = "$incoming" ] \
+      || { log "installed artifact of $rev ($(release_digest "$rel" || echo none)) differs from the incoming one ($incoming); refusing"; exit 3; }
+    log "revision $rev is already the current release with the same artifact; re-checking it"
   else
     rm -rf "$rel"; mkdir -p "$rel/artifact" "$rel/config" "$rel/data"
     cp "$wheel" "$rel/artifact/"
@@ -159,38 +194,46 @@ PY
     cp "$HERE/fixture-delivery.sh" "$HERE/fixture-smoke.py" "$rel/delivery/"
     chmod 0500 "$rel/delivery/fixture-delivery.sh"; chmod 0400 "$rel/delivery/fixture-smoke.py"
   fi
-  if activate "$rel" "$rev" "$ROOT/receipts/$rev.json"; then
+  # the smoke receipt of this run goes to its own file; the last published receipt stays intact until replaced
+  smoke=$(mktemp "$ROOT/receipts/.smoke-$rev.XXXXXX")
+  if activate "$rel" "$rev" "$smoke"; then
     [ -n "$cur" ] && [ "$cur" != "$rev" ] && ln -sfn "$ROOT/releases/$cur" "$ROOT/previous"
     ln -sfn "$rel" "$ROOT/current"
-    # keep only the current and the previous release
+    if ! publish_receipt "$smoke" "$rel" "$tree" "$ROOT/receipts/$rev.json"; then
+      # the release is active and passed its checks; only the receipt is missing. Nothing is pruned, the smoke
+      # evidence stays, and a retry of the same revision re-checks the same bytes and publishes the receipt.
+      log "ACTIVATED_RECEIPT_UNPUBLISHED: $rev serves and passed its checks (served revision: $(served_revision)); smoke evidence kept at $smoke"
+      exit 5
+    fi
+    rm -f "$smoke"
+    # keep only the current and the fallback release
+    fb=$( [ -L "$ROOT/previous" ] && basename "$(readlink "$ROOT/previous")" || true)
     for d in "$ROOT"/releases/*; do
-      case "$(basename "$d")" in "$rev"|"$cur") ;; *) rm -rf "$d" ;; esac
+      case "$(basename "$d")" in "$rev"|"$fb") ;; *) rm -rf "$d" ;; esac
     done
-    python3 -I - "$ROOT/receipts/$rev.json" "$rel/artifact/SHA256SUMS" "$tree" <<'PY'
-import json, sys
-receipt, sums, tree = sys.argv[1:4]
-r = json.load(open(receipt))
-digest, name = open(sums).read().split()[:2]
-r["artifact"] = {"file": name, "sha256": digest}
-r["source_tree"] = tree or None
-json.dump(r, open(receipt, "w"), indent=1, sort_keys=True)
-print(json.dumps(r, indent=1, sort_keys=True))
-PY
     log "DELIVERED $rev"
     return 0
   fi
-  log "activation of $rev failed"
-  if [ -n "$cur" ] && [ "$cur" != "$rev" ] && [ -d "$ROOT/releases/$cur" ]; then
-    if activate "$ROOT/releases/$cur" "$cur" "$ROOT/receipts/$cur.restored.json"; then
-      log "RESTORED previous release $cur"
+  log "activation of $rev failed; check evidence kept at $smoke"
+  if [ -n "$fb" ]; then
+    smoke=$(mktemp "$ROOT/receipts/.smoke-$fb.XXXXXX")
+    if activate "$ROOT/releases/$fb" "$fb" "$smoke"; then
+      ln -sfn "$ROOT/releases/$fb" "$ROOT/current"
+      if [ "$cur" = "$rev" ]; then rm -f "$ROOT/previous"; fi   # the failed revision is no longer a verified fallback
+      if publish_receipt "$smoke" "$ROOT/releases/$fb" "" "$ROOT/receipts/$fb.restored.json" >/dev/null; then
+        rm -f "$smoke"
+      else
+        log "restore receipt not published; smoke evidence kept at $smoke"
+      fi
+      log "RESTORED release $fb (served revision: $(served_revision))"
     else
       # do not leave a release serving that failed its own checks
-      log "previous release $cur did not pass its checks after restore"
+      log "fallback release $fb did not pass its checks after restore"
       stop_unit || exit 4
     fi
   else
     # nothing verified to fall back to: do not leave an unverified release serving
-    log "no previous release"
+    log "no fallback release"
     stop_unit || exit 4
   fi
   exit 1
