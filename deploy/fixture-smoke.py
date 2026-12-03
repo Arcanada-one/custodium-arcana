@@ -6,7 +6,10 @@ Checks, all required:
 - /health reports the expected revision;
 - a request without a token is refused (401);
 - tools/list returns exactly custodium.search, custodium.describe and custodium.execute;
-- a permitted fixture read (items.titles on demo-work) succeeds;
+- custodium.search for a titles program returns items.titles as a candidate;
+- custodium.describe of items.titles returns a contract digest equal to the one search reported;
+- a permitted fixture read (items.titles on demo-work, run with that digest) succeeds;
+- a warm reuse of the same contract on the second fixture project (demo-notes) succeeds;
 - a write (items.add on demo-work, fresh idempotency key) is refused with AUTHZ_DENIED, because the token may
   only read; a reused key would replay the stored record instead of asking the policy again.
 The receipt holds no token, path or host detail.
@@ -39,11 +42,28 @@ async def run(token: str, base: str) -> dict:
         async with ClientSession(r, w) as s:
             await s.initialize()
             out["tools"] = sorted(t.name for t in (await s.list_tools()).tools)
-            read = await s.call_tool("custodium.execute", {
-                "program_id": "items.titles", "arguments": {"project_id": "demo-work", "state": "open", "limit": 3}})
-            body = json.loads(read.content[0].text)
-            out["permitted_read"] = {"is_error": read.isError, "state": body.get("state"),
-                                     "titles": len((body.get("result") or {}).get("titles", []))}
+            found = await s.call_tool("custodium.search", {"query": "titles", "kinds": ["program"], "limit": 5})
+            disc = json.loads(found.content[0].text)["discovery"] if not found.isError else {}
+            cand = {c["id"]: c for c in disc.get("candidates", [])}
+            out["search"] = {"is_error": found.isError, "status": disc.get("status"), "candidates": len(cand),
+                             "has_items_titles": "items.titles" in cand}
+            desc = await s.call_tool("custodium.describe", {"id": "items.titles", "sections": ["summary", "input"]})
+            obj = json.loads(desc.content[0].text)["object"] if not desc.isError else {}
+            held = obj.get("contract_digest")
+            out["describe"] = {"is_error": desc.isError, "contract_digest": held,
+                               "matches_search": held is not None and held == cand.get("items.titles", {}).get("contract_digest"),
+                               "has_input_schema": "input_schema" in obj}
+
+            async def titles(mode: str, project: str) -> dict:
+                r = await s.call_tool("custodium.execute", {
+                    "mode": mode, "program_id": "items.titles", "expected_contract_digest": held,
+                    "arguments": {"project_id": project, "state": "open", "limit": 3}})
+                b = json.loads(r.content[0].text) if not r.isError else {}
+                return {"is_error": r.isError, "state": b.get("state"), "invocation_id": b.get("invocation_id"),
+                        "titles": len((b.get("result") or {}).get("titles", []))}
+
+            out["permitted_read"] = await titles("run", "demo-work")
+            out["warm_reuse"] = await titles("reuse", "demo-notes")
             write = await s.call_tool("custodium.execute", {
                 "program_id": "items.add", "idempotency_key": "fixture-smoke-" + uuid.uuid4().hex,
                 "arguments": {"project_id": "demo-work", "title": "must not be written"}})
@@ -67,7 +87,10 @@ def main() -> int:
         "revision": res["health_revision"] == revision,
         "unauthenticated_refused": res["unauthenticated_status"] == 401,
         "three_tools": res["tools"] == EXPECTED_TOOLS,
+        "search": res["search"]["is_error"] is False and res["search"]["has_items_titles"],
+        "describe": res["describe"]["is_error"] is False and res["describe"]["matches_search"] and res["describe"]["has_input_schema"],
         "permitted_read": res["permitted_read"]["is_error"] is False and res["permitted_read"]["state"] == "succeeded",
+        "warm_reuse": res["warm_reuse"]["is_error"] is False and res["warm_reuse"]["state"] == "succeeded",
         "denied_write": res["denied_write"]["code"] == "AUTHZ_DENIED" and not res["denied_write"]["discloses_effects"],
     }
     res["ok"] = all(res["checks"].values())

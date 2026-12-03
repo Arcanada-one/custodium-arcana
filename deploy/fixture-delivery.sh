@@ -10,6 +10,7 @@
 #   CUSTODIUM_FIXTURE_ROOT  base directory for releases and receipts   (default: $HOME/custodium-fixture)
 #   CUSTODIUM_FIXTURE_UNIT  systemd user unit name                     (default: custodium-fixture)
 #   CUSTODIUM_FIXTURE_PORT  loopback port                              (default: 8795)
+#   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
 #
 # The instance binds only to 127.0.0.1, registers only the bundled synthetic fixtures in a fresh catalog, has no
 # secrets map, and its single synthetic token may read the two fixture projects and nothing else (default deny).
@@ -47,14 +48,21 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 EOF
-  systemctl --user daemon-reload
-  systemctl --user enable "$UNIT" >/dev/null 2>&1
+  # Called inside an if/&& list, where set -e is off: every consequential step must return its failure itself.
+  systemctl --user daemon-reload || { log "daemon-reload failed"; return 1; }
+  systemctl --user enable "$UNIT" >/dev/null 2>&1 || { log "enable failed"; return 1; }
   systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
-  systemctl --user restart "$UNIT"
+  systemctl --user restart "$UNIT" || { log "restart failed"; return 1; }
+}
+
+activate() {  # <release dir> <revision> <receipt out>; unit switch and checks, one failure path for both
+  write_unit "$1" "$2" || return 1
+  check "$1" "$2" "$3"
 }
 
 check() {  # <release dir> <revision> <receipt out>; exit 0 only when every check holds
   local rel=$1 rev=$2 out=$3 pid
+  [ -n "${CUSTODIUM_FIXTURE_FAULT:-}" ] && [ "$CUSTODIUM_FIXTURE_FAULT" = "$rev" ] && { log "injected check fault for $rev"; return 1; }
   for _ in $(seq 1 40); do [ "$(served_revision)" = "$rev" ] && break; sleep 0.5; done
   [ "$(served_revision)" = "$rev" ] || { log "health revision is not $rev"; return 1; }
   pid=$(systemctl --user show -p MainPID --value "$UNIT")
@@ -98,8 +106,7 @@ PY
     chmod 0400 "$rel/config/"*
     "$rel/venv/bin/custodium" register --catalog "$rel/data/catalog.db" --fixtures > "$rel/data/register.json"
   fi
-  write_unit "$rel" "$rev"
-  if check "$rel" "$rev" "$ROOT/receipts/$rev.json"; then
+  if activate "$rel" "$rev" "$ROOT/receipts/$rev.json"; then
     [ -n "$cur" ] && [ "$cur" != "$rev" ] && ln -sfn "$ROOT/releases/$cur" "$ROOT/previous"
     ln -sfn "$rel" "$ROOT/current"
     # keep only the current and the previous release
@@ -120,11 +127,12 @@ PY
   fi
   log "activation of $rev failed"
   if [ -n "$cur" ] && [ "$cur" != "$rev" ] && [ -d "$ROOT/releases/$cur" ]; then
-    write_unit "$ROOT/releases/$cur" "$cur"
-    if check "$ROOT/releases/$cur" "$cur" "$ROOT/receipts/$cur.restored.json"; then
+    if activate "$ROOT/releases/$cur" "$cur" "$ROOT/receipts/$cur.restored.json"; then
       log "RESTORED previous release $cur"
     else
-      log "previous release $cur did not pass its checks after restore"
+      # do not leave a release serving that failed its own checks
+      systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
+      log "previous release $cur did not pass its checks after restore; instance stopped"
     fi
   else
     # nothing verified to fall back to: do not leave an unverified release serving
