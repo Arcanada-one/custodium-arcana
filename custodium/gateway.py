@@ -119,7 +119,10 @@ class Gateway:
             q = _tokens(query)
             for c in pool:
                 c["_score"] = len(q & _tokens(c["_text"]))
-            ranked = sorted((c for c in pool if c["_score"] > 0), key=lambda c: (-c["_score"], c["kind"] != "program", c["id"]))
+            # eligibility before relevance: the limit must not cut permitted reuse below a denied top hit (C56). An
+            # exact id above is never reordered or substituted.
+            ranked = sorted((c for c in pool if c["_score"] > 0),
+                            key=lambda c: (not c["allowed_for_caller"], -c["_score"], c["kind"] != "program", c["id"]))
             route = "retrieval" if ranked else "none"
         ranked = ranked[:limit]
         programs = [c for c in ranked if c["kind"] == "program" and c["allowed_for_caller"]]

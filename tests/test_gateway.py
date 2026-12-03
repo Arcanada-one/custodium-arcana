@@ -431,3 +431,18 @@ def test_shipped_v1_schemas_equal_the_specification():
     spec = Path(__file__).resolve().parents[1] / "specifications" / "schemas"
     for f in pkg.glob("*.json"):
         assert f.read_bytes() == (spec / f.name).read_bytes(), f.name
+
+
+def test_generic_query_limit_does_not_hide_eligible_reuse_behind_a_denied_top_hit(gateway):
+    # C56: "add items" scores the denied items.add above the permitted titles program. Eligibility must be ranked
+    # before the limit cuts, or limit=1 turns permitted reuse into a denial.
+    full = gateway.search(BOB, "add items", kinds=["program"], limit=10)
+    scores = [i["id"] for i in full["items"]]
+    assert scores.index(TITLES) < scores.index("items.add")
+    one = gateway.search(BOB, "add items", kinds=["program"], limit=1)
+    assert one["discovery"]["status"] == "program_match"
+    assert [c["id"] for c in one["discovery"]["candidates"]] == [TITLES]
+    # an exact id is never substituted by another target
+    exact = gateway.search(BOB, "items.add", kinds=["program"], limit=1)
+    assert [c["id"] for c in exact["discovery"]["candidates"]] == ["items.add"]
+    assert exact["discovery"]["status"] == "denied"
