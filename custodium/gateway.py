@@ -397,6 +397,16 @@ class Gateway:
         done = {s["call_key"]: s for s in steps}
         inv_id = inv["invocation_id"]
 
+        def earlier_lost() -> tuple[str, str] | None:
+            """(reason, project) for the first succeeded step of this program whose answer may no longer be used.
+            A replayed step is included: its stored answer is not handed back to the program either."""
+            for earlier in steps:
+                if earlier["state"] == "succeeded":
+                    why = self._binding_lost(actor, earlier)
+                    if why is not None:
+                        return why, earlier["project_id"]
+            return None
+
         def call_one(call: dict, call_key: str, allowed_ifaces: list[str] | None, program: dict | None) -> Any:
             pid = call.get("project_id")
             args = call.get("args") or {}
@@ -407,12 +417,10 @@ class Gateway:
                 # C515-2: an answer recorded before a revoke, remap or withdrawn right is a receipt, not an input.
                 # Once any earlier step no longer matches what is published, the program dispatches nothing more,
                 # so no later call can carry that answer; the final release check withholds the rest.
-                for earlier in steps:
-                    if earlier["state"] == "succeeded" and earlier["call_key"] != call_key:
-                        why = self._binding_lost(actor, earlier)
-                        if why is not None:
-                            raise CustodiumError(AUTHZ_DENIED, f"{why}; the program dispatches no further call",
-                                                 project_id=earlier["project_id"])
+                lost = earlier_lost()
+                if lost is not None:
+                    raise CustodiumError(AUTHZ_DENIED, f"{lost[0]}; the program dispatches no further call",
+                                         project_id=lost[1])
                 iid = call.get("interface")
                 if iid not in (allowed_ifaces or []):
                     raise CustodiumError(INCOMPATIBLE_OPERATION, f"program did not declare interface {iid!r}")
@@ -464,12 +472,18 @@ class Gateway:
             # C58-1: the snapshot above was read before the fence; re-read what is published now. Nothing is sent
             # in this attempt on a change. This narrows the window to the request itself; it is not atomic
             # cancellation. A resumed write keeps its earlier possible effect.
-            why = self._binding_lost(actor, step)
+            # C199/C62: an earlier answer of this program that lost its binding or right during this fence stops
+            # this dispatch too, so the request cannot carry it.
+            why, why_pid = self._binding_lost(actor, step), pid
+            if why is None and program is not None:
+                lost = earlier_lost()
+                if lost is not None:
+                    why, why_pid = f"{lost[0]}; the program dispatches no further call", lost[1]
             cur = self.catalog.operation(pid, op["operation_id"])
             if why is not None or cur is None or cur["contract_digest"] != step["contract_digest"]:
                 step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
                 if why is not None:
-                    raise CustodiumError(AUTHZ_DENIED, f"{why}; nothing was sent", project_id=pid)
+                    raise CustodiumError(AUTHZ_DENIED, f"{why}; nothing was sent", project_id=why_pid)
                 raise CustodiumError(STALE_CONTRACT, "the operation contract changed before dispatch; nothing was sent",
                                      project_id=pid)
             if prev is not None:

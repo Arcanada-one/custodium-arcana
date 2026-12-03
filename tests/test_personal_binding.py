@@ -16,6 +16,7 @@ from custodium.errors import CustodiumError
 from custodium.gateway import Gateway
 from custodium.ports import Actor, FilePolicy
 from conftest import ALICE, BOB, POLICY, project_card
+from custodium.bootstrap import fixtures_dir
 
 OTHER_ALICE = Actor("alice", "other")  # same actor_id, another namespace: a different principal
 
@@ -432,3 +433,63 @@ def test_a_change_that_leaves_the_callers_binding_lets_the_program_finish(gw, ca
     assert out["state"] == "succeeded" and len(out["result"]["titles"]) == 4 and len(SEEN) == 2
     assert [s["key"] for s in SEEN] == ["alice-key-1", "alice-key-1"]
     assert status(gw, ALICE, out["invocation_id"])["result"] == out["result"]
+
+
+PAIR_SOURCE = """
+function step(input, state) {
+  if (state.round === 0) return { calls: [{ interface: "items.list/1", project_id: input.first, args: { state: "open", limit: 1 } }], memo: {} };
+  if (state.round === 1) return { calls: [{ interface: "items.list/1", project_id: input.second, args: { state: "open", limit: 1 } }], memo: {} };
+  return { result: { titles: [] } };
+}
+"""
+
+
+def register_pair(catalog):
+    m = json.loads((fixtures_dir() / "programs" / "items.titles.json").read_text())
+    m.update(program_id="items.pair", revision="1", title="Two reads in two projects")
+    m["input_schema"] = {"type": "object", "additionalProperties": False, "required": ["first", "second"],
+                         "properties": {"first": {"type": "string"}, "second": {"type": "string"}}}
+    m["output_schema"] = {"type": "object"}
+    catalog.register_program(m, PAIR_SOURCE)
+
+
+@pytest.mark.parametrize("how", ["revoke", "remap", "withdraw"])
+def test_an_earlier_step_lost_during_the_next_fence_stops_that_dispatch(gw, catalog, target, fixture_adapter,
+                                                                         monkeypatch, how):
+    """C199/C62: A (personal, demo-http) has answered; B (demo-notes, still permitted) passes its pre-fence checks.
+    A loses its binding or right while B's fence is written. B is not dispatched; A stays a succeeded receipt."""
+    catalog.register_project(card(target))
+    register_pair(catalog)
+    calls = []
+    real_invoke = fixture_adapter.invoke
+    monkeypatch.setattr(fixture_adapter, "invoke", lambda op, args, ctx: calls.append(op["project_id"]) or real_invoke(op, args, ctx))
+    real = catalog.ledger_update
+    fired = []
+
+    def update(i, gen, **kw):
+        out = real(i, gen, **kw)
+        if not fired and kw.get("state") == "running" and any(
+                s["state"] == "dispatched" and s["project_id"] == "demo-notes" for s in kw["steps"]):
+            fired.append(1)
+            rebind_alice(catalog, target, how, gw)  # after B's fence, before B's request
+        return out
+
+    monkeypatch.setattr(catalog, "ledger_update", update)
+    e = code_of(lambda: gw.execute(ALICE, {"program_id": "items.pair", "idempotency_key": "pair-1",
+                                           "arguments": {"first": "demo-http", "second": "demo-notes"}}))
+    assert fired and e.code == "AUTHZ_DENIED" and "result" not in e.details
+    assert len(SEEN) == 1 and calls == []  # A answered once; B never reached its target
+    inv = catalog.ledger_by_key("demo/alice", "pair-1")
+    assert [(s["project_id"], s["state"]) for s in inv["steps"]] == [("demo-http", "succeeded"), ("demo-notes", "failed")]
+    assert inv["result"] is None
+
+
+def test_a_pair_without_a_rebinding_reaches_both_targets(gw, catalog, target, fixture_adapter, monkeypatch):
+    catalog.register_project(card(target))
+    register_pair(catalog)
+    calls = []
+    real_invoke = fixture_adapter.invoke
+    monkeypatch.setattr(fixture_adapter, "invoke", lambda op, args, ctx: calls.append(op["project_id"]) or real_invoke(op, args, ctx))
+    out = gw.execute(ALICE, {"program_id": "items.pair", "idempotency_key": "pair-0",
+                             "arguments": {"first": "demo-http", "second": "demo-notes"}})
+    assert out["state"] == "succeeded" and len(SEEN) == 1 and calls == ["demo-notes"]

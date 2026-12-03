@@ -151,7 +151,9 @@ possible effect as `outcome_unknown`. This narrows the window to the request its
 of a request already on the wire. Inside a program, an earlier answer is checked by the same per-step rule as
 release (operation published, right held, binding fingerprint unchanged, no unbound step of a personal operation).
 When it fails, the answer stays a private receipt and the program dispatches no further call, so no later call can
-carry it. A contract change that leaves the caller's binding and rights as they were, such as a reference rename or
+carry it. The earlier steps are checked again after each later call's fence, immediately before its request, so a
+change to an earlier step's binding or right during that fence also stops the request. A replayed step's stored
+answer is not handed back to the program once its binding is lost. A contract change that leaves the caller's binding and rights as they were, such as a reference rename or
 another caller's entry, does not stop a running program.
 
 ## Program confinement
