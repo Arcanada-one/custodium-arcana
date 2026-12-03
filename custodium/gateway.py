@@ -414,6 +414,9 @@ class Gateway:
             if not isinstance(pid, str) or pid not in visible:
                 raise CustodiumError(NOT_FOUND, "a planned call names a project that is not visible")
             if program is not None:
+                # C201: the enclosing program grant is checked again before every planned call, not only at admission.
+                if not self.policy.allows_program(actor, request["program_id"]):
+                    raise CustodiumError(NOT_FOUND, "no visible object has this id")
                 # C515-2: an answer recorded before a revoke, remap or withdrawn right is a receipt, not an input.
                 # Once any earlier step no longer matches what is published, the program dispatches nothing more,
                 # so no later call can carry that answer; the final release check withholds the rest.
@@ -475,6 +478,9 @@ class Gateway:
             # C199/C62: an earlier answer of this program that lost its binding or right during this fence stops
             # this dispatch too, so the request cannot carry it.
             why, why_pid = self._binding_lost(actor, step), pid
+            if program is not None and not self.policy.allows_program(actor, request["program_id"]):
+                step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
+                raise CustodiumError(NOT_FOUND, "no visible object has this id")  # C201: grant withdrawn during the fence
             if why is None and program is not None:
                 lost = earlier_lost()
                 if lost is not None:

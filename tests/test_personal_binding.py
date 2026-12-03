@@ -493,3 +493,44 @@ def test_a_pair_without_a_rebinding_reaches_both_targets(gw, catalog, target, fi
     out = gw.execute(ALICE, {"program_id": "items.pair", "idempotency_key": "pair-0",
                              "arguments": {"first": "demo-http", "second": "demo-notes"}})
     assert out["state"] == "succeeded" and len(SEEN) == 1 and calls == ["demo-notes"]
+
+
+@pytest.mark.parametrize("when", ["after-fence", "before-call"])
+def test_a_program_grant_withdrawn_mid_program_stops_the_next_dispatch(gw, catalog, target, fixture_adapter,
+                                                                        monkeypatch, when):
+    """C201: only the enclosing program grant is withdrawn; project rights and bindings stay. The next call is not
+    sent: during B's fence (after-fence) or between A's answer and B's planning (before-call)."""
+    catalog.register_project(card(target))
+    register_pair(catalog)
+    calls = []
+    real_invoke = fixture_adapter.invoke
+    monkeypatch.setattr(fixture_adapter, "invoke", lambda op, args, ctx: calls.append(op["project_id"]) or real_invoke(op, args, ctx))
+    fired = []
+
+    def withdraw():
+        fired.append(1)
+        gw.policy.actors["demo/alice"]["programs"] = []
+
+    if when == "after-fence":
+        real = catalog.ledger_update
+
+        def update(i, gen, **kw):
+            out = real(i, gen, **kw)
+            if not fired and kw.get("state") == "running" and any(
+                    s["state"] == "dispatched" and s["project_id"] == "demo-notes" for s in kw["steps"]):
+                withdraw()
+            return out
+
+        monkeypatch.setattr(catalog, "ledger_update", update)
+    else:  # withdrawn as A's answer returns, before the program plans B
+        http = gw.adapters["http"]
+        real_http = http.invoke
+        monkeypatch.setattr(http, "invoke", lambda op, args, ctx: (real_http(op, args, ctx), withdraw())[0])
+    e = code_of(lambda: gw.execute(ALICE, {"program_id": "items.pair", "idempotency_key": "grant-1",
+                                           "arguments": {"first": "demo-http", "second": "demo-notes"}}))
+    assert fired and e.code == "NOT_FOUND" and "result" not in e.details
+    assert len(SEEN) == 1 and calls == []
+    inv = catalog.ledger_by_key("demo/alice", "grant-1")
+    states = [(s["project_id"], s["state"]) for s in inv["steps"]]
+    assert states == [("demo-http", "succeeded")] + ([("demo-notes", "failed")] if when == "after-fence" else [])
+    assert inv["result"] is None
