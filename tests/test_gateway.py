@@ -61,6 +61,36 @@ def test_operation_only_match_says_program_required(gateway):
     assert d["status"] == "method_only" and "PROGRAM_REQUIRED" in d["reason_codes"]
 
 
+def test_visible_but_denied_operation_is_denied_not_program_required(gateway, catalog):
+    # Bob may read demo-work but not write it: the write method is a denial, not a missing program
+    d = gateway.search(BOB, "demo-work:tasks.create", kinds=["operation"])
+    assert d["discovery"]["status"] == "denied" and d["discovery"]["reason_codes"] == ["AUTHZ_DENIED"]
+    assert d["items"][0]["allowed_for_caller"] is False
+    create = catalog.operation("demo-work", "tasks.create")
+    err = code_of(lambda: gateway.execute(BOB, {"capability_request": v1_request(create, input={"title": "x"})}))
+    assert err.code == "AUTHZ_DENIED" and err.details["needed"] == "write_reversible"
+    # Alice may write: the same method still reports the missing program
+    a = gateway.search(ALICE, "demo-work:tasks.create", kinds=["operation"])
+    assert a["discovery"]["status"] == "method_only" and a["discovery"]["reason_codes"] == ["PROGRAM_REQUIRED"]
+    assert a["items"][0]["allowed_for_caller"] is True
+    assert code_of(lambda: gateway.execute(ALICE, {"capability_request": v1_request(create, input={"title": "x"})})).code == "PROGRAM_REQUIRED"
+    # Bob's permitted direct read still runs
+    out = gateway.execute(BOB, {"capability_request": v1_request(catalog.operation("demo-work", "tasks.list"))})
+    assert out["state"] == "succeeded"
+
+
+def test_hidden_and_nonexistent_stay_equivalent_for_a_denied_caller(gateway, catalog):
+    hidden = gateway.search(BOB, "demo-notes:notes.list", kinds=["operation"])["discovery"]
+    missing = gateway.search(BOB, "demo-nothing:notes.list", kinds=["operation"])["discovery"]
+    assert hidden["status"] == missing["status"] and hidden["reason_codes"] == missing["reason_codes"]
+    assert hidden["candidates"] == missing["candidates"] and all("demo-notes" not in c["id"] for c in hidden["candidates"])
+    op = catalog.operation("demo-notes", catalog.operations(["demo-notes"])[0]["operation_id"])
+    req = v1_request(op)
+    gone = {**req, "context": {**req["context"], "project_id": "demo-nothing"}}
+    assert code_of(lambda: gateway.execute(BOB, {"capability_request": req})).code == "NOT_FOUND"
+    assert code_of(lambda: gateway.execute(BOB, {"capability_request": gone})).code == "NOT_FOUND"
+
+
 def test_hidden_object_behaves_like_a_nonexistent_one(gateway):
     assert all(i.get("project_id") != "demo-notes" for i in gateway.search(BOB, "notes list")["items"])
     hidden = code_of(lambda: gateway.describe(BOB, "demo-notes:notes.list"))

@@ -21,6 +21,8 @@
 #   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
 #   CUSTODIUM_FIXTURE_RECEIPT_FAULT test only: any value makes the final receipt publication fail
 #   CUSTODIUM_FIXTURE_POINTER_FAULT test only: "previous" or "current" makes publishing that pointer fail
+#   CUSTODIUM_ARTIFACT_STORE optional: the trusted publication store; a fallback whose publication is present there must
+#                           match its manifest
 #
 # Exit codes: 0 delivered; 1 activation failed (fallback restored, or instance stopped); 2 usage; 3 refused before any
 # switch; 4 stop could not be verified; 5 activated and checked, but the receipt was not published (retry re-checks);
@@ -29,6 +31,13 @@
 # The served revision, not only the current pointer, decides: when the instance serves another revision than the
 # pointer names, a delivery of that served revision re-checks it and publishes the pointers (reconciliation); any other
 # delivery is refused before anything is switched. A release directory that serves is never reinstalled or pruned.
+# A served revision counts only when it is bound to this unit: the unit is active, its main process runs from that
+# release and owns the listener. An answer from any other process refuses before anything is changed.
+#
+# A fallback release is used only when it is qualified: the wheel it retains re-hashes to the digest recorded in its
+# own published receipt (written only after its checks passed) and, when its publication is still in the store, in the
+# publication manifest. That proves the retained artifact, not the integrity of the installed environment; the restored
+# release is checked again after activation. An unqualified fallback is not activated.
 #
 # The instance binds only to 127.0.0.1, registers only the bundled synthetic fixtures in a fresh catalog, has no
 # secrets map, and its single synthetic token may read the two fixture projects and nothing else (default deny).
@@ -50,6 +59,17 @@ listener_state() {  # present | absent | unknown, from a TCP socket inspection o
   local out
   out=$(ss -Hltn "sport = :$PORT" 2>/dev/null) || { echo unknown; return; }
   [ -n "$out" ] && echo present || echo absent
+}
+listener_pids() {  # pids of processes this account can see listening on the port (none for another account's process)
+  ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+}
+bound_revision() {  # <revision>: succeeds when the unit's main process serves that release and owns the listener
+  local pid
+  [ "$(systemctl --user is-active "$UNIT" 2>/dev/null)" = active ] || return 1
+  pid=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$ROOT/releases/$1/venv/bin/custodium serve" || return 1
+  listener_pids | grep -qx "$pid"
 }
 current_rev() { [ -L "$ROOT/current" ] && basename "$(readlink "$ROOT/current")" || true; }
 
@@ -141,6 +161,20 @@ set_pointer() {  # <previous|current> <target dir>; atomic rename, explicit fail
   rm -f "$tmp" && ln -s "$2" "$tmp" && mv -T -f "$tmp" "$ROOT/$1" || { rm -f "$tmp"; log "$1 pointer not published"; return 1; }
 }
 
+fallback_qualified() {  # <revision>: the retained wheel matches the release's own receipt (and its publication, if kept)
+  local rel=$ROOT/releases/$1 rc=$ROOT/receipts/$1.json want
+  [ -d "$rel" ] && [ -f "$rc" ] || { log "fallback $1: no release or no published receipt"; return 1; }
+  want=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("ok") is True and r["revision_expected"]==sys.argv[2]; print(r["artifact"]["sha256"], r["artifact"]["file"])' "$rc" "$1" 2>/dev/null) \
+    || { log "fallback $1: receipt is not a passing receipt of this revision"; return 1; }
+  [ "$(cd "$rel/artifact" && sha256sum -- "${want#* }" 2>/dev/null | awk '{print $1, $2}')" = "$want" ] \
+    || { log "fallback $1: retained wheel does not match its receipt"; return 1; }
+  if [ -n "${CUSTODIUM_ARTIFACT_STORE:-}" ] && [ -f "$CUSTODIUM_ARTIFACT_STORE/$1/manifest.json" ]; then
+    python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["wheel"]==sys.argv[4] and m["files"][m["wheel"]]==sys.argv[3]' \
+      "$CUSTODIUM_ARTIFACT_STORE/$1/manifest.json" "$1" "${want%% *}" "${want#* }" 2>/dev/null \
+      || { log "fallback $1: retained wheel does not match its publication"; return 1; }
+  fi
+}
+
 publish_receipt() {  # <smoke receipt> <release dir> <tree> <final receipt>; atomic replace, never in place
   local tmp
   tmp=$(mktemp "$(dirname "$4")/.receipt.XXXXXX") || return 1
@@ -171,6 +205,9 @@ deliver() {
   if [ -z "$served" ] && [ "$(listener_state)" != absent ]; then
     log "port $PORT is in use but no served revision could be read; refusing"; exit 3
   fi
+  if [ -n "$served" ] && ! bound_revision "$served"; then
+    log "port $PORT answers revision $served, but not from unit $UNIT running that release under $ROOT; refusing"; exit 3
+  fi
   reconcile=""
   if [ -n "$served" ] && [ "$served" != "$cur" ]; then
     if [ "$served" = "$rev" ] && [ -d "$ROOT/releases/$rev" ]; then
@@ -194,8 +231,8 @@ deliver() {
     fb=$prev
     if [ -n "$cur" ] && [ "$(source_query "$src" ancestor "$cur" "$rev" || true)" = yes ]; then fb=$cur; fi
   elif [ -n "$cur" ] && [ "$cur" != "$rev" ]; then fb=$cur; else fb=$prev; fi
-  if [ -n "$fb" ] && { [ "$fb" = "$rev" ] || [ ! -d "$ROOT/releases/$fb" ]; }; then
-    log "fallback release ${fb} is not usable; continuing without one"; fb=""
+  if [ -n "$fb" ] && { [ "$fb" = "$rev" ] || ! fallback_qualified "$fb"; }; then
+    log "fallback release ${fb} is not qualified; continuing without one"; fb=""
   fi
   rel=$ROOT/releases/$rev
   incoming="$(sha256sum < "$wheel" | cut -d' ' -f1) $(basename "$wheel")"

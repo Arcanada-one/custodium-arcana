@@ -80,7 +80,7 @@ jobs:
         if: env.ACTION == 'deliver'
         run: |
           wheel=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["wheel"])' "$RUNNER_TEMP/artifact/manifest.json")
-          "$RUNNER_TEMP/artifact/fixture-delivery.sh" deliver "$RUNNER_TEMP/artifact/$wheel" "$GITHUB_SHA" "github:$GITHUB_REPOSITORY"
+          CUSTODIUM_ARTIFACT_STORE=$STORE "$RUNNER_TEMP/artifact/fixture-delivery.sh" deliver "$RUNNER_TEMP/artifact/$wheel" "$GITHUB_SHA" "github:$GITHUB_REPOSITORY"
 
       - name: Status
         if: env.ACTION == 'status'

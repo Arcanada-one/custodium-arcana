@@ -90,6 +90,8 @@ class Gateway:
                              "contract_digest": op["contract_digest"], "project_id": op["project_id"], "title": doc["title"],
                              "purpose": doc["purpose"], "risk_class": op["exec"]["risk_class"],
                              "interface": op["exec"].get("implements"), "direct_call": bool(op["exec"].get("direct_call")),
+                             # current permission for this effect, decided before any missing-program classification
+                             "allowed_for_caller": self.policy.allows(actor, op["project_id"], op["exec"]["risk_class"]),
                              "_text": text})
         if "program" in kinds:
             for p in self.catalog.programs():
@@ -122,9 +124,18 @@ class Gateway:
             tied = [c for c in programs if c.get("_score") == top]
             status = "program_match" if len(tied) == 1 or route == "exact" else "ambiguous"
         elif ranked:
-            status = "method_only"
-            if any(not c["direct_call"] for c in ranked):
-                reasons.append(PROGRAM_REQUIRED)
+            # a visible operation the caller may not perform is a denial, not a missing program: PROGRAM_REQUIRED
+            # would invite generating a program that dispatch must refuse anyway
+            eligible = [c for c in ranked if c["allowed_for_caller"]]
+            if eligible:
+                status = "method_only"
+                if any(not c["direct_call"] for c in eligible):
+                    reasons.append(PROGRAM_REQUIRED)
+                if len(eligible) < len(ranked):
+                    reasons.append(AUTHZ_DENIED)
+            else:
+                status = "denied"
+                reasons.append(AUTHZ_DENIED)
         else:
             status = "no_match"
         rev = self.catalog.catalog_revision()
@@ -268,6 +279,11 @@ class Gateway:
         if op["version"] != cr["operation_version"] or op["contract_digest"] != cr["contract_digest"]:
             raise CustodiumError(STALE_CONTRACT, "the operation contract changed; describe it again",
                                  current_revision=op["version"], current_contract_digest=op["contract_digest"])
+        risk = op["exec"]["risk_class"]
+        if not self.policy.allows(actor, pid, risk):
+            # permission is decided before the route: a denied caller must not be told to write a program
+            raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
+                                 project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
         if not op["exec"].get("direct_call"):
             raise CustodiumError(PROGRAM_REQUIRED, "this operation is reachable only through a registered program")
         request = {"kind": "operation", "project_id": pid, "operation_id": op["operation_id"],
