@@ -1,6 +1,6 @@
 # Run the portable gateway
 
-This guide starts Custodium 0.3.1 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
+This guide starts Custodium 0.3.2 on one machine with the bundled synthetic fixture projects. It needs Python 3.11 or newer, or Docker. It uses no external service, no language model and no real credential.
 
 ## 1. Install
 
@@ -47,8 +47,8 @@ curl -s http://127.0.0.1:8790/health
 With Docker, build the image and mount the same directory:
 
 ```bash
-docker build -t custodium:0.3.1 .
-docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.3.1 \
+docker build -t custodium:0.3.2 .
+docker run --rm -p 127.0.0.1:8790:8790 -v "$PWD/runtime-data:/srv/data" custodium:0.3.2 \
   serve --catalog /srv/data/catalog.db --policy /srv/data/policy.json --tokens /srv/data/tokens.json --fixtures --host 0.0.0.0
 ```
 
@@ -78,6 +78,8 @@ Then ask the agent, for example, to list the titles of open tasks in `demo-work`
 - A finished result is released only under the caller's rights at that moment. If rights were withdrawn while a call was in flight, the receipt is stored and the call answers `AUTHZ_DENIED` or `NOT_FOUND` without the result.
 - Adapters state effect certainty. An adapter raises `OutcomeUnknown` when a call may have reached the target, and a plain `CustodiumError` only when the target did not apply that attempt; any other exception counts as unknown. A refusal covers one attempt only: when a retry under the same call key is refused, the earlier attempt stays `possible` and the invocation stays resumable, until a successful answer or a reconciliation of the original key settles it. A refused read simply fails.
 - The bundled fixture adapter keeps its records and idempotency keys in process memory. Its deduplication by call key holds within one gateway process; after a restart it starts again from the bundled datasets. No restart-safe write recovery is claimed for the fixture; that needs a target that stores its keys durably.
+- The error code states the invocation, not the last attempt. While any call of the invocation may have applied, an error is `OUTCOME_UNKNOWN` with the `invocation_id`, and the attempt's own error is in `details.attempt_error`. A client that reads only the code must then use `mode: status` or `mode: resume` on that invocation, never start a new one. Any other code means no call of the invocation may have applied (`effects.possible` is empty). `AUTHZ_DENIED` and `NOT_FOUND` keep their code and carry no `effects`: the caller stops and learns nothing beyond the invocation it holds.
+- Upgrading from 0.3.1: no catalog change. An error that ends an attempt while an earlier call may have applied now returns `OUTCOME_UNKNOWN` with `details.attempt_error` instead of the attempt's code, and denials no longer carry `effects`.
 - Upgrading from 0.3.0: no catalog change. A refused retry of an unknown write now leaves the invocation `outcome_unknown` instead of `failed`, and an adapter exception that is not a `CustodiumError` now returns `OUTCOME_UNKNOWN`.
 - Upgrading from 0.2.0: no catalog change. Clients see the new `effects` field, `invocation_id` and `effects` in error details, and `OUTCOME_UNKNOWN` instead of `UPSTREAM_ERROR` for a malformed answer to a write. Rolling back to 0.2.0 needs no data step.
 

@@ -154,7 +154,8 @@ def test_a_direct_unknown_write_stays_resumable_when_its_contract_changes(gatewa
     card["operations"][0]["exec"]["adapter"]["config"]["dataset"] = "demo-raw-v2"
     catalog.register_project(card)
     e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
-    assert e.code == "STALE_CONTRACT"
+    # the outer code states the invocation; the attempt's own error is a diagnostic
+    assert e.code == "OUTCOME_UNKNOWN" and e.details["attempt_error"]["code"] == "STALE_CONTRACT"
     status = gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})
     # the stale contract ended this attempt, not the unknown write: it stays visible and resumable
     assert status["state"] == "outcome_unknown"
@@ -396,7 +397,8 @@ def test_a_refused_retry_keeps_the_first_attempt_possible(gateway, catalog, fixt
     real = gateway.adapters["fixture"]
     gateway.adapters["fixture"] = Refusing()
     e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
-    assert e.code == "UPSTREAM_ERROR"
+    assert e.code == "OUTCOME_UNKNOWN" and e.details["attempt_error"]["code"] == "UPSTREAM_ERROR"
+    assert e.details["invocation_id"] == inv_id
     key = f"{inv_id}:0:0"
     assert e.details["effects"]["possible"] == [key] and e.details["effects"]["none"] == []
     status = gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})
@@ -439,7 +441,8 @@ def test_a_failed_reconciliation_keeps_the_write_possible(gateway, catalog, fixt
     real = gateway.adapters["fixture"]
     gateway.adapters["fixture"] = Refusing()
     e2 = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
-    assert e2.code == "UPSTREAM_ERROR" and e2.details["effects"]["possible"] == [f"{inv_id}:0:0"]
+    assert e2.code == "OUTCOME_UNKNOWN" and e2.details["attempt_error"]["code"] == "UPSTREAM_ERROR"
+    assert e2.details["effects"]["possible"] == [f"{inv_id}:0:0"]
     gateway.adapters["fixture"] = real
     out = gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})
     assert out["state"] == "succeeded" and records(fixture_adapter, "demo-raw") == 1
@@ -458,3 +461,48 @@ def test_a_refused_read_retry_ends_the_invocation(gateway, catalog):
     e2 = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
     assert e2.code == "UPSTREAM_ERROR"
     assert catalog.ledger_get(inv_id)["state"] == "failed"  # a read has no effect to keep open
+
+
+def test_a_denial_during_resume_stops_without_disclosing_effects(gateway, catalog, fixture_adapter):
+    before = records(fixture_adapter)
+    inv_id = unknown_add(gateway, "denied-resume")
+    gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read"]
+    wrap = Wrap(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = wrap
+    e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert e.code == "AUTHZ_DENIED" and "effects" not in e.details and "attempt_error" not in e.details
+    assert wrap.calls == [] and records(fixture_adapter) == before + 1
+    assert catalog.ledger_get(inv_id)["state"] == "outcome_unknown"  # the possible write is still on record
+    gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read", "write_reversible"]
+    assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["effects"]["possible"] == [f"{inv_id}:0:0"]
+
+
+def test_wire_codes_tell_a_client_when_not_to_start_again(gateway, catalog):
+    """Code-only client rule: OUTCOME_UNKNOWN means check or resume this invocation; any other code after a
+    first attempt means nothing of this invocation may have applied (effects.possible is empty)."""
+    class Refuse:
+        def invoke(self, op, args, ctx):
+            raise CustodiumError("UPSTREAM_ERROR", "refused")
+
+        def reconcile(self, op, args, ctx):
+            return (False, None)
+
+    real = gateway.adapters["fixture"]
+    gateway.adapters["fixture"] = Refuse()
+    first = code_of(lambda: add(gateway, "wire-first"))  # first-attempt refusal
+    read = code_of(lambda: gateway.execute(ALICE, {"program_id": TITLES, "arguments": {
+        "project_id": "demo-work", "state": "open", "limit": 1}}))
+    for e in (first, read):
+        assert e.code == "UPSTREAM_ERROR" and e.details["effects"]["possible"] == []
+    gateway.adapters["fixture"] = real
+    inv_id = unknown_add(gateway, "wire-retry")
+    gateway.adapters["fixture"] = Refuse()
+    retry = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert retry.code == "OUTCOME_UNKNOWN" and retry.details["invocation_id"] == inv_id
+    assert retry.details["effects"]["possible"] == [f"{inv_id}:0:0"]
+
+
+def test_a_denied_call_inside_a_run_discloses_no_effects(gateway, fixture_adapter):
+    gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read"]
+    e = code_of(lambda: add(gateway, "denied-inside"))
+    assert e.code == "AUTHZ_DENIED" and "effects" not in e.details and "invocation_id" in e.details

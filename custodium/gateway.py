@@ -467,11 +467,24 @@ class Gateway:
             # The terminal state follows the step evidence, not the error code: a call that may have applied
             # keeps the invocation resumable whatever error ended this attempt.
             state = "outcome_unknown" if any(s["state"] in ("dispatched", "outcome_unknown") for s in steps) else "failed"
+            if exc.code in (AUTHZ_DENIED, NOT_FOUND):
+                # a denial stops the caller and discloses nothing more than the invocation it already holds
+                self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
+                exc.details.setdefault("invocation_id", inv_id)
+                raise
+            if state == "outcome_unknown" and exc.code != OUTCOME_UNKNOWN:
+                # The outer code states the invocation, not the attempt: a client that reads only the code must
+                # see that an earlier call may have applied and must check or resume this invocation, never
+                # start a new one. The attempt's own error stays available as a diagnostic.
+                attempt = {"code": exc.code, "message": exc.message}
+                exc = CustodiumError(OUTCOME_UNKNOWN, f"this attempt ended with {attempt['code']}; an earlier call of "
+                                     "this invocation may have applied; use mode=status or mode=resume",
+                                     attempt_error=attempt)
             self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
             # a failed invocation is not a zero-effect receipt: name it and what it may have changed
             exc.details.setdefault("invocation_id", inv_id)
             exc.details["effects"] = _effects(steps)
-            raise
+            raise exc
         self.catalog.ledger_update(inv_id, gen, state="succeeded", steps=_store_steps(steps), result=result)
         inv = self.catalog.ledger_get(inv_id)
         # the effects are recorded; the result is released only under the caller's rights at this moment
