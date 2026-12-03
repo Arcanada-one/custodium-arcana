@@ -16,6 +16,7 @@ bundled datasets again, and no restart-safe recovery is claimed for it.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -24,8 +25,57 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .errors import UNAVAILABLE, UPSTREAM_ERROR, CustodiumError, OutcomeUnknown
-from .ports import CallContext
+from .errors import AUTHZ_DENIED, INVALID_REQUEST, UNAVAILABLE, UPSTREAM_ERROR, CustodiumError, OutcomeUnknown
+from .ports import Actor, CallContext
+
+
+MAX_IDENTITY = 256
+
+
+def check_personal_auth(auth: dict, where: str) -> None:
+    """Registration-time shape check of an auth block that binds credentials per caller (auth.callers)."""
+    callers = auth.get("callers")
+    if callers is None:
+        return
+    if auth.get("secret_ref") is not None:
+        raise CustodiumError(INVALID_REQUEST, f"{where}: auth may not carry both callers and a shared secret_ref")
+    if not isinstance(callers, dict) or not callers:
+        raise CustodiumError(INVALID_REQUEST, f"{where}: auth.callers must map principals to bindings")
+    if not isinstance(auth.get("identity_field", "name"), str):
+        raise CustodiumError(INVALID_REQUEST, f"{where}: auth.identity_field must be a string")
+    for principal, e in callers.items():
+        ok = (isinstance(principal, str) and principal.count("/") == 1 and all(principal.split("/"))
+              and isinstance(e, dict) and set(e) <= {"secret_ref", "identity", "epoch"}
+              and isinstance(e.get("secret_ref"), str) and e["secret_ref"]
+              and isinstance(e.get("identity"), str) and 0 < len(e["identity"]) <= MAX_IDENTITY
+              and type(e.get("epoch", 0)) is int and e.get("epoch", 0) >= 0)
+        if not ok:
+            raise CustodiumError(INVALID_REQUEST, f"{where}: auth.callers entry for {principal!r} needs secret_ref, "
+                                 f"identity (1-{MAX_IDENTITY} chars) and a non-negative integer epoch")
+
+
+def caller_binding(operation: dict, actor: Actor) -> dict | None:
+    """The personal credential binding of the verified caller for this operation, or None for a shared binding.
+
+    A personal binding (auth.callers) maps each caller principal to its own secret reference, the identity the
+    target must report for it, and an epoch the operator raises on every remap. A caller without an entry is
+    refused: there is no shared fallback credential. The fingerprint covers the target authority (project,
+    operation, base URL), the principal, the expected identity and the epoch, never the secret reference, so
+    rotating the credential of the same principal keeps earlier invocations; a remap or a new target does not.
+    """
+    cfg = ((operation.get("exec") or {}).get("adapter") or {}).get("config") or {}
+    auth = cfg.get("auth") or {}
+    callers = auth.get("callers")
+    if callers is None:
+        return None
+    entry = callers.get(actor.principal) if isinstance(callers, dict) else None
+    if not isinstance(entry, dict) or not entry.get("secret_ref") or not entry.get("identity"):
+        raise CustodiumError(AUTHZ_DENIED, "no personal credential binding exists for this caller")
+    fp = hashlib.sha256(json.dumps([operation.get("project_id"), operation.get("operation_id"),
+                                    str(cfg.get("base_url", "")).rstrip("/"), actor.principal, entry["identity"],
+                                    entry.get("epoch", 0)]).encode()).hexdigest()
+    return {"secret_ref": entry["secret_ref"], "identity": entry["identity"], "fingerprint": fp,
+            "identity_field": auth.get("identity_field", "name")}
 
 
 class FixtureAdapter:
@@ -89,7 +139,9 @@ class HttpReadAdapter:
 
     exec.adapter: {"kind": "http", "config": {"base_url": "https://host", "path": "/v1/items/{id}",
     "query": {"q": "query", "limit": "limit"}, "result": "items" (optional top-level key),
-    "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "..."} (optional),
+    "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "..."} (optional, shared), or
+    "auth": {"header": ..., "identity_field": "name", "callers": {"<namespace>/<actor>": {"secret_ref": "...",
+             "identity": "<expected target identity>", "epoch": 1}}} (personal; see caller_binding),
     "timeout_s": 10}}
     """
 
@@ -118,9 +170,10 @@ class HttpReadAdapter:
                 params[qname] = json.dumps(v) if isinstance(v, (dict, list)) else (str(v).lower() if isinstance(v, bool) else str(v))
         headers = {"Accept": "application/json", "User-Agent": "custodium/0.1"}
         auth = cfg.get("auth")
+        personal = caller_binding(operation, ctx.actor) if auth else None
         if auth:
             try:
-                secret = ctx.secrets.resolve(auth["secret_ref"])
+                secret = ctx.secrets.resolve(personal["secret_ref"] if personal else auth["secret_ref"])
             except KeyError:
                 raise CustodiumError(UNAVAILABLE, "the binding's secret reference could not be resolved") from None
             scheme = auth.get("scheme")
@@ -139,6 +192,12 @@ class HttpReadAdapter:
             body = resp.json()
         except ValueError:
             raise CustodiumError(UPSTREAM_ERROR, "upstream returned non-JSON") from None
+        if personal is not None:
+            # the target must answer as the identity bound to this caller before anything is kept or released
+            seen = body.get(personal["identity_field"]) if isinstance(body, dict) else None
+            if not isinstance(seen, str) or len(seen) > MAX_IDENTITY or seen != personal["identity"]:
+                raise CustodiumError(UPSTREAM_ERROR, "the target answered as a different identity than the one bound "
+                                     "to this caller; the answer was discarded")
         key = cfg.get("result")
         if key is not None:
             if not isinstance(body, dict) or key not in body:

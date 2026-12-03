@@ -13,6 +13,7 @@ import jsonschema
 
 from . import PROFILE
 from .catalog import RISK_ORDER, Catalog, now, signature
+from .adapters import caller_binding
 from .digest import digest
 from .errors import (
     ARGUMENTS_REQUIRED, AUTHZ_DENIED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
@@ -357,6 +358,17 @@ class Gateway:
             if not self.policy.allows(actor, pid, risk):
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
                                      project_id=pid, needed=risk)
+        for s in inv["steps"]:
+            if s.get("_binding") is None:
+                continue
+            op = self.catalog.operation(s["project_id"], s["operation_id"])
+            try:
+                current = caller_binding(op, actor) if op else None
+            except CustodiumError:
+                current = None
+            if current is None or current["fingerprint"] != s["_binding"]:
+                raise CustodiumError(AUTHZ_DENIED, "the caller's credential binding changed; results made under the "
+                                     "earlier binding are not released", project_id=s["project_id"])
 
     def _cancel(self, inv: dict) -> dict:
         while inv["state"] in ("running", "outcome_unknown"):
@@ -408,6 +420,9 @@ class Gateway:
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
                                      project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
+            # refuses a caller without its own binding before any dispatch. The binding is part of the executable
+            # contract digest, so the call-key rule below already stops a remapped resume from dispatching.
+            bind = caller_binding(op, actor)
             prev = done.get(call_key)
             if prev is not None:
                 # A call key keeps the binding it was first dispatched with: the same operation, executable
@@ -427,7 +442,7 @@ class Gateway:
             ctx = CallContext(actor=actor, invocation_id=inv_id, call_key=call_key, secrets=self.secrets)
             step = {"call_key": call_key, "project_id": pid, "operation_id": op["operation_id"],
                     "contract_digest": op["contract_digest"], "args_digest": digest(args), "risk_class": risk,
-                    "state": "dispatched", "at": now()}
+                    "_binding": bind["fingerprint"] if bind else None, "state": "dispatched", "at": now()}
             if prev is not None:  # a step whose outcome was unknown: replace it, never duplicate it
                 steps[:] = [s for s in steps if s["call_key"] != call_key]
             steps.append(step)

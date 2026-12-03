@@ -113,6 +113,19 @@ The store path and owner uid are repository variables, not part of this public t
 - Upgrading from 0.3.0: no catalog change. A refused retry of an unknown write now leaves the invocation `outcome_unknown` instead of `failed`, and an adapter exception that is not a `CustodiumError` now returns `OUTCOME_UNKNOWN`.
 - Upgrading from 0.2.0: no catalog change. Clients see the new `effects` field, `invocation_id` and `effects` in error details, and `OUTCOME_UNKNOWN` instead of `UPSTREAM_ERROR` for a malformed answer to a write. Rolling back to 0.2.0 needs no data step.
 
+## Personal credential bindings
+
+An HTTP operation can bind a credential to each caller instead of sharing one: `exec.adapter.config.auth.callers` maps a principal `<namespace>/<actor_id>` to `{"secret_ref", "identity", "epoch"}`, and `identity_field` (default `name`) names the top-level member in which the target reports who it answered as. A declared shared `secret_ref` without `callers` keeps its meaning for service-scoped operations; it is not personal delegation.
+
+- Registration refuses a block with both `callers` and a shared `secret_ref`, a `callers` that is not a non-empty map, a principal without a namespace, unexpected members, an identity outside 1-256 characters, and an epoch that is not a non-negative integer (`INVALID_REQUEST`).
+- The gateway resolves only the verified caller's own `secret_ref`. A caller without an entry gets `AUTHZ_DENIED` before any request; there is no shared fallback.
+- Before a result is kept or released, the answer must report, as a string of at most 256 characters, exactly the identity bound to that caller. A missing, overlong or different identity is `UPSTREAM_ERROR`; the answer is discarded and neither stored nor returned.
+- Each dispatched step keeps a private binding fingerprint over target authority (project, operation, base URL), principal, expected identity and epoch, never the secret reference or value. It is not part of the returned evidence.
+- Rotation of the same principal keeps earlier results: a new value behind the same reference, or a renamed reference in a new operation version, with the same identity and epoch.
+- A remap is any change of identity, a raised `epoch`, a removed entry (revocation) or another base URL. The binding is part of the executable contract, so it needs a new operation version. Afterwards `status`, `resume` and an idempotent replay of invocations made under the earlier binding answer `AUTHZ_DENIED` and dispatch nothing; the stored receipt is kept. Other callers' unchanged bindings are unaffected.
+- The identity check trusts the target's own report of who it answered as. It shows that the credential maps to the expected principal at the target; it is not an independent proof of the target's internal authorization.
+- Evidence class: source tests against a synthetic local target with three fixture principals in two namespaces (`tests/test_personal_binding.py`). No real provider, live credential, fixture deployment of a personal binding or independent client has been measured.
+
 ## Program confinement
 
 The HTTP adapter accepts only a 2xx answer as a result and never follows a redirect, even with an injected client that would: a 1xx or 3xx answer is an upstream error whatever body it carries, so a credential bound to the registered URL is never sent elsewhere.

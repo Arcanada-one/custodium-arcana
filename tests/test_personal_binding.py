@@ -1,0 +1,228 @@
+"""Personal credential bindings (C52, synthetic-first): each verified caller reaches the target with its own
+credential, the target must answer as the identity bound to that caller, and a revoked or remapped binding never
+releases or continues invocations made under the earlier one. Everything here is synthetic: three fixture
+principals in two namespaces and a local target; no real provider or credential is involved."""
+
+import copy
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from custodium.adapters import HttpReadAdapter
+from custodium.errors import CustodiumError
+from custodium.gateway import Gateway
+from custodium.ports import Actor, FilePolicy
+from conftest import ALICE, BOB, POLICY, project_card
+
+OTHER_ALICE = Actor("alice", "other")  # same actor_id, another namespace: a different principal
+
+# what the synthetic target knows: key -> the name it reports (None: the member is missing)
+KEYS = {"alice-key-1": "svc-alice", "alice-key-2": "svc-alice", "bob-key-1": "svc-bob",
+        "other-key-1": "svc-other-alice", "noname-key": None, "long-key": "x" * 300}
+SEEN = []
+
+
+class Target(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        key = self.headers.get("X-Api-Key")
+        SEEN.append({"key": key, "query": q})
+        if key not in KEYS:
+            self.send_response(401)
+            self.end_headers()
+            return
+        who = KEYS[key]
+        items = [{"id": f"{who}-{i}", "title": f"{who} item {i}", "state": "open"} for i in range(int(q["limit"]))]
+        body = {"data": {"items": items, "next_cursor": None}, "profile": {"email": "private@example.invalid"}}
+        if who is not None:
+            body["name"] = who
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def target():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    SEEN.clear()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+class LiveSecrets:
+    """Reads the dict on every call, so a test can rotate a credential under a running gateway."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def resolve(self, ref):
+        if ref not in self.values:
+            raise KeyError(ref)
+        return self.values[ref]
+
+
+@pytest.fixture
+def secrets():
+    return {"ref-alice": "alice-key-1", "ref-bob": "bob-key-1", "ref-other": "other-key-1"}
+
+
+@pytest.fixture
+def gw(catalog, fixture_adapter, secrets):
+    policy = copy.deepcopy(POLICY)
+    policy["demo/bob"]["projects"]["demo-http"] = ["read"]
+    policy["other/alice"] = {"projects": {"demo-http": ["read"]}, "programs": ["items.titles"]}
+    return Gateway(catalog, FilePolicy(policy), LiveSecrets(secrets),
+                   {"fixture": fixture_adapter, "http": HttpReadAdapter()})
+
+
+CALLERS = {"demo/alice": {"secret_ref": "ref-alice", "identity": "svc-alice", "epoch": 1},
+           "demo/bob": {"secret_ref": "ref-bob", "identity": "svc-bob", "epoch": 1},
+           "other/alice": {"secret_ref": "ref-other", "identity": "svc-other-alice", "epoch": 1}}
+
+
+def card(port, callers=None, version="1", host="127.0.0.1"):
+    c = project_card("demo-notes")
+    c["project_id"] = "demo-http"
+    op = c["operations"][0]
+    op["operation_id"] = "remote.items.list"
+    op["version"] = version
+    auth = {"header": "X-Api-Key", "identity_field": "name",
+            "callers": copy.deepcopy(CALLERS) if callers is None else callers}
+    op["exec"]["adapter"] = {"kind": "http", "config": {
+        "base_url": f"http://{host}:{port}", "path": "/v1/items",
+        "query": {"state": "state", "limit": "limit", "cursor": "cursor"}, "result": "data", "auth": auth}}
+    return c
+
+
+def run(gw, actor, key=None):
+    req = {"program_id": "items.titles", "arguments": {"project_id": "demo-http", "state": "open", "limit": 2}}
+    if key:
+        req["idempotency_key"] = key
+    return gw.execute(actor, req)
+
+
+def status(gw, actor, inv_id):
+    return gw.execute(actor, {"mode": "status", "invocation_id": inv_id})
+
+
+def code_of(fn):
+    with pytest.raises(CustodiumError) as ei:
+        fn()
+    return ei.value
+
+
+def test_each_principal_uses_its_own_credential_and_identity(gw, catalog, target):
+    catalog.register_project(card(target))
+    outs = [run(gw, a) for a in (ALICE, BOB, OTHER_ALICE)]
+    assert [o["result"]["titles"][0] for o in outs] == ["svc-alice item 0", "svc-bob item 0", "svc-other-alice item 0"]
+    assert [s["key"] for s in SEEN] == ["alice-key-1", "bob-key-1", "other-key-1"]
+    assert len({o["invocation_id"] for o in outs}) == 3
+    # separate ownership: one principal cannot read another's invocation, even with the same actor_id
+    assert code_of(lambda: status(gw, OTHER_ALICE, outs[0]["invocation_id"])).code == "NOT_FOUND"
+    for out in outs:
+        public = json.dumps(out)
+        stored = json.dumps(catalog.ledger_get(out["invocation_id"]))
+        assert not any(k in public or k in stored for k in KEYS)
+        assert "_binding" not in public and "private@example.invalid" not in public + stored
+
+
+def test_a_caller_without_its_own_binding_is_refused_before_any_request(gw, catalog, target):
+    callers = copy.deepcopy(CALLERS)
+    del callers["demo/bob"]
+    catalog.register_project(card(target, callers))
+    assert code_of(lambda: run(gw, BOB)).code == "AUTHZ_DENIED"
+    assert SEEN == []  # no shared fallback credential is ever used
+
+
+@pytest.mark.parametrize("held", ["bob-key-1", "noname-key", "long-key"])
+def test_an_answer_not_under_the_bound_identity_is_discarded(gw, catalog, target, secrets, held):
+    catalog.register_project(card(target))
+    secrets["ref-alice"] = held  # operator error: the reference holds another principal's or a nameless credential
+    e = code_of(lambda: run(gw, ALICE, key="wrong-" + held))
+    assert e.code == "UPSTREAM_ERROR" and "different identity" in e.message
+    leaked = json.dumps(e.to_dict())
+    assert "svc-bob" not in leaked and "private@example.invalid" not in leaked
+    inv = catalog.ledger_get(e.details["invocation_id"])
+    assert inv["state"] == "failed" and inv.get("result") is None
+    assert "svc-bob" not in json.dumps(inv) and "private@example.invalid" not in json.dumps(inv)
+
+
+def test_rotation_of_the_same_principal_keeps_earlier_results(gw, catalog, target, secrets):
+    catalog.register_project(card(target))
+    first = run(gw, ALICE, key="rot-1")
+    secrets["ref-alice"] = "alice-key-2"  # same reference, new value
+    assert run(gw, ALICE, key="rot-1")["result"] == first["result"]
+    callers = copy.deepcopy(CALLERS)
+    callers["demo/alice"]["secret_ref"] = "ref-alice-2"  # renamed reference: a contract change, same principal
+    secrets["ref-alice-2"] = "alice-key-2"
+    catalog.register_project(card(target, callers, version="2"))
+    replay = run(gw, ALICE, key="rot-1")
+    assert replay["invocation_id"] == first["invocation_id"] and replay["result"] == first["result"]
+    assert status(gw, ALICE, first["invocation_id"])["state"] == "succeeded"
+    n = len(SEEN)
+    assert run(gw, ALICE)["state"] == "succeeded" and len(SEEN) == n + 1 and SEEN[-1]["key"] == "alice-key-2"
+
+
+@pytest.mark.parametrize("change", ["epoch", "identity", "revoke", "target"])
+def test_a_remap_or_revoke_never_releases_results_of_the_earlier_binding(gw, catalog, target, change):
+    catalog.register_project(card(target))
+    first = run(gw, ALICE, key="remap-1")
+    b = run(gw, BOB, key="remap-b")
+    callers, host = copy.deepcopy(CALLERS), "127.0.0.1"
+    if change == "epoch":
+        callers["demo/alice"]["epoch"] = 2
+    elif change == "identity":
+        callers["demo/alice"]["identity"] = "svc-alice-2"
+    elif change == "revoke":
+        del callers["demo/alice"]
+    else:
+        host = "localhost"  # the same process reached as another target authority
+    catalog.register_project(card(target, callers, version="2", host=host))
+    n = len(SEEN)
+    assert code_of(lambda: run(gw, ALICE, key="remap-1")).code == "AUTHZ_DENIED"
+    assert code_of(lambda: status(gw, ALICE, first["invocation_id"])).code == "AUTHZ_DENIED"
+    assert len(SEEN) == n  # refusing the release dispatched nothing
+    if change != "target":  # bob's binding did not change: his earlier results stay released
+        assert status(gw, BOB, b["invocation_id"])["state"] == "succeeded"
+    assert catalog.ledger_get(first["invocation_id"])["state"] == "succeeded"  # the receipt itself is retained
+
+
+def test_an_unknown_call_is_not_resumed_under_a_remapped_binding(gw, catalog, target):
+    catalog.register_project(card(target))
+    first = run(gw, ALICE, key="resume-1")
+    inv = catalog.ledger_get(first["invocation_id"])
+    steps = [{k: v for k, v in s.items() if k != "_result"} | {"state": "outcome_unknown"} for s in inv["steps"]]
+    g = catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("succeeded",), "running")
+    catalog.ledger_update(inv["invocation_id"], g, state="outcome_unknown", steps=steps)
+    callers = copy.deepcopy(CALLERS)
+    callers["demo/alice"]["epoch"] = 2
+    catalog.register_project(card(target, callers, version="2"))
+    n = len(SEEN)
+    e = code_of(lambda: gw.execute(ALICE, {"mode": "resume", "invocation_id": inv["invocation_id"]}))
+    assert e.code == "AUTHZ_DENIED" and len(SEEN) == n
+    assert catalog.ledger_get(inv["invocation_id"])["state"] == "outcome_unknown"
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda a: a.update(secret_ref="ref-alice"),                           # personal and shared at once
+    lambda a: a.update(callers=[]),                                       # not a map
+    lambda a: a["callers"]["demo/alice"].update(epoch="1"),               # epoch not an integer
+    lambda a: a["callers"]["demo/alice"].update(identity=""),             # empty identity
+    lambda a: a["callers"]["demo/alice"].update(identity="x" * 257),      # overlong identity
+    lambda a: a["callers"]["demo/alice"].update(token="raw"),             # unexpected member
+    lambda a: a["callers"].update({"alice": CALLERS["demo/alice"]}),      # principal without a namespace
+])
+def test_a_malformed_personal_binding_is_refused_at_registration(catalog, target, mutate):
+    c = card(target)
+    mutate(c["operations"][0]["exec"]["adapter"]["config"]["auth"])
+    assert code_of(lambda: catalog.register_project(c)).code == "INVALID_REQUEST"
