@@ -95,3 +95,21 @@ def test_busy_gateway_threads_do_not_shorten_a_program_budget():
         assert run_program(src, {}, Limits(1, 1500, 16, 4096), lambda c: []) is True
     finally:
         stop.append(1)
+
+
+@pytest.mark.parametrize("raw", ['{}', 'null', '[]', '{"ok":"{"}', '{"ok":"[1]"}', '{"error":7}', '"x"'])
+def test_a_malformed_worker_envelope_is_a_typed_failure_and_dispatches_nothing(monkeypatch, raw):
+    """C514: whatever the worker prints with exit 0, a malformed envelope is PROGRAM_FAILED, never a Python error."""
+    import subprocess
+
+    import custodium.runtime as rt
+
+    monkeypatch.setattr(rt.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a[0] if a else [], 0, stdout=raw, stderr=""))
+
+    def dispatch(calls):
+        raise AssertionError("dispatch must not be called")
+
+    with pytest.raises(CustodiumError) as e:
+        run_program("function step(){ return {result: 1}; }", {}, LIM, dispatch)
+    assert e.value.code == "PROGRAM_FAILED"

@@ -63,6 +63,9 @@ def _run_step(source: str, input_json: str, state_json: str, limits: Limits, rem
         answer = json.loads(proc.stdout)
     except ValueError:
         raise CustodiumError(PROGRAM_FAILED, f"program worker failed (exit {proc.returncode})") from None
+    if not isinstance(answer, dict) or ("error" in answer) == ("ok" in answer):
+        # the worker speaks exactly {"ok": "<json>"} or {"error": ...}; anything else is a failed worker, typed
+        raise CustodiumError(PROGRAM_FAILED, f"program worker returned a malformed envelope (exit {proc.returncode})")
     if "error" in answer:
         if answer["error"] == "time":
             raise CustodiumError(BUDGET_EXCEEDED, "program exceeded its wall-time budget")
@@ -74,7 +77,10 @@ def _run_step(source: str, input_json: str, state_json: str, limits: Limits, rem
         raise CustodiumError(PROGRAM_FAILED, "step() must return an object")
     if len(out.encode("utf-8")) > limits.max_output_bytes:
         raise CustodiumError(BUDGET_EXCEEDED, "program output exceeded max_output_bytes")
-    return json.loads(out)
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise CustodiumError(PROGRAM_FAILED, "program worker returned output that is not JSON") from None
 
 
 def run_program(

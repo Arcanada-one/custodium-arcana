@@ -23,6 +23,7 @@ OTHER_ALICE = Actor("alice", "other")  # same actor_id, another namespace: a dif
 KEYS = {"alice-key-1": "svc-alice", "alice-key-2": "svc-alice", "bob-key-1": "svc-bob",
         "other-key-1": "svc-other-alice", "noname-key": None, "long-key": "x" * 300}
 SEEN = []
+PAGED = {"on": False}  # when on, a first page names a next cursor, so items.titles plans a second round
 
 
 class Target(BaseHTTPRequestHandler):
@@ -37,7 +38,8 @@ class Target(BaseHTTPRequestHandler):
             return
         who = KEYS[key]
         items = [{"id": f"{who}-{i}", "title": f"{who} item {i}", "state": "open"} for i in range(int(q["limit"]))]
-        body = {"data": {"items": items, "next_cursor": None}, "profile": {"email": "private@example.invalid"}}
+        nxt = "c1" if PAGED["on"] and "cursor" not in q else None
+        body = {"data": {"items": items, "next_cursor": nxt}, "profile": {"email": "private@example.invalid"}}
         if who is not None:
             body["name"] = who
         raw = json.dumps(body).encode()
@@ -55,6 +57,7 @@ def target():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Target)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     SEEN.clear()
+    PAGED["on"] = False
     yield srv.server_address[1]
     srv.shutdown()
 
@@ -108,8 +111,8 @@ def card(port, callers=None, version="1", host="127.0.0.1", shared_ref=None, dir
     return c
 
 
-def run(gw, actor, key=None):
-    req = {"program_id": "items.titles", "arguments": {"project_id": "demo-http", "state": "open", "limit": 2}}
+def run(gw, actor, key=None, **extra):
+    req = {"program_id": "items.titles", "arguments": {"project_id": "demo-http", "state": "open", "limit": 2, **extra}}
     if key:
         req["idempotency_key"] = key
     return gw.execute(actor, req)
@@ -277,3 +280,124 @@ def test_shared_results_are_not_released_once_the_operation_becomes_personal(gw,
     assert catalog.ledger_get(first["invocation_id"])["state"] == "succeeded"  # the receipt is kept
     fresh = run(gw, ALICE)  # a new invocation runs under the caller's own binding
     assert fresh["state"] == "succeeded" and SEEN[-1]["key"] == "alice-key-1"
+
+
+def other_op_card(target, version):
+    """The same project card with the remote operation dropped and an unrelated read operation kept."""
+    c = card(target, version=version)
+    keep = copy.deepcopy(c["operations"][0])
+    keep["operation_id"] = "remote.items.count"
+    keep["doc"]["title"] = "Count remote items"
+    keep["exec"]["implements"] = "items.count"
+    c["operations"] = [keep]
+    return c
+
+
+@pytest.mark.parametrize("retire", ["project", "operation"])
+def test_retirement_does_not_reopen_a_withheld_shared_result(gw, catalog, target, secrets, retire):
+    secrets["ref-service"] = "alice-key-1"
+    catalog.register_project(card(target, shared_ref="ref-service"))
+    first = run(gw, ALICE, key="shared-1")
+    assert first["state"] == "succeeded"
+    catalog.register_project(card(target, version="2"))
+    assert code_of(lambda: status(gw, ALICE, first["invocation_id"])).code == "AUTHZ_DENIED"
+    if retire == "project":
+        catalog.tombstone_project("demo-http")
+    else:
+        catalog.register_project(other_op_card(target, "3"))
+        assert catalog.operation("demo-http", "remote.items.count") is not None
+    assert catalog.operation("demo-http", "remote.items.list") is None
+    n = len(SEEN)
+    assert code_of(lambda: status(gw, ALICE, first["invocation_id"])).code in ("AUTHZ_DENIED", "NOT_FOUND")
+    assert code_of(lambda: run(gw, ALICE, key="shared-1")).code in ("AUTHZ_DENIED", "NOT_FOUND")
+    assert len(SEEN) == n
+    assert catalog.ledger_get(first["invocation_id"])["state"] == "succeeded"
+
+
+def test_retirement_does_not_release_a_result_that_was_never_withheld(gw, catalog, target, secrets):
+    secrets["ref-service"] = "alice-key-1"
+    catalog.register_project(card(target, shared_ref="ref-service"))
+    first = run(gw, ALICE, key="shared-2")
+    catalog.register_project(other_op_card(target, "2"))
+    n = len(SEEN)
+    assert code_of(lambda: status(gw, ALICE, first["invocation_id"])).code == "AUTHZ_DENIED"
+    assert code_of(lambda: run(gw, ALICE, key="shared-2")).code == "AUTHZ_DENIED"
+    assert len(SEEN) == n and catalog.ledger_get(first["invocation_id"])["state"] == "succeeded"
+
+
+def rebind_alice(catalog, target, how, gw=None):
+    if how == "withdraw":  # the effect right is withdrawn; the card and the binding are unchanged
+        gw.policy.actors["demo/alice"]["projects"]["demo-http"] = []
+        return
+    callers = copy.deepcopy(CALLERS)
+    if how == "contract":  # an executable change that leaves every binding as it was
+        c = card(target, callers, version="2")
+        c["operations"][0]["exec"]["input_schema"]["properties"]["limit"]["maximum"] = 99
+        catalog.register_project(c)
+        return
+    if how == "revoke":
+        del callers["demo/alice"]
+    else:
+        callers["demo/alice"]["epoch"] = 2
+    catalog.register_project(card(target, callers, version="2"))
+
+
+@pytest.mark.parametrize("how", ["revoke", "remap", "withdraw", "contract"])
+def test_a_rebinding_after_the_fence_sends_nothing(gw, catalog, target, monkeypatch, how):
+    """C58-1: the binding snapshot is read before the durable fence; a revoke or remap published between the
+    fence and the request is seen by the re-read after the fence and nothing reaches the target."""
+    catalog.register_project(card(target))
+    real = catalog.ledger_update
+    fired = []
+
+    def update(inv_id, gen, **kw):
+        out = real(inv_id, gen, **kw)
+        if not fired and kw.get("state") == "running" and any(s["state"] == "dispatched" for s in kw["steps"]):
+            fired.append(1)
+            rebind_alice(catalog, target, how, gw)  # deterministic: right after the fence, before the request
+        return out
+
+    monkeypatch.setattr(catalog, "ledger_update", update)
+    e = code_of(lambda: run(gw, ALICE, key="fence-1"))
+    assert e.code == "AUTHZ_DENIED" and fired and SEEN == []
+    inv = catalog.ledger_by_key("demo/alice", "fence-1")
+    assert [s["state"] for s in inv["steps"]] == ["failed"] and inv["state"] == "failed"
+
+
+@pytest.mark.parametrize("how", ["revoke", "remap", "withdraw", "contract"])
+def test_an_answer_that_arrives_after_a_rebinding_feeds_no_later_call(gw, catalog, target, monkeypatch, how):
+    """C515-2: the answer to call A arrives after a revoke or remap. It stays a private receipt; the program
+    dispatches nothing more, so call B never carries it, and nothing is released."""
+    catalog.register_project(card(target))
+    PAGED["on"] = True
+    http = gw.adapters["http"]
+    real = http.invoke
+
+    def invoke(op, args, ctx):
+        out = real(op, args, ctx)
+        if len(SEEN) == 1:
+            rebind_alice(catalog, target, how, gw)  # deterministic: the answer is in hand, not yet recorded
+        return out
+
+    monkeypatch.setattr(http, "invoke", invoke)
+    e = code_of(lambda: run(gw, ALICE, key="late-1", limit=4, page_size=2))
+    assert e.code == "AUTHZ_DENIED" and "result" not in e.details
+    assert len(SEEN) == 1  # zero B dispatch
+    inv = catalog.ledger_by_key("demo/alice", "late-1")
+    assert [s["state"] for s in inv["steps"]] == ["succeeded"] and inv["result"] is None
+    try:  # status either refuses or reports the stopped invocation; it never carries A's answer
+        st = status(gw, ALICE, inv["invocation_id"])
+        assert st["state"] == "failed" and st.get("result") is None and how == "contract"
+    except CustodiumError as err:
+        assert err.code in ("AUTHZ_DENIED", "NOT_FOUND")
+    assert len(SEEN) == 1
+
+
+def test_paging_control_without_a_rebinding_runs_both_calls(gw, catalog, target):
+    catalog.register_project(card(target))
+    PAGED["on"] = True
+    req = {"program_id": "items.titles", "arguments": {"project_id": "demo-http", "state": "open", "limit": 4,
+                                                       "page_size": 2}}
+    out = gw.execute(ALICE, req)
+    assert out["state"] == "succeeded" and len(SEEN) == 2 and SEEN[1]["query"].get("cursor") == "c1"
+

@@ -137,6 +137,19 @@ as personally scoped: their state and result are withheld with `AUTHZ_DENIED`, t
 same idempotency key does not replay them under the new binding. A different policy for historical service-scope
 results is the owner's decision.
 
+Retirement does not reopen a result. When the operation that made a step is no longer published (its project was
+tombstoned, or a new card omits it), the current authorization for that result cannot be established: status and
+same-key replay answer `AUTHZ_DENIED` (or `NOT_FOUND` when the project is no longer visible), the receipt and key
+are kept, and the target is not called again. Releasing historical results needs an explicit governed policy; none
+exists yet.
+
+The binding snapshot is read before the durable dispatch fence, so after the fence the gateway reads the published
+operation and the caller's effect permission again. A change in between (a revoke, remap, reference rename, any
+other executable change, or a withdrawn right) stops the call before the request: nothing is sent and the attempt
+fails with `AUTHZ_DENIED`. This narrows the window to the request itself; it is not atomic cancellation of a request
+already on the wire. Inside a program, an answer recorded under a contract, binding or permission that has since
+changed is kept as a private receipt, and the program dispatches no further call, so no later call can carry it.
+
 ## Program confinement
 
 The HTTP adapter accepts only a 2xx answer as a result and never follows a redirect, even with an injected client that would: a 1xx or 3xx answer is an upstream error whatever body it carries, so a credential bound to the registered URL is never sent elsewhere.
