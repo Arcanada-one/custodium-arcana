@@ -238,6 +238,19 @@ def test_card_only_change_is_observable_and_leaves_other_projects(catalog):
     assert catalog.operations(["demo-notes"]) == notes_ops and catalog.program(TITLES) == program
 
 
+def test_card_and_operation_change_together_emit_both(catalog):
+    program = catalog.program(TITLES)
+    card = project_card("demo-work")
+    card["title"] = card.get("title", "") + " (renamed)"
+    card["operations"][0]["doc"]["description"] = "Reworded documentation only."
+    kinds = [c["kind"] for c in catalog.register_project(card)["changes"]]
+    assert sorted(kinds) == ["documentation_changed", "project_changed"]
+    assert catalog.project("demo-work")["title"].endswith("(renamed)")
+    op = next(o for o in catalog.operations(["demo-work"]) if o["operation_id"] == card["operations"][0]["operation_id"])
+    assert op["doc"]["description"] == "Reworded documentation only."
+    assert catalog.program(TITLES) == program
+
+
 def test_program_revision_is_immutable(catalog):
     p = catalog.program(TITLES)
     m = copy.deepcopy(p["manifest"])

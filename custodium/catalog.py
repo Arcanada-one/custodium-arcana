@@ -183,7 +183,7 @@ class Catalog:
         card_digest = digest(card)
         changes: list[dict] = []
         with self._tx() as db:
-            prow = db.execute("SELECT namespace, card_digest, epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
+            prow = db.execute("SELECT namespace, card, card_digest, epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
             if prow is not None and prow["card_digest"] == card_digest and prow["state"] == "active":
                 return {"project_id": pid, "changed": False, "changes": []}
             # a project id stays bound to its namespace, also after a tombstone: grants are keyed by project id, so a
@@ -259,8 +259,10 @@ class Catalog:
                     change = {"kind": "revoked", "project_id": pid, "operation_id": row["operation_id"], "project_epoch": epoch}
                     changes.append(change)
                     self._emit(db, change)
-            if prow is not None and not changes and prow["card_digest"] != card_digest:
-                # a card-only change (title, summary, metadata) is still observable to derived indexes
+            if prow is not None and (json.loads(prow["card"]) != card_body
+                                     or (not changes and prow["card_digest"] != card_digest)):
+                # a project metadata change (title, purpose, owner route) is observable to derived indexes, also when
+                # the same card changes operations
                 change = {"kind": "project_changed", "project_id": pid, "card_digest": card_digest, "project_epoch": epoch}
                 changes.append(change)
                 self._emit(db, change)
