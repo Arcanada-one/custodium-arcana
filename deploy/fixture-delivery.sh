@@ -31,8 +31,9 @@ served_revision() { curl -fsS --max-time 3 "$URL/health" 2>/dev/null | python3 -
 current_rev() { [ -L "$ROOT/current" ] && basename "$(readlink "$ROOT/current")" || true; }
 
 write_unit() {  # <release dir> <revision>
-  mkdir -p "$(dirname "$UNIT_FILE")"
-  cat > "$UNIT_FILE" <<EOF
+  # Called inside an if/&& list, where set -e is off: every consequential step must return its failure itself.
+  mkdir -p "$(dirname "$UNIT_FILE")" || { log "unit directory not writable"; return 1; }
+  cat > "$UNIT_FILE" <<EOF || { log "unit file write failed"; return 1; }
 [Unit]
 Description=Custodium read-only fixture instance
 
@@ -48,11 +49,21 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 EOF
-  # Called inside an if/&& list, where set -e is off: every consequential step must return its failure itself.
   systemctl --user daemon-reload || { log "daemon-reload failed"; return 1; }
   systemctl --user enable "$UNIT" >/dev/null 2>&1 || { log "enable failed"; return 1; }
   systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
   systemctl --user restart "$UNIT" || { log "restart failed"; return 1; }
+}
+
+stop_unit() {  # report stopped only when the unit is inactive and nothing answers on the port
+  local st
+  systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || log "disable --now returned an error"
+  st=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
+  if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ -z "$(served_revision)" ] \
+     && ! curl -fsS --max-time 2 -o /dev/null "$URL/health" 2>/dev/null; then
+    log "instance stopped (unit $st, no listener on $PORT)"; return 0
+  fi
+  log "STOP_UNVERIFIED: unit ${st:-unknown}, served revision on $PORT: $(served_revision | grep . || echo none read)"; return 4
 }
 
 activate() {  # <release dir> <revision> <receipt out>; unit switch and checks, one failure path for both
@@ -113,12 +124,14 @@ PY
     for d in "$ROOT"/releases/*; do
       case "$(basename "$d")" in "$rev"|"$cur") ;; *) rm -rf "$d" ;; esac
     done
-    python3 -I - "$ROOT/receipts/$rev.json" "$rel/artifact/SHA256SUMS" <<'PY'
+    tree=$( [ -n "$gitdir" ] && git -C "$gitdir" rev-parse "$rev^{tree}" 2>/dev/null || true)
+    python3 -I - "$ROOT/receipts/$rev.json" "$rel/artifact/SHA256SUMS" "$tree" <<'PY'
 import json, sys
-receipt, sums = sys.argv[1:3]
+receipt, sums, tree = sys.argv[1:4]
 r = json.load(open(receipt))
 digest, name = open(sums).read().split()[:2]
 r["artifact"] = {"file": name, "sha256": digest}
+r["source_tree"] = tree or None
 json.dump(r, open(receipt, "w"), indent=1, sort_keys=True)
 print(json.dumps(r, indent=1, sort_keys=True))
 PY
@@ -131,13 +144,13 @@ PY
       log "RESTORED previous release $cur"
     else
       # do not leave a release serving that failed its own checks
-      systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
-      log "previous release $cur did not pass its checks after restore; instance stopped"
+      log "previous release $cur did not pass its checks after restore"
+      stop_unit || exit 4
     fi
   else
     # nothing verified to fall back to: do not leave an unverified release serving
-    systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
-    log "no previous release; instance stopped"
+    log "no previous release"
+    stop_unit || exit 4
   fi
   exit 1
 }
@@ -150,6 +163,6 @@ case "${1:-}" in
     echo "current release: $(current_rev)"
     r=$(current_rev); [ -n "$r" ] && [ -f "$ROOT/receipts/$r.json" ] && cat "$ROOT/receipts/$r.json"
     ;;
-  stop) systemctl --user disable --now "$UNIT" 2>/dev/null || true; echo "stopped: $(systemctl --user is-active "$UNIT" 2>/dev/null || true)" ;;
+  stop) stop_unit ;;
   *) sed -n '2,10p' "$0" >&2; exit 2 ;;
 esac

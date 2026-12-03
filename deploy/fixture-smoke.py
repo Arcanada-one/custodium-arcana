@@ -75,6 +75,11 @@ async def run(token: str, base: str) -> dict:
     return out
 
 
+def ok_read(r: dict) -> bool:
+    # the bundled fixture projects each hold open items, so an empty answer is a failure, not a pass
+    return r["is_error"] is False and r["state"] == "succeeded" and bool(r["invocation_id"]) and r["titles"] > 0
+
+
 def main() -> int:
     token_file, base, revision, receipt = sys.argv[1:5]
     token = open(token_file).read().strip()
@@ -87,11 +92,14 @@ def main() -> int:
         "revision": res["health_revision"] == revision,
         "unauthenticated_refused": res["unauthenticated_status"] == 401,
         "three_tools": res["tools"] == EXPECTED_TOOLS,
-        "search": res["search"]["is_error"] is False and res["search"]["has_items_titles"],
+        "search": res["search"]["is_error"] is False and res["search"]["status"] == "program_match"
+                  and res["search"]["has_items_titles"],
         "describe": res["describe"]["is_error"] is False and res["describe"]["matches_search"] and res["describe"]["has_input_schema"],
-        "permitted_read": res["permitted_read"]["is_error"] is False and res["permitted_read"]["state"] == "succeeded",
-        "warm_reuse": res["warm_reuse"]["is_error"] is False and res["warm_reuse"]["state"] == "succeeded",
-        "denied_write": res["denied_write"]["code"] == "AUTHZ_DENIED" and not res["denied_write"]["discloses_effects"],
+        "permitted_read": ok_read(res["permitted_read"]),
+        "warm_reuse": ok_read(res["warm_reuse"])
+                      and res["warm_reuse"]["invocation_id"] != res["permitted_read"]["invocation_id"],
+        "denied_write": res["denied_write"]["is_error"] is True and res["denied_write"]["code"] == "AUTHZ_DENIED"
+                        and not res["denied_write"]["discloses_effects"],
     }
     res["ok"] = all(res["checks"].values())
     with open(receipt, "w") as f:
