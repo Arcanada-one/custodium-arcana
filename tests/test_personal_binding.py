@@ -337,12 +337,17 @@ def rebind_alice(catalog, target, how, gw=None):
         return
     if how == "revoke":
         del callers["demo/alice"]
+    elif how == "rename":  # the same key under a new reference name: alice's identity and epoch are unchanged
+        callers["demo/alice"]["secret_ref"] = "ref-alice-2"
+        gw.secrets.values["ref-alice-2"] = gw.secrets.values["ref-alice"]
+    elif how == "other-caller":  # another principal is added; alice's own entry is untouched
+        callers["demo/carol"] = {"secret_ref": "ref-bob", "identity": "svc-bob", "epoch": 1}
     else:
         callers["demo/alice"]["epoch"] = 2
     catalog.register_project(card(target, callers, version="2"))
 
 
-@pytest.mark.parametrize("how", ["revoke", "remap", "withdraw", "contract"])
+@pytest.mark.parametrize("how", ["revoke", "remap", "withdraw", "contract", "rename"])
 def test_a_rebinding_after_the_fence_sends_nothing(gw, catalog, target, monkeypatch, how):
     """C58-1: the binding snapshot is read before the durable fence; a revoke or remap published between the
     fence and the request is seen by the re-read after the fence and nothing reaches the target."""
@@ -359,7 +364,9 @@ def test_a_rebinding_after_the_fence_sends_nothing(gw, catalog, target, monkeypa
 
     monkeypatch.setattr(catalog, "ledger_update", update)
     e = code_of(lambda: run(gw, ALICE, key="fence-1"))
-    assert e.code == "AUTHZ_DENIED" and fired and SEEN == []
+    # a binding or right change is a denial; a contract change that leaves both (incl. a rename) is stale
+    want = "STALE_CONTRACT" if how in ("contract", "rename") else "AUTHZ_DENIED"
+    assert e.code == want and fired and SEEN == []
     inv = catalog.ledger_by_key("demo/alice", "fence-1")
     assert [s["state"] for s in inv["steps"]] == ["failed"] and inv["state"] == "failed"
 
@@ -381,7 +388,9 @@ def test_an_answer_that_arrives_after_a_rebinding_feeds_no_later_call(gw, catalo
 
     monkeypatch.setattr(http, "invoke", invoke)
     e = code_of(lambda: run(gw, ALICE, key="late-1", limit=4, page_size=2))
-    assert e.code == "AUTHZ_DENIED" and "result" not in e.details
+    # a pure contract change leaves A's answer usable; B then has no compatible operation and is not dispatched
+    want = "INCOMPATIBLE_OPERATION" if how == "contract" else "AUTHZ_DENIED"
+    assert e.code == want and "result" not in e.details
     assert len(SEEN) == 1  # zero B dispatch
     inv = catalog.ledger_by_key("demo/alice", "late-1")
     assert [s["state"] for s in inv["steps"]] == ["succeeded"] and inv["result"] is None
@@ -401,3 +410,25 @@ def test_paging_control_without_a_rebinding_runs_both_calls(gw, catalog, target)
     out = gw.execute(ALICE, req)
     assert out["state"] == "succeeded" and len(SEEN) == 2 and SEEN[1]["query"].get("cursor") == "c1"
 
+
+
+@pytest.mark.parametrize("how", ["rename", "other-caller"])
+def test_a_change_that_leaves_the_callers_binding_lets_the_program_finish(gw, catalog, target, monkeypatch, how):
+    """Between rounds, a reference rename or another caller's entry changes the contract digest but not alice's
+    binding or rights: the program finishes and its result is released (C58-2 keeps the key)."""
+    catalog.register_project(card(target))
+    PAGED["on"] = True
+    http = gw.adapters["http"]
+    real = http.invoke
+
+    def invoke(op, args, ctx):
+        out = real(op, args, ctx)
+        if len(SEEN) == 1:
+            rebind_alice(catalog, target, how, gw)
+        return out
+
+    monkeypatch.setattr(http, "invoke", invoke)
+    out = run(gw, ALICE, key="keep-1", limit=4, page_size=2)
+    assert out["state"] == "succeeded" and len(out["result"]["titles"]) == 4 and len(SEEN) == 2
+    assert [s["key"] for s in SEEN] == ["alice-key-1", "alice-key-1"]
+    assert status(gw, ALICE, out["invocation_id"])["result"] == out["result"]

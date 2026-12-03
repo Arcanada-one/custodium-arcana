@@ -369,28 +369,9 @@ class Gateway:
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
                                      project_id=pid, needed=risk)
         for s in inv["steps"]:
-            op = self.catalog.operation(s["project_id"], s["operation_id"])
-            if op is None:
-                # a retired project or an operation dropped from its card: current authorization for this result can
-                # no longer be established, so retirement never reopens it. The receipt and the key are kept; release
-                # of historical results needs an explicit governed policy, which does not exist yet.
-                raise CustodiumError(AUTHZ_DENIED, "the operation that made this result is no longer published; the "
-                                     "result is not released", project_id=s["project_id"])
-            if s.get("_binding") is None:
-                # a result made without a personal binding (a shared credential, or before the operation became
-                # personal) is never relabelled as personally scoped: once the operation is personal it is withheld.
-                # The receipt is kept; another policy for historical service-scope results is the owner's decision.
-                if is_personal(op):
-                    raise CustodiumError(AUTHZ_DENIED, "this result was made without a personal credential binding and "
-                                         "the operation now requires one; it is not released", project_id=s["project_id"])
-                continue
-            try:
-                current = caller_binding(op, actor) if op else None
-            except CustodiumError:
-                current = None
-            if current is None or current["fingerprint"] != s["_binding"]:
-                raise CustodiumError(AUTHZ_DENIED, "the caller's credential binding changed; results made under the "
-                                     "earlier binding are not released", project_id=s["project_id"])
+            why = self._binding_lost(actor, s)
+            if why is not None:
+                raise CustodiumError(AUTHZ_DENIED, why, project_id=s["project_id"])
 
     def _cancel(self, inv: dict) -> dict:
         while inv["state"] in ("running", "outcome_unknown"):
@@ -427,11 +408,11 @@ class Gateway:
                 # Once any earlier step no longer matches what is published, the program dispatches nothing more,
                 # so no later call can carry that answer; the final release check withholds the rest.
                 for earlier in steps:
-                    if earlier["state"] == "succeeded" and earlier["call_key"] != call_key \
-                            and not self._still_bound(actor, earlier):
-                        raise CustodiumError(AUTHZ_DENIED, "an earlier answer of this program was made under a contract, "
-                                             "binding or permission that has since changed; no further call is dispatched",
-                                             project_id=earlier["project_id"])
+                    if earlier["state"] == "succeeded" and earlier["call_key"] != call_key:
+                        why = self._binding_lost(actor, earlier)
+                        if why is not None:
+                            raise CustodiumError(AUTHZ_DENIED, f"{why}; the program dispatches no further call",
+                                                 project_id=earlier["project_id"])
                 iid = call.get("interface")
                 if iid not in (allowed_ifaces or []):
                     raise CustodiumError(INCOMPATIBLE_OPERATION, f"program did not declare interface {iid!r}")
@@ -480,12 +461,17 @@ class Gateway:
             done[call_key] = step
             # the pre-dispatch write is the fence: a holder that lost its claim fails here and never dispatches
             self.catalog.ledger_update(inv_id, gen, state="running", steps=_store_steps(steps))
-            if not self._still_bound(actor, step):
-                # C58-1: the snapshot above was read before the fence; re-read what is published now. Nothing was
-                # sent in this attempt. This narrows the window to the request itself; it is not atomic cancellation.
+            # C58-1: the snapshot above was read before the fence; re-read what is published now. Nothing is sent
+            # in this attempt on a change. This narrows the window to the request itself; it is not atomic
+            # cancellation. A resumed write keeps its earlier possible effect.
+            why = self._binding_lost(actor, step)
+            cur = self.catalog.operation(pid, op["operation_id"])
+            if why is not None or cur is None or cur["contract_digest"] != step["contract_digest"]:
                 step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
-                raise CustodiumError(AUTHZ_DENIED, "the operation contract, the caller's binding or its permission "
-                                     "changed before dispatch; nothing was sent", project_id=pid)
+                if why is not None:
+                    raise CustodiumError(AUTHZ_DENIED, f"{why}; nothing was sent", project_id=pid)
+                raise CustodiumError(STALE_CONTRACT, "the operation contract changed before dispatch; nothing was sent",
+                                     project_id=pid)
             if prev is not None:
                 idem = op["exec"]["idempotency"]
                 if idem == "reconcile_only":
@@ -582,14 +568,35 @@ class Gateway:
         self._release_check(actor, inv)
         return self._envelope(inv)
 
-    def _still_bound(self, actor: Actor, step: dict) -> bool:
-        """The published operation and the caller's effect permission still match this step. The personal binding
-        (auth.callers: identity, epoch, secret_ref) is part of the executable contract digest, so a revoke, remap or
-        reference rename is a digest change; a separate fingerprint comparison here could never decide anything."""
-        cur = self.catalog.operation(step["project_id"], step["operation_id"])
-        if cur is None or cur["contract_digest"] != step["contract_digest"]:
-            return False
-        return self.policy.allows(actor, step["project_id"], step["risk_class"])
+    def _binding_lost(self, actor: Actor, step: dict) -> str | None:
+        """Why a recorded step's answer may no longer be used or released for this caller, or None.
+
+        The same per-step rule serves the release check and a running program: the operation is still published,
+        the caller still holds the effect, a step made without a binding is not relabelled once the operation is
+        personal, and a personal step's binding fingerprint is unchanged. A contract change that leaves all of these
+        (a reference rename, another caller's entry) does not invalidate an answer already received."""
+        op = self.catalog.operation(step["project_id"], step["operation_id"])
+        if op is None:
+            # a retired project or an operation dropped from its card: current authorization can no longer be
+            # established, so retirement never reopens a result. Release of historical results needs an explicit
+            # governed policy, which does not exist yet.
+            return "the operation that made this result is no longer published; the result is not released"
+        if not self.policy.allows(actor, step["project_id"], step["risk_class"]):
+            return f"the caller may no longer use {step['risk_class']} results of project {step['project_id']}"
+        if step.get("_binding") is None:
+            if is_personal(op):
+                # a result made without a personal binding (a shared credential, or before the operation became
+                # personal) is never relabelled as personally scoped; the receipt is kept
+                return ("this result was made without a personal credential binding and the operation now requires "
+                        "one; it is not released")
+            return None
+        try:
+            current = caller_binding(op, actor)
+        except CustodiumError:
+            current = None
+        if current is None or current["fingerprint"] != step["_binding"]:
+            return "the caller's credential binding changed; results made under the earlier binding are not released"
+        return None
 
     def _record(self, step: dict, op: dict, result: Any, inv_id: str, reconciled: bool = False) -> Any:
         try:

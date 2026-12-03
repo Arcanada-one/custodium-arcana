@@ -534,3 +534,28 @@ def test_a_lost_resume_claim_is_pending_on_the_same_invocation(gateway, catalog,
     assert status["effects"]["possible"] == [f"{inv_id}:0:0"]  # still in doubt, not a zero-effect receipt
     assert wrap.calls == [] and records(fixture_adapter) == before + 1  # no second write, no new invocation
     assert len(catalog.ledger_get(inv_id)["steps"]) == 1
+
+
+def test_a_right_withdrawn_after_the_resume_fence_keeps_the_unknown_write(gateway, catalog, fixture_adapter, monkeypatch):
+    """C58-1 on resume: the re-read after the fence refuses, nothing is sent, and the earlier possible effect
+    stays outcome_unknown rather than being recorded as a failure (C59: retain unknown-effect evidence)."""
+    inv_id = unknown_add(gateway, "fenced")
+    before = records(fixture_adapter)
+    wrap = Wrap(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = wrap
+    real = catalog.ledger_update
+    fired = []
+
+    def update(i, gen, **kw):
+        out = real(i, gen, **kw)
+        if not fired and kw.get("state") == "running":
+            fired.append(1)
+            gateway.policy.actors["demo/alice"]["projects"]["demo-work"] = ["read"]  # after the fence
+        return out
+
+    monkeypatch.setattr(catalog, "ledger_update", update)
+    e = code_of(lambda: gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id}))
+    assert fired and e.code == "AUTHZ_DENIED" and "nothing was sent" in e.message
+    inv = real.__self__.ledger_get(inv_id)
+    assert [s["state"] for s in inv["steps"]] == ["outcome_unknown"] and inv["state"] == "outcome_unknown"
+    assert wrap.calls == [] and records(fixture_adapter) == before

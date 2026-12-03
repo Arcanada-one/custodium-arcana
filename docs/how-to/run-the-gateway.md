@@ -144,11 +144,15 @@ are kept, and the target is not called again. Releasing historical results needs
 exists yet.
 
 The binding snapshot is read before the durable dispatch fence, so after the fence the gateway reads the published
-operation and the caller's effect permission again. A change in between (a revoke, remap, reference rename, any
-other executable change, or a withdrawn right) stops the call before the request: nothing is sent and the attempt
-fails with `AUTHZ_DENIED`. This narrows the window to the request itself; it is not atomic cancellation of a request
-already on the wire. Inside a program, an answer recorded under a contract, binding or permission that has since
-changed is kept as a private receipt, and the program dispatches no further call, so no later call can carry it.
+operation, the caller's effect permission and its binding again. A change in between stops the call before the
+request and nothing is sent: a revoke, remap or withdrawn right answers `AUTHZ_DENIED`; any other executable change,
+including a reference rename that keeps the binding, answers `STALE_CONTRACT`. A resumed write keeps its earlier
+possible effect as `outcome_unknown`. This narrows the window to the request itself; it is not atomic cancellation
+of a request already on the wire. Inside a program, an earlier answer is checked by the same per-step rule as
+release (operation published, right held, binding fingerprint unchanged, no unbound step of a personal operation).
+When it fails, the answer stays a private receipt and the program dispatches no further call, so no later call can
+carry it. A contract change that leaves the caller's binding and rights as they were, such as a reference rename or
+another caller's entry, does not stop a running program.
 
 ## Program confinement
 
