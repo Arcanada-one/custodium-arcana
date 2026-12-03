@@ -14,8 +14,9 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from custodium import TOOL_NAMES
+from custodium.adapters import HttpReadAdapter
 from custodium.errors import CustodiumError
-from custodium.ports import TokenFileAuth
+from custodium.ports import CallContext, TokenFileAuth
 from custodium.server import create_app
 from conftest import ALICE, project_card
 
@@ -27,6 +28,15 @@ class Upstream(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         SEEN.append({"path": u.path, "query": q, "auth": self.headers.get("X-Api-Key")})
+        if u.path == "/v1/moved":  # a redirect that carries a JSON body shaped like a valid result
+            body = json.dumps({"data": {"items": [{"id": "x", "title": "From a redirect", "state": "open"}],
+                                        "next_cursor": None}}).encode()
+            self.send_response(int(q.get("code", 302)))
+            self.send_header("Location", "/v1/items")
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.headers.get("X-Api-Key") != "synthetic-secret-value":
             self.send_response(401)
             self.end_headers()
@@ -92,6 +102,27 @@ def test_unresolvable_secret_stops_before_any_request(gateway, catalog, upstream
                                 "arguments": {"project_id": "demo-http", "state": "open", "limit": 1}})
     assert ei.value.code == "UNAVAILABLE"
     assert SEEN == []  # no request without the secret
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_redirect_with_a_json_body_is_not_a_result_and_is_not_followed(upstream, code):
+    card = http_card(upstream)
+    cfg = card["operations"][0]["exec"]["adapter"]["config"]
+    cfg["path"] = "/v1/moved"
+    cfg["query"]["code"] = "code"
+
+    class Secrets:
+        def resolve(self, ref):
+            return "synthetic-secret-value"
+    op = card["operations"][0]
+    # an injected client that would follow redirects: the adapter must still not follow them
+    adapter = HttpReadAdapter(httpx.Client(follow_redirects=True))
+    with pytest.raises(CustodiumError) as ei:
+        adapter.invoke(op, {"state": "open", "limit": 1, "code": code},
+                       CallContext(actor=ALICE, invocation_id="i", call_key="k", secrets=Secrets()))
+    assert ei.value.code == "UPSTREAM_ERROR"
+    assert str(code) in str(ei.value) and "From a redirect" not in str(ei.value)
+    assert [s["path"] for s in SEEN] == ["/v1/moved"]  # the Location was never requested
 
 
 # ---------------------------------------------------------------- real MCP client over streamable HTTP

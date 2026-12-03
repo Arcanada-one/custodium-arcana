@@ -121,12 +121,14 @@ check() {  # <release dir> <revision> <receipt out>; exit 0 only when every chec
   [ -n "${CUSTODIUM_FIXTURE_FAULT:-}" ] && [ "$CUSTODIUM_FIXTURE_FAULT" = "$rev" ] && { log "injected check fault for $rev"; return 1; }
   for _ in $(seq 1 40); do [ "$(served_revision)" = "$rev" ] && break; sleep 0.5; done
   [ "$(served_revision)" = "$rev" ] || { log "health revision is not $rev"; return 1; }
-  pid=$(systemctl --user show -p MainPID --value "$UNIT")
-  # the serving process must run from this release's own environment, not only report its revision
-  tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$rel/venv/bin/custodium serve" || { log "serving process is not from this release"; return 1; }
+  # the answer must come from the unit's own process: active, running this release's environment and owning the
+  # listener. A revision string alone could come from a foreign process that took the port during the switch.
+  bound_revision "$rev" || { log "revision $rev is not served by unit $UNIT running that release and owning port $PORT"; return 1; }
   local smoke=$rel/delivery/fixture-smoke.py
   [ -f "$smoke" ] || smoke=$HERE/fixture-smoke.py   # a release installed before delivery/ existed
-  "$rel/venv/bin/python" -I "$smoke" "$rel/config/token" "$URL" "$rev" "$out"
+  "$rel/venv/bin/python" -I "$smoke" "$rel/config/token" "$URL" "$rev" "$out" || return 1
+  # the smoke talked to whatever held the port; it counts only if the unit still owned it afterwards
+  bound_revision "$rev" || { log "unit $UNIT no longer owns port $PORT after the checks of $rev"; return 1; }
 }
 
 source_query() {  # <source> ancestor <old> <new> | tree <rev>; prints the answer, nonzero when unknown

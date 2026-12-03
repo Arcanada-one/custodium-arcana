@@ -126,10 +126,14 @@ class HttpReadAdapter:
             scheme = auth.get("scheme")
             headers[auth.get("header", "Authorization")] = f"{scheme} {secret}" if scheme else secret
         try:
-            resp = self._client.get(base + path, params=params, headers=headers, timeout=cfg.get("timeout_s", 10))
+            # never follow a redirect, whatever client was injected: the registered URL is the only target the
+            # binding's credential is meant for
+            resp = self._client.get(base + path, params=params, headers=headers, timeout=cfg.get("timeout_s", 10),
+                                    follow_redirects=False)
         except httpx.HTTPError as exc:
             raise CustodiumError(UPSTREAM_ERROR, f"upstream request failed: {type(exc).__name__}") from None
-        if resp.status_code >= 400:
+        # only a 2xx answer is a result; a 1xx/3xx answer carrying JSON is not one (its body is never read)
+        if not 200 <= resp.status_code < 300:
             raise CustodiumError(UPSTREAM_ERROR, f"upstream returned HTTP {resp.status_code}", status=resp.status_code)
         try:
             body = resp.json()
