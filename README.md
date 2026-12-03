@@ -2,12 +2,12 @@
 
 ## Current delivery sequence — version 1.1
 
-The first pilot is universal permissioned mailbox MCP, including scoped reads, actual send/reply, delivery reconciliation and explicit processing acknowledgment. Read [the v1.1 pilot](docs/reference/11-universal-mailbox-pilot.md), [client qualification](docs/reference/12-client-compatibility.md) and [the pilot DAG](specifications/mailbox-pilot-delivery-graph.json). These amend the original read-only-first sequencing; broad external access remains later. All baseline security, retrieval, cache and authority rules remain binding. Runtime and interoperability are NOT_MEASURED.
+The first pilot is universal permissioned mailbox MCP, including scoped reads, actual send/reply, delivery reconciliation and explicit processing acknowledgment. Read [the v1.1 pilot](docs/reference/11-universal-mailbox-pilot.md), [client qualification](docs/reference/12-client-compatibility.md) and [the pilot DAG](specifications/mailbox-pilot-delivery-graph.json). These amend the original read-only-first sequencing; broad external access remains later. All baseline security, retrieval, cache and authority rules remain binding. Personal-client admission and ecosystem interoperability remain NOT_MEASURED; the portable development gateway is described below.
 
 
 **Find the right capability. Reuse verified code. Execute without exposing credentials.**
 
-Custodium Arcana is an open-source design for a self-hosted capability gateway and secret broker. It connects agents and services to authorized operations through a private network. Its Code Mode interface keeps tool descriptions small while allowing programs to compose several operations under one consistent execution policy.
+Custodium Arcana is an open-source capability-gateway project and secret-broker design. It connects agents and services to authorized operations through a private network. Its Code Mode interface keeps tool descriptions small while allowing programs to compose several operations under one consistent execution policy.
 
 ## Project status
 
@@ -17,16 +17,20 @@ Version 0.3.2 is a development release. Its search is exact and lexical; vector,
 
 The design extends the Custodium product concept. It integrates with identity, capability, search and execution authorities instead of replacing them. Implementations can provide equivalent conforming adapters outside the Arcanada ecosystem.
 
-## The normal request path
+## The outcome-first request path
 
-1. Authenticate the caller and restrict discovery to its allowed scope.
-2. Search approved program metadata and operation contracts through Scrutator: exact identifiers, structured filters, lexical search, embeddings, bounded graph expansion and reranking.
-3. Reuse a suitable approved program when its contract, dependencies and current permissions remain valid.
-4. If only an operation is found, return its precise contract. The calling agent can write the missing code and submit it for constrained execution.
-5. Use an optional Jev classifier through Model Connector only when retrieval remains ambiguous and the applicable data policy permits it.
-6. Check authorization before every nested operation and before returning its result. Only a trusted adapter resolves a short-lived credential lease.
+The target is a stable request for an outcome. The resolver decides whether a reusable method is sufficient or a scoped specialist must help. The approximately 5% LLM-use objective for familiar tasks is a hypothesis, **NOT_MEASURED**, with all downstream workers and retries included.
 
-Embeddings and neural rerankers are distinct from generative model calls. A normal successful retrieval and program-reuse path requires neither text generation nor an external classifier.
+1. Authenticate the caller and restrict discovery to its current allowed scope.
+2. Find an authorized current result, data reference, skill, operation or admitted parameterized program. Exact and lexical lookup work in the portable gateway; Scrutator hybrid retrieval and broader outcome resolution are integration targets.
+3. Validate required parameters and reuse the applicable method with fresh data and current dependencies. Reusing source does not reuse an old authorization grant or last week's answer.
+4. If no admitted method covers the outcome, the proposed resolver extension delegates a bounded task to an authorized worker and returns a durable pending reference through the same logical request interface. Missing knowledge creates a linked research/development task.
+5. A worker may use a model when necessary and permitted. New source remains a candidate until focused checks and admission establish its supported scope; the caller never executes unreviewed generated code.
+6. Check authorization before every nested operation and before returning data. Only a trusted adapter resolves credentials. Denial, missing method, ambiguity, stale state and unavailable dependency have different next actions.
+
+The public MCP surface remains exactly **search, describe, execute**. A general outcome/worker contract is proposed, not silently added to the strict current invocation schema. Read [outcome resolution](docs/reference/13-outcome-resolver.md), [evaluation and learning](docs/reference/14-evaluation-and-learning.md) and [the current roadmap](docs/reference/15-current-roadmap.md).
+
+Embeddings and non-generative rerankers have their own compute costs. A successful exact retrieval and approved-program path needs no generative model or external classifier. A model used by an outer ChatGPT agent still counts in a whole-agent measurement.
 
 ## Documentation
 
@@ -42,6 +46,9 @@ Embeddings and neural rerankers are distinct from generative model calls. A norm
 - [Acceptance criteria](docs/reference/08-acceptance.md)
 - [Sources and evidence limits](docs/reference/09-sources.md)
 - [Scrutator integration changes](docs/reference/10-scrutator-integration.md)
+- [Outcome resolver and conditional workers](docs/reference/13-outcome-resolver.md)
+- [Evaluation and learning protocol](docs/reference/14-evaluation-and-learning.md)
+- [Current program-library and integration roadmap](docs/reference/15-current-roadmap.md)
 - [Machine-readable contracts](specifications/README.md)
 
 ### Explanation
@@ -60,7 +67,7 @@ Embeddings and neural rerankers are distinct from generative model calls. A norm
 
 ## Boundaries
 
-Auth supplies identity and authorization relationships. A capability registry owns operation contracts. Scrutator provides derived search projections. Custodium owns the guarded invocation path, reusable-program lifecycle, credential brokerage and execution receipts. Target services remain authoritative for their data and effects.
+Auth supplies identity and authorization relationships. Talomnia supplies roles, skills and blueprints; Knowledge Contract supplies hypotheses and success criteria. A capability registry owns operation contracts. Scrutator provides derived search projections. Model Connector owns admitted model access. Custodium owns the guarded invocation path, reusable-program lifecycle, credential brokerage and execution receipts. Target services remain authoritative for their data and effects.
 
 Generated code receives capability proxies, never provider credentials or arbitrary network access. Internal service calls use private routes. Optional external MCP access has a separate ingress policy. External model and SaaS providers are reached only by approved server-side egress adapters.
 

@@ -6,20 +6,24 @@ Use the ecosystem site's existing project-record path. Do not add a second catal
 
 **Name:** Custodium Arcana
 
-**Tagline:** Authorized actions for agents, with reusable code and protected credentials.
+**Tagline:** Request an outcome. Reuse a checked method. Keep credentials protected.
 
-**Description:** Custodium Arcana is a self-hosted capability gateway designed to connect agents and services to the operations they are allowed to perform. It searches method contracts and verified reusable programs through Scrutator, executes Code Mode programs with per-call authorization, and keeps provider credentials inside trusted adapters. Optional classification helps resolve ambiguous requests; the normal reusable-program path requires no new model-generated code.
+**Description:** Custodium Arcana is an open-source capability gateway for agents and project APIs. Its three MCP tools find authorized operations and reusable parameterized programs, describe their contracts and execute admitted work with current permission checks. The outcome-resolver design reuses current data and checked methods first, and delegates missing content or missing-method research only when needed. Credentials remain in trusted adapters.
 
-**Status:** Planning and specification. Use the site's planning value until implementation evidence supports a different status.
+**Status:** Development prototype with a runnable portable gateway, version 0.3.2. Map this honestly to the site's existing status vocabulary; it is not a production-ready or fully integrated service.
 
-**Capabilities:** Planned private-network invocation, two-tool MCP interface, retrieval of methods and approved programs, selective API-change invalidation, individual identities and permissions, opaque credential leases, execution receipts, and optional external-client access under a separate policy.
+**Implemented scope:** Three MCP tools; exact and lexical search; a registered operation/program catalog; parameterized JavaScript execution and typed invocation controls. See [the runnable guide](run-the-gateway.md) for actual setup and limits.
 
-**Current limitation:** The documentation package exists. A production gateway, migrated integrations, benchmark savings and a demonstrated autonomy level are not yet established.
+**Planned integration:** Scrutator hybrid retrieval, Talomnia skills and blueprints, knowledge/evidence feedback, conditional workers with durable outcomes, standard file/mail/database programs, personal-client admission and hardened execution isolation.
 
-**Repository:** Link the actual public repository only after it has been created and anonymously verified. The intended repository name is `custodium-arcana`; an intended address is not a published resource.
+**Current limitation:** Complete ecosystem coverage, production qualification, a general resolver-worker lifecycle and benchmark savings are not established. Approximately 5% LLM use for familiar tasks is a goal to test, NOT_MEASURED, with downstream workers included.
+
+**Repository:** [Arcanada-one/custodium-arcana](https://github.com/Arcanada-one/custodium-arcana).
+
+**Roadmap:** [Current delivery packages](../reference/15-current-roadmap.md), [outcome resolver](../reference/13-outcome-resolver.md) and [evaluation protocol](../reference/14-evaluation-and-learning.md).
 
 ## Publication checks
 
-Prepare English, Russian and Simplified Chinese copy in the site repository. Update its canonical project roster and the applicable registry-to-site mapping together. Preserve accurate unknown autonomy fields instead of labeling the project as having achieved its target. Use the site's normal review, deployment and readback route. Verify all localized project pages, navigation, canonical metadata and repository links after deployment.
+Prepare English, Russian and Simplified Chinese copy in the site's existing project record. Update the canonical roster and registry mapping where required, through its current owner and existing task. Preserve unknown autonomy and performance fields. Do not create a duplicate project or claim all integrations are deployed.
 
-An approved text draft or merged source change is not evidence that the public page is served. Report the observed published URL and source revision only after verification.
+Use the site's current coordinated delivery process. Verify localized project pages, navigation, metadata and repository links after deployment. A draft or source change does not establish that a public page is served; report its observed URL and revision separately.

@@ -8,7 +8,7 @@ Related documents: [technical specification](01-technical-specification.md), [ar
 
 Custodium first searches the existing Scrutator infrastructure for **both operations and approved reusable programs**. Lexical, vector, graph, and hybrid retrieval are eligible implementations. Embeddings and neural rerankers are not necessarily generative language models; their compute and latency still count toward the total cost.
 
-If the request has one suitable, current, authorized program with valid typed arguments, Custodium reuses it without a Jev request or a code-generation request. If a suitable operation exists but no reusable program does, Custodium returns that operation's exact contract to the caller agent. The caller can generate a bounded program and submit it for validation and execution. A server-side generative model is not required.
+If the request has one suitable, current, authorized program with valid typed arguments, Custodium reuses it without a Jev request or a code-generation request. If a suitable operation exists but no reusable program does, Custodium returns its authorized exact contract. An admitted typed direct call may already suffice. Otherwise the proposed outcome resolver delegates scoped development and admission; the caller does not generate and immediately run arbitrary source. Worker use of a model is conditional, not mandatory.
 
 Jev is an **optional ambiguity fallback**, not a mandatory stage. Its purpose is to help distinguish plausible authorized candidates when retrieval alone cannot establish a suitable route. Disabling Jev, exhausting its budget, or losing the provider must leave deterministic discovery and execution available.
 
@@ -57,7 +57,7 @@ If a requested operation is denied, selection must not execute a similar allowed
 4. Resolve returned IDs against the current catalog and program registry; remove stale, expired, revoked, or unauthorized candidates.
 5. Evaluate intent and typed-contract compatibility. Prefer a suitable approved program when it implements the requested behavior.
 6. For unique program matches, bind validated arguments and use the normal execution gate with no classifier/generator call.
-7. For unique method matches without a program, disclose the exact method schema to the caller agent for bounded code generation.
+7. For unique method matches without a program, disclose the authorized schema. Use an already admitted typed operation if sufficient; otherwise follow resolver-owned scoped development and admission.
 8. For ambiguity, return evidence and optionally use the registered Model Connector classification route.
 9. Validate the classifier response against the original candidate set. It can narrow recommendations, not create a capability.
 10. Before every resulting capability dispatch, repeat the current checks described in the security and cache specifications.
@@ -111,7 +111,7 @@ The classifier adapter checks:
 - The selected candidate's probability and separation from competitors meet the evaluated routing policy.
 - The candidate still preserves the original intent, resource, and environment.
 
-Low confidence, out-of-domain input, unsupported composition, missing arguments, or inconsistent answers produce abstention. Deterministic retrieval, caller-agent reasoning over a small schema set, or a targeted clarification remain available.
+Low confidence, out-of-domain input, unsupported composition, missing arguments, or inconsistent answers produce abstention. Deterministic retrieval, an admitted scoped worker over a small authorized schema set, or a targeted clarification remain available.
 
 `confidence` describes the probability distribution's concentration. For a fixed-size Choice set it is a transformation of the highest probability, so checking both does not provide independent confirmation. A second-best probability supplies additional information about a close competitor. Thresholds must be calibrated on Arcanada's own held-out data, separately by risk and language; vendor claims do not establish application accuracy.
 
@@ -200,7 +200,7 @@ Source: [TypeSafe pricing](https://help.typesafe.ai/articles/5187202169-how-much
 Acceptance evidence must show:
 
 - A unique current program executes without Jev or a generative model.
-- A unique method without a program returns exact schemas for caller-side generation.
+- A unique method without a program returns authorized exact schemas; an admitted typed call or resolver-linked development/admission follows.
 - Stale Scrutator hits are rejected against current registry state.
 - Ambiguity does not execute a guessed route.
 - The optional classifier uses only registered Model Connector templates over private transport.
@@ -211,3 +211,7 @@ Acceptance evidence must show:
 - Program reuse and effect deduplication remain independent.
 
 TypeSafe itself documents sensitivity to literal wording, irrelevant context, adversarial content, option order, numeric tasks, and generation requests. These become explicit evaluation categories rather than assumptions of perfect routing. See [model limitations](https://docs.typesafe.ai/model-jaggedness).
+
+## Outcome and learning amendment
+
+The resolver, not the caller, owns conditional specialist selection under [the outcome contract](13-outcome-resolver.md). Optional Jev candidate ranking is distinct from content generation and missing-method research. All model use, including workers and retries, is counted within [the declared evaluation boundary](14-evaluation-and-learning.md). Approximately 5% LLM use is NOT_MEASURED; a classifier-cost illustration is not an end-to-end savings result.

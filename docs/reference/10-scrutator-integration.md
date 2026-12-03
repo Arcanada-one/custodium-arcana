@@ -4,7 +4,7 @@
 
 ## 1. Outcome and ownership
 
-Custodium searches both operation contracts and approved reusable programs. Exact resolution or a uniquely suitable current match requires no Jev or generative-model call. Ambiguity may use the bounded optional classifier described in [Classification](05-classification.md). If a suitable program is absent, the calling agent receives authorized method specifications and writes the missing code.
+Custodium searches both operation contracts and approved reusable programs. Exact resolution or a uniquely suitable current match requires no Jev or generative-model call. Ambiguity may use the bounded optional classifier described in [Classification](05-classification.md). If a suitable admitted method is absent, the proposed outcome resolver links scoped research/development and candidate admission. The caller receives the same logical pending/result interface rather than executing unreviewed source.
 
 The capability authority owns operation identity, contract revisions and eligibility. The program registry owns source, manifests, approvals and dependency closure. Auth owns identity and access. Scrutator owns a rebuildable search projection; its scores, graph edges and document contents confer no authority. [Cache and invalidation](04-cache-and-invalidation.md) governs reuse and execution freshness.
 
@@ -165,3 +165,7 @@ The integration is admissible only after reproducible tests show the following:
 - [Existing closed non-authorizing capability projection](https://github.com/Arcanada-one/scrutator/blob/9e9df91e7241ffb7710100de3df33fd863d49f1e/src/scrutator/capability_projection.py).
 - [Graph-provenance proposal and explicit activation limits](https://github.com/Arcanada-one/scrutator/blob/9e9df91e7241ffb7710100de3df33fd863d49f1e/documentation/explanation/relationship-graph-namespace-provenance.md).
 
+
+## Outcome, skill and data-reference extension
+
+The [outcome resolver](13-outcome-resolver.md) adds authorized retrieval of skill/blueprint metadata and current data references alongside operation and program metadata. Each object retains its authority, version, provenance, eligibility and freshness semantics. Do not treat a blueprint as executable code, a cached answer as a current result, or an index hit as a grant. Producer changes update derived projections; current authority still fences use when events lag. Measure retrieval, workers and any model use together through [the evaluation protocol](14-evaluation-and-learning.md).

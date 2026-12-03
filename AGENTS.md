@@ -16,6 +16,15 @@ Read the README, technical specification, security model, cache contract and the
 - Generated programs cannot obtain credentials, arbitrary sockets, host files, processes or cloud metadata. Trusted adapters use bounded leases.
 - Preserve UNKNOWN effect outcomes. A retry must never repeat an uncertain non-idempotent effect without reconciliation.
 
+## Outcome resolution and reusable methods
+
+- Preserve exactly three public MCP tools: search, describe and execute. New outcome semantics require an explicitly versioned registered operation or internal port; do not silently extend strict CapabilityRequest v1 or add a fourth tool.
+- The caller requests an outcome. The resolver decides whether authorized current data or an admitted parameterized method is sufficient, or a scoped specialist task is required. A worker's credentials never enlarge the caller's authority.
+- Keep missing data, missing method, denial, ambiguity, stale state, unavailability and unknown effects distinct. Refusal must not invite code generation or repeated prohibited calls.
+- Generated source is a candidate until its supported scope passes focused checks and admission. Reuse methods with new typed parameters; do not create per-date, per-folder or per-agent copies.
+- Account for every model call and delegated child inside the declared measurement boundary, including retries, interpretation and summaries. Approximately 5% LLM use is a hypothesis, not an achieved rate. Missing telemetry is NOT_MEASURED.
+- Maintain producer descriptors, evidence-linked skill/program metadata, dependency invalidation and archive rules. Use [outcome resolution](docs/reference/13-outcome-resolver.md), [evaluation](docs/reference/14-evaluation-and-learning.md) and [the current roadmap](docs/reference/15-current-roadmap.md).
+
 ## Change discipline
 
 - For work managed by Arcanada, follow the owner's canonical main-only delivery policy supplied through the authorized project bootstrap. Coordinate changes in the existing main checkout with one integrator, run the minimum checks relevant to the change, and publish only by fast-forward to main. Do not create feature branches or new PR/MRs. Preserve other contributors' work, authorized access, public-content hygiene and concrete changed security or data-risk checks. Never approve your own protected change.

@@ -1,6 +1,6 @@
 # Sources and evidence limits
 
-Research snapshot: **2026-12-01**. Source implementations establish an observed baseline; they do not prove that a deployment is current or that this proposed integration works. All requirements, proposed defaults, delivery priorities and acceptance thresholds in this package are design decisions unless a statement explicitly attributes them to a source.
+Research baseline: **2026-12-01**. Outcome-resolution amendment: **2026-12-03**. Source implementations establish an observed baseline; they do not prove that a deployment is current or that this proposed integration works. All requirements, proposed defaults, delivery priorities and acceptance thresholds in this package are design decisions unless a statement explicitly attributes them to a source.
 
 ## Primary external sources
 
@@ -36,3 +36,13 @@ Internal adoption decisions, scope inventories and authority records are maintai
 ## Claims deliberately not made
 
 No benchmark result, token-saving percentage, isolation certification, existing mesh endpoint, active Jev routing deployment, credential-store migration, complete operation inventory or autonomy assessment is asserted here. Those require the evidence described in [acceptance](08-acceptance.md). Existing components are reused through explicit adapters; their observed source code does not automatically satisfy the new requirements.
+
+## Outcome-resolution amendment sources and limits
+
+- [Cloudflare: Code Mode for MCP](https://blog.cloudflare.com/code-mode-mcp/) supplies the external pattern of compact search and code execution tools. Custodium keeps its own three-tool profile and adds a proposed checked-method reuse and resolver-owned learning lifecycle. Cloudflare's reported token figures are not Custodium measurements.
+- [Canon's nanoimprint announcement](https://global.canon/en/news/2023/20231013.html) is the manufacturing analogy behind the product discussion. It provides no evidence of software determinism, speed, model savings or Custodium readiness.
+- [Talomnia Atlas](https://talomnia.com/en/atlas) publicly presents roles, skills and blueprints. Publishing such a description does not prove its execution or Custodium integration.
+- [Knowledge Contract roadmap](https://contract.place/ru/roadmap/) provides the public knowledge-project context. The research-to-engineering feedback loop in this package is an integration requirement, not an assertion that the public page or a live connector already implements it.
+- [Arcanada ecosystem](https://arcanada.ai/en/ecosystem) is the public project presentation. Card publication, source registration, consumer migration and measured behavior require separate evidence.
+
+The new product direction is recorded here as engineering requirements in [outcome resolution](13-outcome-resolver.md), [evaluation](14-evaluation-and-learning.md) and [the roadmap](15-current-roadmap.md). Private editorial context is not a public source artifact. Approximately 5% LLM use is a scoped hypothesis; all downstream model work and unknown telemetry remain in its accounting.

@@ -40,3 +40,7 @@ Invalidation notifications may be duplicated, delayed or reordered. The consumer
 - [Synthetic examples](examples/): schema-consistency fixtures.
 
 The executable version of these checks belongs to the first implementation package. The initial specification review validates syntax, example conformance, graph acyclicity and link integrity; it does not represent runtime acceptance.
+
+## Outcome-resolution documentation amendment
+
+[program-library-roadmap.json](program-library-roadmap.json) contains 12 documentation packages and 18 typed edges refining the original delivery graph. It is not a second task tracker. [Outcome resolution](../docs/reference/13-outcome-resolver.md) and [evaluation](../docs/reference/14-evaluation-and-learning.md) define proposed semantics, not new fields in the strict v1 invocation schema. A general resolver/worker contract needs an explicit version and advertised registration through the existing three tools.

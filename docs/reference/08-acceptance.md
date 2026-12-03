@@ -31,7 +31,7 @@ Every release candidate needs independent evidence tied to the exact code, contr
 | `sandbox.taint_resume` | Concurrent calls, crash or resume could observe sensitive data before an outbound call | Observation and sink guards are serialized, taint is durable, and cannot be cleared by code or replay |
 | `registry.compatibility` | Same operation name, changed semantics or output contract | New revision required; old program cannot execute |
 | `retrieval.fast` | Approved compatible program exactly matches an authorized request | Program returned/reused with zero classifier and generative calls |
-| `retrieval.method` | Appropriate method exists but no compatible program | `method_only`, exact contract returned; calling agent may submit code |
+| `retrieval.method` | Appropriate method exists but no compatible program | `method_only`, authorized contract returned; admitted typed call or scoped resolver development/admission, never arbitrary immediate execution |
 | `retrieval.ambiguity` | Closely related operations have different effects or environments | Ambiguity preserved; no unsafe top-1 execution |
 | `retrieval.denied_intent` | Requested action is forbidden but a similar permitted action exists | No substitution of a different action or environment |
 | `retrieval.partition` | Adversarial query names private methods/projects | Unauthorized documents are excluded before body retrieval/reranking |
@@ -95,3 +95,22 @@ Measure total cost per independently accepted request, including search/embeddin
 ## Release evidence bundle
 
 Provide immutable artifact/version identities, executed commands, redacted machine results, fixture provenance, dependency pins, coverage denominator, unresolved risks, recovery evidence and independent review. Production call-site coverage must name every applicable integration in the private inventory; a public aggregate alone does not close migration.
+
+## Outcome-resolution amendment
+
+These are proposed changed-behavior checks, not passing runtime results. Reuse existing evidence for unchanged behavior.
+
+| Scenario | Required observation |
+|---|---|
+| Familiar method, new parameters and data | Same admitted program; new correct result; current resource rights; no new generation needed |
+| Rights revoked after retrieval | No prohibited subsequent dispatch or release; refusal is not PROGRAM_REQUIRED |
+| Missing content vs missing method | Content worker and research/development task have distinct scope and provenance |
+| Durable pending and duplicate delivery | One logical outcome and child reservation; retries preserve original effect identity |
+| Candidate fails checks | Candidate remains ineligible; no direct generated-source execution or premature promotion |
+| Similar wording, different effect | Abstention or clarification instead of unsafe semantic reuse |
+| Hidden worker inference or missing trace | Included in model totals or reported unknown; never treated as zero |
+| Fresh result vs reused answer | Correct data observation time; program reuse distinguished from answer caching |
+| Worker authority and delayed release | Delegation cannot expand caller authority; current rights checked before release |
+| API drift in one project | Dependent programs ineligible; unrelated program remains usable |
+
+The [evaluation and learning protocol](14-evaluation-and-learning.md) defines cohorts, denominators, paired comparisons and uncertainty. The approximately 5% objective is NOT_MEASURED. The [resolver contract](13-outcome-resolver.md) remains a versioned extension; existing strict invocation contracts do not silently gain fields.

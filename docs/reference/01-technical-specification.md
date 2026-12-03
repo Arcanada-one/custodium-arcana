@@ -1,6 +1,6 @@
 # Custodium Arcana: technical specification
 
-Version: 0.1. Date: 2026-12-01. Status: implementation specification, not a deployment or security certification.
+Documentation revision: 0.2. Date: 2026-12-03. Status: implementation specification, not a deployment or security certification.
 
 ## 1. Product outcome
 
@@ -50,13 +50,13 @@ Storage replication, mesh transport, a service's own database access, local func
 
 Custodium owns admission, executable capability bindings, programs, execution, leases, provider adapters, transport adapters, isolation, security receipts and its operator surfaces. It may provide a native encrypted secret provider and external provider adapters. Each active secret version has one explicit source of truth; replication or migration is a separate operation.
 
-Auth Arcana owns identities, agent credentials, PATs, M2M clients, membership and ecosystem ReBAC semantics. Custodium applies its decisions at each boundary. Knowledge Contract supplies task meaning and success criteria; Muneral owns task lifecycle; Agent runtime plans work; Scrutator supplies retrieval and evidence discovery; Model Connector owns model access and classification decisions. Independent verification remains with the designated verifier and task-acceptance contract. A Custodium receipt proves what its execution boundary observed. It does not replace the authoritative target-system state or an independent task acceptance decision.
+Auth Arcana owns identities, agent credentials, PATs, M2M clients, membership and ecosystem ReBAC semantics. Custodium applies its decisions at each boundary. Knowledge Contract supplies task meaning and success criteria; Muneral owns task lifecycle; Agent runtime supplies the requested outcome and mandate; Talomnia supplies roles, skills and blueprints; Scrutator supplies derived retrieval and evidence discovery; Model Connector owns model access and classification decisions. The proposed resolver controls conditional specialist delegation under the same authority. See [outcome resolution](13-outcome-resolver.md). Independent verification remains with the designated verifier and task-acceptance contract. A Custodium receipt proves what its execution boundary observed. It does not replace the authoritative target-system state or an independent task acceptance decision.
 
 ## 5. Retrieval and execution journeys
 
 ### 5.1. Discover a usable program or method
 
-The caller uses `custodium.discover` with a natural-language intent or structured constraints. Admission establishes tenant, subject, actor, environment and discovery rights from verified identity. It limits the searchable corpus before returning metadata. Exact identifiers and aliases take the deterministic path. Scrutator supplies lexical, vector, graph and hybrid retrieval over both operation descriptors and approved reusable programs.
+The caller uses `custodium.search` with a natural-language intent or structured constraints, then `custodium.describe` for the selected contract. Admission establishes tenant, subject, actor, environment and discovery rights from verified identity. It limits the searchable corpus before returning metadata. Exact identifiers and aliases take the deterministic path. Scrutator supplies lexical, vector, graph and hybrid retrieval over both operation descriptors and approved reusable programs.
 
 The fast path returns a uniquely suitable, authorized, current candidate without a paid classifier or generative model. Suitability includes the requested action, target project and resource, environment, input/output compatibility and program dependency validity. A nearest-neighbor top result is not sufficient. Score thresholds, score margins and abstention rules must be calibrated against labeled cases. Search must preserve the caller's intent rather than silently substituting an easier action.
 
@@ -65,9 +65,9 @@ The result has one of four semantic outcomes:
 | Outcome | Meaning | Required caller behavior |
 |---|---|---|
 | `program_match` | A current approved program satisfies the intent and constraints | Supply validated parameters and request reuse |
-| `method_only` | Suitable method contracts exist; no usable program covers the request | Calling agent writes code from the returned specifications |
+| `method_only` | Suitable method contracts exist; no usable program covers the request | Use an already admitted typed direct call if sufficient; otherwise the proposed resolver links scoped development and admission |
 | `ambiguous` | Several materially different interpretations remain | Clarify or request optional bounded classification |
-| `no_match` | No sufficiently supported authorized candidate exists | Report the gap or create an enablement task; do not invent an API |
+| `no_match` | No sufficiently supported authorized candidate exists | Return a scoped gap or use admitted resolver escalation; do not invent an API or reinterpret denial as absence |
 
 An ambiguity may use paid hosted Jev through Model Connector after deterministic retrieval. Classification is optional, budgeted and advisory. It cannot expand the candidate set or grant access. Authorized exact-ID lookup and an adequate fast retrieval match never require Jev. Derived indices are asynchronous; the current registry and policy guard remain authoritative at describe, admission and dispatch. See [Classification](05-classification.md) and [Scrutator integration](10-scrutator-integration.md).
 
@@ -75,11 +75,13 @@ An ambiguity may use paid hosted Jev through Model Connector after deterministic
 
 Reuse requires an immutable program digest, successful admission status, valid reuse lifetime, compatible input, appropriate tenant/environment scope and a valid transitive dependency closure. Current authorization is checked for each actual nested operation. A previously successful run or an old approval is not a fresh grant. An invalid program returns `PROGRAM_STALE` or another typed reason and is removed from eligible retrieval results. Its audit evidence may remain under a separate retention policy.
 
-### 5.3. Write a new program
+### 5.3. Develop and admit a missing method
 
-When retrieval returns methods without a reusable program, the calling agent writes the program. Custodium returns only necessary authorized specifications and accepts the submitted source, manifest and parameters. It does not mandate a second server-side LLM generation call. Admission checks syntax, source size, manifest consistency, dependencies and execution policy. Runtime mediation remains mandatory even after static checks.
+In the proposed outcome-resolver extension, the caller does not decide that code generation is required. The resolver distinguishes missing content, missing arguments and a missing reusable method. It may delegate scoped research or development to an authorized worker, which can use a model through the model authority when necessary and permitted.
 
-Only the trusted dispatcher performs external effects. Generated code may compose calls, branch, filter and transform data within its budget. A single successful execution does not automatically promote code into a shared approved library. Promotion requires the reuse class, validation, provenance and checks specified in [Cache and invalidation](04-cache-and-invalidation.md).
+Candidate source is not executable merely because it was generated. It needs a parameterized manifest, provenance, declared dependencies, relevant positive and negative checks and admission for its defined scope. A narrow private program may have a narrow admission profile; it still cannot skip safety or current authority. The gateway does not accept arbitrary unreviewed source for immediate execution. The current portable gateway runs registered programs; a general worker lifecycle is not implemented by this specification update.
+
+Only the trusted dispatcher performs external effects. A single successful answer or execution does not automatically promote a program to the shared library. See [outcome resolution](13-outcome-resolver.md), [cache and invalidation](04-cache-and-invalidation.md) and [evaluation](14-evaluation-and-learning.md).
 
 ### 5.4. Typed service-to-service invocation
 
@@ -91,17 +93,15 @@ External MCP access is an opt-in deployment profile. It accepts credentials inte
 
 ## 6. Public execution interfaces
 
-Two primary MCP tools keep the baseline tool context bounded. They are discriminated unions; unknown modes and unrelated fields are rejected.
+The current MCP profile `custodium.mcp/2` exposes exactly three tools. Unknown modes and unrelated fields are rejected. The runnable profile is described in [Run the portable gateway](../how-to/run-the-gateway.md).
 
-| Tool | `mode` | Purpose | REST mapping |
-|---|---|---|---|
-| `custodium.discover` | `search` | Search projects, purposes, operations and approved programs | `POST /v1/discovery/search` |
-| `custodium.discover` | `describe` | Return the authorized contract of a selected candidate | `POST /v1/discovery/describe` |
-| `custodium.execute` | `run` | Execute submitted code, manifest and parameters | `POST /v1/executions` |
-| `custodium.execute` | `reuse` | Execute an approved program digest | `POST /v1/programs/{program_id}/executions` |
-| `custodium.execute` | `status` | Read scoped execution state and releasable results | `GET /v1/executions/{execution_id}` |
-| `custodium.execute` | `resume` | Continue after the server-side approval or recovery gate | `POST /v1/executions/{execution_id}/resume` |
-| `custodium.execute` | `cancel` | Request termination of subsequent work | `POST /v1/executions/{execution_id}/cancel` |
+| Tool | Purpose |
+|---|---|
+| `custodium.search` | Search authorized projects, operation contracts and registered reusable programs |
+| `custodium.describe` | Return the current authorized contract of a selected candidate |
+| `custodium.execute` | Run/reuse registered programs or perform admitted typed direct calls; inspect status, resume or cancel an existing invocation |
+
+The architecture also defines typed service invocation and restricted control APIs. Specific proposed REST routes elsewhere in this design are not a claim that every route is implemented by 0.3.2. An outcome-resolver extension must use an explicitly versioned registered operation/program or internal port through these same tools. It must not silently add fields to CapabilityRequest v1 or invent an unadvertised execute mode.
 
 `resume` cannot approve its own operation or enlarge a mandate. `cancel` does not promise rollback. Status and artifact access require current authorization, not possession of an identifier. Administrative registry, provider, policy and approval operations use separate restricted APIs.
 
@@ -146,7 +146,7 @@ Execution and approval state survive process restart and ownership transfer. A m
 
 Mandatory identity, policy, registry freshness, lease and durable audit failures close admission for new effects. Approved read-only cache behavior is explicit and bounded. Revocation stops subsequent use but does not erase already applied effects.
 
-Delivery proceeds through contracts and threat model; identity, registry and private transport; secret brokerage and guarded isolated execution; program lifecycle and selective invalidation; Scrutator retrieval and MCP/typed interfaces; then the private read pilot. Durable-write acceptance and operational recovery follow before ecosystem migration. Optional Jev promotion and external ingress are separately admitted branches and do not block retrieval-only reads. Every migration wave has a known inventory, owner, negative tests, cutover evidence and rollback. See [Delivery plan](07-delivery-plan.md) and [Acceptance](08-acceptance.md).
+The [mailbox v1.1 pilot](11-universal-mailbox-pilot.md) amends the original read-only-first sequence and includes bounded send/reply with recovery. The [current twelve-package roadmap](15-current-roadmap.md) adds standard program libraries, outcome resolution, knowledge integration and measured learning. Do not delay the existing narrow pilot behind unrelated research. Every live migration needs an owner, applicable negative checks, cutover evidence and rollback. Optional classification and external ingress remain separately admitted. See [delivery plan](07-delivery-plan.md) and [acceptance](08-acceptance.md).
 
 Measure latency overhead separately from target latency, availability by effect class, revocation and invalidation delay, retrieval quality, program reuse, model context size, total cost, independently accepted outcomes, UNKNOWN states and duplicate effects. Public documentation and the ecosystem card must state actual readiness. All published code, configuration examples and fixtures must be free of operational secrets and private deployment details.
 

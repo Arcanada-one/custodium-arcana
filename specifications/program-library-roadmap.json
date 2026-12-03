@@ -1,0 +1,238 @@
+{
+  "schema": "custodium.documentation-roadmap/1",
+  "date": "2026-12-03",
+  "status": "planning; not native task status or deployment evidence",
+  "base": "delivery-graph.json",
+  "mailbox_amendment": "mailbox-pilot-delivery-graph.json",
+  "package_count": 12,
+  "edge_count": 18,
+  "article_requirements": [
+    "outcome-resolver",
+    "admitted-parameterized-programs",
+    "conditional-worker",
+    "knowledge-gap-learning",
+    "whole-chain-model-accounting"
+  ],
+  "packages": [
+    {
+      "id": "EXISTING-CORE",
+      "priority": "P0",
+      "preparation_dependencies": [],
+      "live_dependencies": [],
+      "scope": "Personal identity, current authorization, durable execution and receipts; versioned outcome-resolution seam.",
+      "qualification": "Personal two-caller qualification and result/effect separation remain open."
+    },
+    {
+      "id": "LIB-01",
+      "priority": "P1",
+      "preparation_dependencies": [],
+      "live_dependencies": [],
+      "scope": "Source-only reusable-program library, parameterized packages, ownership and lifecycle metadata.",
+      "qualification": "Independent repository/bootstrap evidence is not yet verified here."
+    },
+    {
+      "id": "LIB-02",
+      "priority": "P1",
+      "preparation_dependencies": [
+        "LIB-01"
+      ],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Immutable import, focused admission, selective invalidation, archival and provenance.",
+      "qualification": "Reuse of a completed answer must not substitute for an admitted method."
+    },
+    {
+      "id": "OBS-01",
+      "priority": "P1",
+      "preparation_dependencies": [],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "End-to-end episode traces, model/worker usage and paired benchmark harness.",
+      "qualification": "Approximately 5% LLM use and efficiency improvements are NOT_MEASURED."
+    },
+    {
+      "id": "FILE-01",
+      "priority": "P1",
+      "preparation_dependencies": [],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Parameterized file list/stat/read/export with scoped resource checks.",
+      "qualification": "Live Drive/provider admission is not established by documentation."
+    },
+    {
+      "id": "MAIL-01",
+      "priority": "P1",
+      "preparation_dependencies": [],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Parameterized inbox list/read and message lookup; namespace and caller isolation.",
+      "qualification": "Mailbox is the first integration path, not a separate product."
+    },
+    {
+      "id": "DATA-01",
+      "priority": "P1",
+      "preparation_dependencies": [],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Named, parameterized database selects and bounded joins.",
+      "qualification": "No arbitrary database credentials or unbounded query proxy."
+    },
+    {
+      "id": "EFFECT-01",
+      "priority": "P2",
+      "preparation_dependencies": [
+        "FILE-01",
+        "MAIL-01"
+      ],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Scoped uploads, send/reply, reconciliation and current release authority.",
+      "qualification": "The existing mailbox pilot may implement its own bounded effects before all provider packages finish."
+    },
+    {
+      "id": "FLOW-01",
+      "priority": "P2",
+      "preparation_dependencies": [
+        "LIB-02",
+        "EFFECT-01"
+      ],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Durable conditional workers, reusable composites, continuations and optional bounded follow-up.",
+      "qualification": "A missing method links research/development; the caller never runs unadmitted source."
+    },
+    {
+      "id": "EVOLVE-01",
+      "priority": "P2",
+      "preparation_dependencies": [
+        "OBS-01",
+        "LIB-02"
+      ],
+      "live_dependencies": [],
+      "scope": "Evidence-based promotion, counterexamples, regression checks and lifecycle improvement.",
+      "qualification": "Research cost and cold learning remain visible; no universal success claim."
+    },
+    {
+      "id": "KB-01",
+      "priority": "P2",
+      "preparation_dependencies": [
+        "LIB-02"
+      ],
+      "live_dependencies": [
+        "EXISTING-CORE"
+      ],
+      "scope": "Authorized projections of projects, contracts, programs, skills and current data references.",
+      "qualification": "Talomnia, knowledge and search authorities remain distinct; index hits grant no rights."
+    },
+    {
+      "id": "PORT-01",
+      "priority": "P2",
+      "preparation_dependencies": [
+        "LIB-01",
+        "LIB-02"
+      ],
+      "live_dependencies": [],
+      "scope": "Synthetic contributor fixtures and equivalent identity/search/knowledge/model/provider ports.",
+      "qualification": "No private Arcanada infrastructure is required for a conforming portable deployment."
+    }
+  ],
+  "edges": [
+    {
+      "from": "LIB-01",
+      "to": "LIB-02",
+      "kind": "preparation"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "LIB-02",
+      "kind": "live-admission"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "OBS-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "FILE-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "MAIL-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "DATA-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "FILE-01",
+      "to": "EFFECT-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "MAIL-01",
+      "to": "EFFECT-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "EFFECT-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "LIB-02",
+      "to": "FLOW-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "EFFECT-01",
+      "to": "FLOW-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "FLOW-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "OBS-01",
+      "to": "EVOLVE-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "LIB-02",
+      "to": "EVOLVE-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "LIB-02",
+      "to": "KB-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "EXISTING-CORE",
+      "to": "KB-01",
+      "kind": "live-admission"
+    },
+    {
+      "from": "LIB-01",
+      "to": "PORT-01",
+      "kind": "preparation"
+    },
+    {
+      "from": "LIB-02",
+      "to": "PORT-01",
+      "kind": "preparation"
+    }
+  ]
+}

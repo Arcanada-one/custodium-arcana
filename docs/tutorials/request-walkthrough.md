@@ -22,7 +22,7 @@ The operation owner publishes a new incompatible contract and advances the autho
 
 ## No matching program
 
-If the operation is available but no approved program fits, discovery returns `method_only` and the relevant contract. The calling agent writes new code once. The gateway validates and executes it under the same restrictions. Successful execution alone does not automatically promote it to a shared reusable program.
+If the operation is available but no approved program fits, discovery returns `method_only` and its authorized contract. An admitted typed direct call may suffice. Otherwise the proposed outcome resolver links a scoped development task and returns a durable pending reference. A worker creates a parameterized candidate; focused checks and admission precede execution and reuse. An answer or one successful run is not automatic shared promotion. This worker path is a design target; use [the gateway guide](../how-to/run-the-gateway.md) for current runnable behavior.
 
 ## Ambiguity or refusal
 

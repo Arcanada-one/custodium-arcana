@@ -7,6 +7,10 @@ The original plan below is the baseline. Its first-read-only closure and broad e
 
 Status: implementation proposal, 2026-12-01. Priorities describe technical sequencing; they are not task state or evidence of completed work. The deployment owner's native task tracker remains authoritative.
 
+## Current outcome-resolution amendment
+
+The [current roadmap](15-current-roadmap.md) refines the baseline below into 12 existing program-library and integration packages with 18 typed dependency edges. It adds resolver-owned conditional workers, admitted parameterized methods, knowledge feedback and [whole-chain measurement](14-evaluation-and-learning.md). The [outcome contract](13-outcome-resolver.md) preserves three MCP tools and requires a versioned extension; no general worker lifecycle is claimed implemented. Native task identities and status remain with the deployment owner.
+
 ## Release objective
 
 Deliver a small, measurable private-network vertical slice before migrating the ecosystem. Its golden path authenticates an agent, discovers an authorized operation or approved program through Scrutator, executes through the capability boundary, resolves a credential inside a trusted adapter and returns a redacted receipt. Repeating a compatible request reuses the program without a generative or classification call. Updating one operation invalidates every dependent program and leaves unrelated programs available.
@@ -25,7 +29,7 @@ Do not make this slice depend on completing every planned feature of every suppo
 | `execution` | P0 | CapabilityExecutor integration, isolation, durable effects journal and per-call policy | identity-policy, registry, private-transport, secret-broker | Nested-call, resource-limit, retry, UNKNOWN and restart tests |
 | `program-lifecycle` | P0 | Immutable manifests, exact compatibility, dependency closure, epochs, tombstones and outbox | registry, execution | Targeted invalidation, missed-event and concurrent-release tests |
 | `scrutator-retrieval` | P0 | Authorized operation/program projections, hybrid retrieval, constrained graph expansion and current-version validation | identity-policy, registry, program-lifecycle | Program-reuse golden path with no generative or classifier calls; isolation tests |
-| `mcp-sdk` | P0 | Discover/execute MCP tools, REST parity, typed service client and caller-side code submission | execution, scrutator-retrieval | Same authorization and results through all surfaces |
+| `mcp-sdk` | P0 | Search/describe/execute MCP tools, typed service client and versioned outcome-resolution extension | execution, scrutator-retrieval | Same authorization and results through all surfaces |
 | `read-pilot` | P0 | Two independent read capabilities and approved reusable programs | mcp-sdk, program-lifecycle | End-to-end effect/readback, revocation, API-change isolation and latency evidence |
 | `jev-fallback` | P1 | Registered Model Connector templates, candidate-set binding and calibrated optional fallback | scrutator-retrieval, identity-policy | Shadow evaluation, preserved intention, budget and privacy gates before enforcement |
 | `write-pilot` | P1 | Reversible effects, durable approval when required, idempotency and reconciliation | read-pilot | Crash after target acceptance does not duplicate an effect; invalid resume refused |
@@ -75,7 +79,7 @@ The same graph is available in [delivery-graph.json](../../specifications/delive
 
 **Foundation and read-only pilot.** Use private identity, registry and search adapters; choose two bounded read operations with synthetic test data before using ordinary tenant data. Separate infrastructure support capabilities from user-discoverable operations so Auth, Scrutator and Model Connector do not recursively rediscover themselves.
 
-**Agent-facing tools.** Integrate the agent runtime and assistants with discover/execute. Keep the current local MCP restrictions until the new gateway has its own admitted transport. Measure descriptor tokens, completed requests, denied requests, cost and latency against the existing flow.
+**Agent-facing tools.** Integrate the agent runtime and assistants with search/describe/execute. Keep the current local MCP restrictions until the new gateway has its own admitted transport. Measure descriptor tokens, completed requests, denied requests, cost and latency against the existing flow.
 
 **Reversible application writes.** Add Muneral, storage, support and similar business actions only after idempotency and reconciliation are verified. A task or database mutation is not accepted solely because an HTTP call succeeded. Preserve native state machines and data ownership.
 

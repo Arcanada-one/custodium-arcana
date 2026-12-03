@@ -55,6 +55,8 @@ The query coordinator binds discovery results to the verified caller context. Ex
 
 The result records `program_match`, `method_only`, `ambiguous` or `no_match`; boundary failures additionally use `denied` or `unavailable`. It records the route `exact`, `retrieval`, `retrieval_with_classifier` or `none`. These outcomes are different from execution authorization. An index outage can fall back to current exact lookup; it must not silently treat stale vector results as current truth.
 
+A versioned outcome-resolver extension also resolves authorized skills, blueprints and current data references. Their owners remain authoritative; source contents and data-release rights are checked separately from index visibility. An unavailable result and a missing method are different gaps. See [outcome resolution](13-outcome-resolver.md) for conditional workers, durable pending results and learning.
+
 ### 2.4. Classification adapter
 
 The existing Model Connector decision API is the only Jev route. The adapter supplies a registered template reference, sanitized bounded state and an `AuthorizedCandidateSet` binding. The server verifies that returned choices belong to that set and that the set remains current. Invalid, stale or ambiguous output leads to abstention, deterministic fallback or caller clarification.
@@ -100,7 +102,7 @@ For third-party APIs without a target fence, serialize all known contract/bindin
 
 ## 4. Code Mode and programs
 
-The calling agent writes code only when no suitable reusable program exists. A program is content-addressed and parameterized. Its manifest pins operation dependencies and compatible runtime/adapter contracts. The host exposes a constrained namespace such as:
+The proposed resolver delegates missing-method research or development only when no suitable admitted method covers the requested outcome. The caller never executes unreviewed source; a scoped worker's candidate must pass admission before execution. A program is content-addressed and parameterized. Its manifest pins operation dependencies and compatible runtime/adapter contracts. The host exposes a constrained namespace such as:
 
 ```javascript
 async function main(input, capabilities) {
