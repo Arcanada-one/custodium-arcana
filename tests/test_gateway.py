@@ -91,6 +91,40 @@ def test_hidden_and_nonexistent_stay_equivalent_for_a_denied_caller(gateway, cat
     assert code_of(lambda: gateway.execute(BOB, {"capability_request": gone})).code == "NOT_FOUND"
 
 
+# ---------------------------------------------------------------- C51: ready program means a permitted binding
+def test_program_grant_with_a_compatible_but_denied_project_is_not_a_match(gateway):
+    # Bob may use items.add and sees demo-work, but may only read there: no binding is ready
+    for filt in (None, ["demo-work"]):
+        found = gateway.search(BOB, "items.add", kinds=["program"], project_ids=filt)
+        d, item = found["discovery"], found["items"][0]
+        assert d["status"] == "denied" and d["reason_codes"] == ["AUTHZ_DENIED"]
+        assert item["id"] == "items.add" and item["projects"] == [] and item["allowed_for_caller"] is False
+    assert gateway.describe(BOB, "items.add", ["summary"])["object"]["summary"]["projects"] == []
+
+
+def test_permitted_program_lists_every_permitted_project_for_reuse(gateway):
+    item = gateway.search(ALICE, TITLES, kinds=["program"])["items"][0]
+    assert item["projects"] == ["demo-notes", "demo-work"] and item["allowed_for_caller"] is True
+    assert gateway.search(ALICE, "items.add", kinds=["program"])["discovery"]["status"] == "program_match"
+
+
+def test_mixed_candidates_match_only_the_permitted_program(gateway):
+    found = gateway.search(BOB, "items", kinds=["program"])
+    d = found["discovery"]
+    assert d["status"] == "program_match" and d["reason_codes"] == ["AUTHZ_DENIED"]
+    by_id = {i["id"]: i for i in found["items"]}
+    assert by_id[TITLES]["allowed_for_caller"] and by_id[TITLES]["projects"] == ["demo-work"]
+    assert not by_id["items.add"]["allowed_for_caller"]
+
+
+def test_program_search_on_a_hidden_project_equals_a_missing_one(gateway):
+    hidden = gateway.search(BOB, "items.add", kinds=["program"], project_ids=["demo-notes"])
+    missing = gateway.search(BOB, "items.add", kinds=["program"], project_ids=["demo-nothing"])
+    strip = lambda r: ({k: v for k, v in r["discovery"].items() if k not in ("request_id", "freshness")}, r["items"])
+    assert strip(hidden) == strip(missing)
+    assert hidden["discovery"]["status"] == "no_match"
+
+
 def test_hidden_object_behaves_like_a_nonexistent_one(gateway):
     assert all(i.get("project_id") != "demo-notes" for i in gateway.search(BOB, "notes list")["items"])
     hidden = code_of(lambda: gateway.describe(BOB, "demo-notes:notes.list"))

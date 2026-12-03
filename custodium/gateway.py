@@ -97,16 +97,21 @@ class Gateway:
             for p in self.catalog.programs():
                 if not self.policy.allows_program(actor, p["program_id"]):
                     continue
-                projects = self._program_projects(actor, p, visible)
-                if project_ids and not projects:
+                compatible = self._program_projects(actor, p, visible)
+                if project_ids and not compatible:
                     continue
+                # a ready program needs a concrete binding the caller may use now: every required operation of that
+                # project permitted for its effect. Compatible but not permitted projects are not readiness; execute
+                # still decides each actual call, so a conditional write path is not refused here.
+                projects = [pid for pid in compatible if self._binding_permitted(actor, pid, p)]
                 m = p["manifest"]
                 text = " ".join([p["program_id"], m.get("title", ""), m.get("purpose", ""), m.get("description", ""),
                                  " ".join(m.get("tags", [])), " ".join(m.get("use_cases", [])), " ".join(m["requires"])])
                 pool.append({"id": p["program_id"], "kind": "program", "revision": p["revision"],
                              "contract_digest": p["contract_digest"], "title": m.get("title", ""), "purpose": m.get("purpose", ""),
                              "risk_class": m["max_risk_class"], "requires": m["requires"],
-                             "projects": projects, "_text": text})
+                             "projects": projects, "allowed_for_caller": bool(projects),
+                             "_compatible": bool(compatible), "_text": text})
         exact = [c for c in pool if c["id"] == query.strip()]
         if exact:
             ranked, route = exact, "exact"
@@ -117,21 +122,26 @@ class Gateway:
             ranked = sorted((c for c in pool if c["_score"] > 0), key=lambda c: (-c["_score"], c["kind"] != "program", c["id"]))
             route = "retrieval" if ranked else "none"
         ranked = ranked[:limit]
-        programs = [c for c in ranked if c["kind"] == "program"]
+        programs = [c for c in ranked if c["kind"] == "program" and c["allowed_for_caller"]]
+        # a ranked program with a visible compatible project the caller may not use is a denial signal, not a match
+        denied_programs = [c for c in ranked if c["kind"] == "program" and not c["allowed_for_caller"] and c["_compatible"]]
+        ops = [c for c in ranked if c["kind"] == "operation"]
         reasons: list[str] = []
         if programs:
             top = programs[0].get("_score")
             tied = [c for c in programs if c.get("_score") == top]
             status = "program_match" if len(tied) == 1 or route == "exact" else "ambiguous"
-        elif ranked:
+            if denied_programs:
+                reasons.append(AUTHZ_DENIED)
+        elif ops or denied_programs:
             # a visible operation the caller may not perform is a denial, not a missing program: PROGRAM_REQUIRED
             # would invite generating a program that dispatch must refuse anyway
-            eligible = [c for c in ranked if c["allowed_for_caller"]]
+            eligible = [c for c in ops if c["allowed_for_caller"]]
             if eligible:
                 status = "method_only"
                 if any(not c["direct_call"] for c in eligible):
                     reasons.append(PROGRAM_REQUIRED)
-                if len(eligible) < len(ranked):
+                if len(eligible) < len(ops) or denied_programs:
                     reasons.append(AUTHZ_DENIED)
             else:
                 status = "denied"
@@ -157,6 +167,14 @@ class Gateway:
             if all(self._resolve(pid, iid, program) is not None for iid in req):
                 out.append(pid)
         return out
+
+    def _binding_permitted(self, actor: Actor, pid: str, program: dict) -> bool:
+        """Every operation the program requires resolves on this project and is permitted for its effect now."""
+        for iid in program["manifest"]["requires"]:
+            op = self._resolve(pid, iid, program)
+            if op is None or not self.policy.allows(actor, pid, op["exec"]["risk_class"]):
+                return False
+        return True
 
     def _resolve(self, pid: str, iid: str, program: dict) -> dict | None:
         want = program["manifest"]["interface_signatures"][iid]
@@ -201,7 +219,9 @@ class Gateway:
         out = {"id": ref, "kind": "program", "revision": p["revision"], "contract_digest": p["contract_digest"]}
         if "summary" in sections:
             out["summary"] = {"title": m.get("title"), "purpose": m.get("purpose"), "description": m.get("description", ""),
-                              "requires": m["requires"], "projects": self._program_projects(actor, p, visible)}
+                              "requires": m["requires"],
+                              "projects": [pid for pid in self._program_projects(actor, p, visible)
+                                           if self._binding_permitted(actor, pid, p)]}
         if "input" in sections:
             out["input_schema"] = m["input_schema"]
         if "output" in sections:
