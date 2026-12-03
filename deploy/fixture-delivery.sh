@@ -36,7 +36,11 @@ URL=http://127.0.0.1:$PORT
 
 log() { printf '%s\n' "$*" >&2; }
 served_revision() { curl -fsS --max-time 3 "$URL/health" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("revision",""))' 2>/dev/null || true; }
-listening() { [ -n "$(ss -Hltn "sport = :$PORT" 2>/dev/null)" ]; }
+listener_state() {  # present | absent | unknown, from a TCP socket inspection of the port (any local address)
+  local out
+  out=$(ss -Hltn "sport = :$PORT" 2>/dev/null) || { echo unknown; return; }
+  [ -n "$out" ] && echo present || echo absent
+}
 current_rev() { [ -L "$ROOT/current" ] && basename "$(readlink "$ROOT/current")" || true; }
 
 write_unit() {  # <release dir> <revision>
@@ -65,14 +69,16 @@ EOF
 }
 
 stop_unit() {  # report stopped only when the unit is inactive and nothing answers on the port
-  local st
+  local st ls
   systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || log "disable --now returned an error"
   st=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
-  # a TCP listener check, not an HTTP one: a refused or failing HTTP request does not prove the port is closed
-  if { [ "$st" = inactive ] || [ "$st" = failed ]; } && ! listening; then
-    log "instance stopped (unit $st, no TCP listener on 127.0.0.1:$PORT)"; return 0
+  # a TCP socket inspection, not an HTTP request: a failing or refused HTTP answer does not prove the port is closed,
+  # and an inspection that cannot run proves nothing either
+  ls=$(listener_state)
+  if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ "$ls" = absent ]; then
+    log "instance stopped (unit $st, no TCP listener on port $PORT)"; return 0
   fi
-  log "STOP_UNVERIFIED: unit ${st:-unknown}, TCP listener on $PORT: $(listening && echo present || echo absent)"; return 4
+  log "STOP_UNVERIFIED: unit ${st:-unknown}, TCP listener on port $PORT: $ls"; return 4
 }
 
 activate() {  # <release dir> <revision> <receipt out>; unit switch and checks, one failure path for both

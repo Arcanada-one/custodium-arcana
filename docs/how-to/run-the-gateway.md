@@ -72,7 +72,7 @@ Delivery has two halves, so that nothing is built outside the one canonical work
    - on success, keeps this release and the previous one, and writes a receipt with the wheel's sha256 and the source tree;
    - when switching the unit or any check fails, restores the previous release and checks it again. It stops the instance when there is no previous release, or when the restored release fails its own checks.
 
-A stop is reported only when the unit is inactive and no TCP listener remains on the port; otherwise the run ends with `STOP_UNVERIFIED` and exit code 4. `CUSTODIUM_FIXTURE_FAULT=<revision>` forces that revision's checks to fail; it is for recovery drills only. A push without a publication fails without touching the served release; a failed publication is not a delivery.
+A stop is reported only when the unit is inactive and a TCP socket inspection of the port finds no listener; a listener answering with an HTTP error, or an inspection that cannot run, counts as unverified, and the run ends with `STOP_UNVERIFIED` and exit code 4. `CUSTODIUM_FIXTURE_FAULT=<revision>` forces that revision's checks to fail; it is for recovery drills only. A push without a publication fails without touching the served release; a failed publication is not a delivery.
 
 The store path and owner uid are repository variables, not part of this public tree. Manual dispatch offers `status` and `stop`, run from the served release's own `delivery/` files; it is not a release gate. The instance is a fixture endpoint for integration checks, not a production deployment. Dependencies are resolved at install time, so only the Custodium wheel itself is byte-identified.
 
