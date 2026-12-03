@@ -1,8 +1,13 @@
 name: Fixture delivery
 
-# Every push to main builds one wheel from that exact commit, installs it as the read-only fixture instance on the
-# self-hosted host, and checks the served revision, the three tools, a permitted read and a denied write. A failed
-# activation restores the previous release. Manual dispatch is for status, stop or recovery only.
+# Every push to main activates the artifact the integrator built and published from the canonical working directory
+# for that exact commit (deploy/publish-artifact.sh), as the read-only fixture instance on the self-hosted host. This
+# job has no source checkout and builds nothing: it verifies the publication and runs only its verified files. A
+# missing, unverifiable or mismatched publication fails before anything is switched. Manual dispatch is for status,
+# stop or recovery only, and runs the delivery script installed with the served release.
+#
+# Repository variables (kept out of this public file): CUSTODIUM_ARTIFACT_STORE, the store directory on the host;
+# CUSTODIUM_ARTIFACT_OWNER_UID, the numeric uid that must own the store and every published file.
 on:
   push:
     branches: [main]
@@ -27,27 +32,60 @@ jobs:
     timeout-minutes: 20
     env:
       ACTION: ${{ github.event_name == 'push' && 'deliver' || inputs.action }}
+      STORE: ${{ vars.CUSTODIUM_ARTIFACT_STORE }}
+      OWNER_UID: ${{ vars.CUSTODIUM_ARTIFACT_OWNER_UID }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Build the artifact
+      - name: Verify the published artifact
         if: env.ACTION == 'deliver'
         run: |
-          python3 -m venv "$RUNNER_TEMP/build"
-          "$RUNNER_TEMP/build/bin/pip" wheel -q --disable-pip-version-check --no-deps -w "$RUNNER_TEMP/dist" .
-          (cd "$RUNNER_TEMP/dist" && sha256sum -- *.whl)
+          set -euo pipefail
+          fail() { echo "ARTIFACT_REFUSED: $*" >&2; exit 1; }
+          [ -n "$STORE" ] && [[ $OWNER_UID =~ ^[0-9]+$ ]] || fail "store variables are not set"
+          owned() {  # <path>: a real file or directory, owned by OWNER_UID, not group- or other-writable
+            [ ! -L "$1" ] && [ -e "$1" ] || return 1
+            [ "$(stat -c %u "$1")" = "$OWNER_UID" ] || return 1
+            case "$(stat -c %A "$1")" in ?????w????|????????w?) return 1 ;; esac
+          }
+          pub=$STORE/$GITHUB_SHA
+          owned "$STORE" || fail "store is not owned and protected as expected"
+          owned "$pub" || fail "no trusted publication for $GITHUB_SHA"
+          owned "$pub/manifest.json" || fail "manifest is not trusted"
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.tree.sha) || fail "commit tree unknown"
+          art=$RUNNER_TEMP/artifact
+          rm -rf "$art"; mkdir -p "$art"
+          cp "$pub/manifest.json" "$art/"
+          # every named file is copied, then checked on the copy, so nothing can change between check and use
+          python3 -I - "$art/manifest.json" "$GITHUB_SHA" "$tree" > "$art/files.txt" <<'PY' || fail "manifest does not match this commit"
+          import json, re, sys
+          m = json.load(open(sys.argv[1]))
+          assert m.get("schema") == "custodium-fixture-artifact/1"
+          assert m["commit"] == sys.argv[2] and m["tree"] == sys.argv[3]
+          names = set(m["files"])
+          assert names == {m["wheel"], "fixture-delivery.sh", "fixture-smoke.py"}
+          for n, d in sorted(m["files"].items()):
+              assert re.fullmatch(r"[A-Za-z0-9_.+-]+", n) and re.fullmatch(r"[0-9a-f]{64}", d)
+              print(f"{d}  {n}")
+          PY
+          while read -r digest name; do
+            owned "$pub/$name" || fail "$name is not trusted"
+            cp "$pub/$name" "$art/$name"
+          done < "$art/files.txt"
+          (cd "$art" && sha256sum --check --strict --quiet files.txt) || fail "a published file does not match its digest"
+          chmod 0500 "$art/fixture-delivery.sh"
+          echo "verified publication of $GITHUB_SHA (tree $tree)"
+          cat "$art/files.txt"
 
       - name: Activate and check
         if: env.ACTION == 'deliver'
-        run: deploy/fixture-delivery.sh deliver "$RUNNER_TEMP"/dist/*.whl "$GITHUB_SHA" "$GITHUB_WORKSPACE"
+        run: |
+          wheel=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["wheel"])' "$RUNNER_TEMP/artifact/manifest.json")
+          "$RUNNER_TEMP/artifact/fixture-delivery.sh" deliver "$RUNNER_TEMP/artifact/$wheel" "$GITHUB_SHA" "github:$GITHUB_REPOSITORY"
 
       - name: Status
         if: env.ACTION == 'status'
-        run: deploy/fixture-delivery.sh status
+        run: '"$HOME/custodium-fixture/current/delivery/fixture-delivery.sh" status'
 
       - name: Stop
         if: env.ACTION == 'stop'
-        run: deploy/fixture-delivery.sh stop
+        run: '"$HOME/custodium-fixture/current/delivery/fixture-delivery.sh" stop'

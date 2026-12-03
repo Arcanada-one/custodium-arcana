@@ -2,9 +2,17 @@
 # Activate one built Custodium wheel as the read-only fixture instance on this host, check it, and keep the previous
 # release for recovery.
 #
-#   fixture-delivery.sh deliver <wheel> <revision> [<git-dir>]   install, activate, check; restore previous on failure
-#   fixture-delivery.sh status                                   print the served revision and the last receipt
-#   fixture-delivery.sh stop                                     stop the instance (releases are kept)
+#   fixture-delivery.sh deliver <wheel> <revision> <source>   install, activate, check; restore previous on failure
+#   fixture-delivery.sh status                                print the served revision and the last receipt
+#   fixture-delivery.sh stop                                  stop the instance (releases are kept)
+#
+# <source> names the trusted record of commit ancestry and trees: github:<owner>/<repo> (GitHub API, needs GH_TOKEN)
+# or git:<directory>. While another release is current, an activation proceeds only when the source confirms that the
+# current revision is an ancestor of the new one; an unknown answer refuses before anything is switched. The source
+# tree hash of the new revision is read from the same source and recorded in the receipt.
+#
+# The script installs itself and fixture-smoke.py into each release (delivery/), so status, stop and recovery run
+# from the served release without a source checkout.
 #
 # Environment (defaults suit a CI runner account with a lingering systemd user manager):
 #   CUSTODIUM_FIXTURE_ROOT  base directory for releases and receipts   (default: $HOME/custodium-fixture)
@@ -28,6 +36,7 @@ URL=http://127.0.0.1:$PORT
 
 log() { printf '%s\n' "$*" >&2; }
 served_revision() { curl -fsS --max-time 3 "$URL/health" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("revision",""))' 2>/dev/null || true; }
+listening() { [ -n "$(ss -Hltn "sport = :$PORT" 2>/dev/null)" ]; }
 current_rev() { [ -L "$ROOT/current" ] && basename "$(readlink "$ROOT/current")" || true; }
 
 write_unit() {  # <release dir> <revision>
@@ -59,11 +68,11 @@ stop_unit() {  # report stopped only when the unit is inactive and nothing answe
   local st
   systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || log "disable --now returned an error"
   st=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
-  if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ -z "$(served_revision)" ] \
-     && ! curl -fsS --max-time 2 -o /dev/null "$URL/health" 2>/dev/null; then
-    log "instance stopped (unit $st, no listener on $PORT)"; return 0
+  # a TCP listener check, not an HTTP one: a refused or failing HTTP request does not prove the port is closed
+  if { [ "$st" = inactive ] || [ "$st" = failed ]; } && ! listening; then
+    log "instance stopped (unit $st, no TCP listener on 127.0.0.1:$PORT)"; return 0
   fi
-  log "STOP_UNVERIFIED: unit ${st:-unknown}, served revision on $PORT: $(served_revision | grep . || echo none read)"; return 4
+  log "STOP_UNVERIFIED: unit ${st:-unknown}, TCP listener on $PORT: $(listening && echo present || echo absent)"; return 4
 }
 
 activate() {  # <release dir> <revision> <receipt out>; unit switch and checks, one failure path for both
@@ -79,20 +88,44 @@ check() {  # <release dir> <revision> <receipt out>; exit 0 only when every chec
   pid=$(systemctl --user show -p MainPID --value "$UNIT")
   # the serving process must run from this release's own environment, not only report its revision
   tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$rel/venv/bin/custodium serve" || { log "serving process is not from this release"; return 1; }
-  "$rel/venv/bin/python" -I "$HERE/fixture-smoke.py" "$rel/config/token" "$URL" "$rev" "$out"
+  local smoke=$rel/delivery/fixture-smoke.py
+  [ -f "$smoke" ] || smoke=$HERE/fixture-smoke.py   # a release installed before delivery/ existed
+  "$rel/venv/bin/python" -I "$smoke" "$rel/config/token" "$URL" "$rev" "$out"
+}
+
+source_query() {  # <source> ancestor <old> <new> | tree <rev>; prints the answer, nonzero when unknown
+  local src=$1 q=$2
+  case "$src" in
+    git:*)
+      if [ "$q" = ancestor ]; then
+        # exit 0 = ancestor, 1 = not an ancestor, anything else (unknown commit, no repository) = unknown
+        local rc=0; git -C "${src#git:}" merge-base --is-ancestor "$3" "$4" 2>/dev/null || rc=$?
+        case $rc in 0) echo yes ;; 1) echo no ;; *) return 1 ;; esac
+      else git -C "${src#git:}" rev-parse --verify -q "$3^{tree}"; fi ;;
+    github:*)
+      local repo=${src#github:}
+      if [ "$q" = ancestor ]; then
+        # compare old...new: "ahead" means old is an ancestor of new; anything else is not
+        case "$(gh api "repos/$repo/compare/$3...$4" --jq .status 2>/dev/null)" in
+          ahead) echo yes ;; behind|diverged|identical) echo no ;; *) return 1 ;;
+        esac
+      else gh api "repos/$repo/commits/$3" --jq .commit.tree.sha 2>/dev/null | grep -E '^[0-9a-f]{40}$'; fi ;;
+    *) return 1 ;;
+  esac
 }
 
 deliver() {
-  local wheel=$1 rev=$2 gitdir=${3:-} cur rel
+  local wheel=$1 rev=$2 src=${3:-} cur rel tree verdict
   [[ $rev =~ ^[0-9a-f]{40}$ ]] || { log "revision must be a full commit sha"; exit 2; }
+  [ -n "$src" ] || { log "a trusted source (github:<owner>/<repo> or git:<dir>) is required"; exit 2; }
   mkdir -p "$ROOT/releases" "$ROOT/receipts"
   exec 9>"$ROOT/.lock"; flock 9   # one activation at a time on this host
+  tree=$(source_query "$src" tree "$rev") || { log "source tree of $rev is unknown; refusing"; exit 3; }
   cur=$(current_rev)
-  if [ -n "$cur" ] && [ "$cur" != "$rev" ] && [ -n "$gitdir" ]; then
-    # an older run must never replace a newer activation
-    if ! git -C "$gitdir" merge-base --is-ancestor "$cur" "$rev"; then
-      log "served revision $cur is not an ancestor of $rev; refusing to replace it"; exit 3
-    fi
+  if [ -n "$cur" ] && [ "$cur" != "$rev" ]; then
+    # an older run must never replace a newer activation; an unknown answer refuses too
+    verdict=$(source_query "$src" ancestor "$cur" "$rev") || { log "ancestry of $cur -> $rev is unknown; refusing"; exit 3; }
+    [ "$verdict" = yes ] || { log "served revision $cur is not an ancestor of $rev; refusing to replace it"; exit 3; }
   fi
   rel=$ROOT/releases/$rev
   if [ "$cur" = "$rev" ]; then
@@ -116,6 +149,9 @@ json.dump({"actors": {"fixture/reader": {"projects": {"demo-work": ["read"], "de
 PY
     chmod 0400 "$rel/config/"*
     "$rel/venv/bin/custodium" register --catalog "$rel/data/catalog.db" --fixtures > "$rel/data/register.json"
+    mkdir -p "$rel/delivery"
+    cp "$HERE/fixture-delivery.sh" "$HERE/fixture-smoke.py" "$rel/delivery/"
+    chmod 0500 "$rel/delivery/fixture-delivery.sh"; chmod 0400 "$rel/delivery/fixture-smoke.py"
   fi
   if activate "$rel" "$rev" "$ROOT/receipts/$rev.json"; then
     [ -n "$cur" ] && [ "$cur" != "$rev" ] && ln -sfn "$ROOT/releases/$cur" "$ROOT/previous"
@@ -124,7 +160,6 @@ PY
     for d in "$ROOT"/releases/*; do
       case "$(basename "$d")" in "$rev"|"$cur") ;; *) rm -rf "$d" ;; esac
     done
-    tree=$( [ -n "$gitdir" ] && git -C "$gitdir" rev-parse "$rev^{tree}" 2>/dev/null || true)
     python3 -I - "$ROOT/receipts/$rev.json" "$rel/artifact/SHA256SUMS" "$tree" <<'PY'
 import json, sys
 receipt, sums, tree = sys.argv[1:4]
