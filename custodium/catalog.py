@@ -183,9 +183,41 @@ class Catalog:
         card_digest = digest(card)
         changes: list[dict] = []
         with self._tx() as db:
-            prow = db.execute("SELECT card_digest, epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
+            prow = db.execute("SELECT namespace, card_digest, epoch, state FROM projects WHERE project_id=?", (pid,)).fetchone()
             if prow is not None and prow["card_digest"] == card_digest and prow["state"] == "active":
                 return {"project_id": pid, "changed": False, "changes": []}
+            # a project id stays bound to its namespace, also after a tombstone: grants are keyed by project id, so a
+            # card must not move them to another owner. A transfer is a separate, authorized transition.
+            if prow is not None and prow["namespace"] != ns:
+                raise CustodiumError(
+                    INVALID_REQUEST,
+                    f"project {pid} is bound to namespace {prow['namespace']}; a card cannot reassign it",
+                    project_id=pid, bound_namespace=prow["namespace"], requested_namespace=ns,
+                )
+            # every (project, operation, version) is bound to one executable contract across all retained history.
+            # Documentation-only updates keep that digest. While an operation is active at another version, an
+            # earlier version is not re-published (a delayed or replayed publication); reactivating a version after a
+            # tombstone, with its recorded digest, is allowed.
+            for oid, version, doc, ex, ddig, xdig in prepared:
+                bound = {row["exec_digest"] for row in db.execute(
+                    "SELECT DISTINCT exec_digest FROM operation_revisions WHERE project_id=? AND operation_id=? AND version=?",
+                    (pid, oid, version)).fetchall()}
+                if bound and bound != {xdig}:
+                    raise CustodiumError(
+                        INVALID_REQUEST,
+                        f"{oid}: version {version} already has a different executable contract; bump the version",
+                        operation_id=oid, version=version,
+                    )
+                cur = db.execute(
+                    "SELECT r.version, c.state FROM operation_current c LEFT JOIN operation_revisions r ON r.rev_id=c.rev_id "
+                    "WHERE c.project_id=? AND c.operation_id=?", (pid, oid)).fetchone()
+                if bound and cur is not None and cur["state"] == "active" and prow["state"] == "active" and cur["version"] != version:
+                    raise CustodiumError(
+                        INVALID_REQUEST,
+                        f"{oid}: version {version} was already published and {cur['version']} is active; "
+                        "publish a new version, or tombstone the operation before reactivating an earlier one",
+                        operation_id=oid, version=version, active_version=cur["version"],
+                    )
             epoch = (prow["epoch"] + 1) if prow else 1
             db.execute(
                 "INSERT INTO projects VALUES (?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET "
@@ -201,11 +233,6 @@ class Catalog:
                 ).fetchone()
                 if cur is not None and cur["state"] == "active" and cur["doc_digest"] == ddig and cur["exec_digest"] == xdig and cur["version"] == version:
                     continue
-                if cur is not None and cur["state"] == "active" and cur["version"] == version and cur["exec_digest"] != xdig:
-                    raise CustodiumError(
-                        INVALID_REQUEST,
-                        f"{oid}: version {version} already has a different executable contract; bump the version",
-                    )
                 rev = db.execute(
                     "INSERT INTO operation_revisions(project_id, operation_id, version, doc, doc_digest, exec, exec_digest, created_at) "
                     "VALUES (?,?,?,?,?,?,?,?)",
@@ -232,6 +259,11 @@ class Catalog:
                     change = {"kind": "revoked", "project_id": pid, "operation_id": row["operation_id"], "project_epoch": epoch}
                     changes.append(change)
                     self._emit(db, change)
+            if prow is not None and not changes and prow["card_digest"] != card_digest:
+                # a card-only change (title, summary, metadata) is still observable to derived indexes
+                change = {"kind": "project_changed", "project_id": pid, "card_digest": card_digest, "project_epoch": epoch}
+                changes.append(change)
+                self._emit(db, change)
         return {"project_id": pid, "changed": True, "changes": changes, "project_epoch": epoch}
 
     def tombstone_project(self, pid: str) -> dict:

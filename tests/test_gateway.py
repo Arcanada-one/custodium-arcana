@@ -181,6 +181,63 @@ def test_tombstone_and_dropped_operation(gateway, catalog):
     assert err.code == "INCOMPATIBLE_OPERATION"
 
 
+def _catalog_state(catalog):
+    return (catalog.snapshot_digest(), catalog.catalog_revision(), catalog.project("demo-work"), catalog.project("demo-notes"))
+
+
+def _bump(card, version, maximum):
+    card["operations"][0]["version"] = version
+    card["operations"][0]["exec"]["input_schema"]["properties"]["limit"]["maximum"] = maximum
+    return card
+
+
+@pytest.mark.parametrize("tombstoned", [False, True])
+def test_project_id_stays_bound_to_its_namespace(catalog, tombstoned):
+    if tombstoned:
+        catalog.tombstone_project("demo-work")
+    before = _catalog_state(catalog)
+    card = project_card("demo-work")
+    card["namespace"] = "someone-else"
+    err = code_of(lambda: catalog.register_project(card))
+    assert err.code == "INVALID_REQUEST" and err.details["bound_namespace"] != "someone-else"
+    assert _catalog_state(catalog) == before
+
+
+def test_version_is_bound_to_one_contract_across_history(catalog):
+    a = project_card("demo-work")
+    catalog.register_project(_bump(project_card("demo-work"), "2", 7))           # v1(A) -> v2(B)
+    before = _catalog_state(catalog)
+    c = _bump(project_card("demo-work"), a["operations"][0]["version"], 5)       # v1(C)
+    assert code_of(lambda: catalog.register_project(c)).code == "INVALID_REQUEST"
+    # the earlier version with its own recorded contract is a delayed publication while v2 is active
+    err = code_of(lambda: catalog.register_project(project_card("demo-work")))
+    assert err.code == "INVALID_REQUEST" and err.details["active_version"] == "2"
+    assert _catalog_state(catalog) == before
+
+
+def test_tombstone_does_not_free_a_version_but_allows_same_digest_reactivation(gateway, catalog):
+    catalog.tombstone_project("demo-work")
+    before = _catalog_state(catalog)
+    c = _bump(project_card("demo-work"), project_card("demo-work")["operations"][0]["version"], 5)
+    assert code_of(lambda: catalog.register_project(c)).code == "INVALID_REQUEST"
+    assert _catalog_state(catalog) == before
+    res = catalog.register_project(project_card("demo-work"))                   # v1(A) again: reactivation
+    assert res["changed"] is True and catalog.project("demo-work")["state"] == "active"
+    assert run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=1)["state"] == "succeeded"
+
+
+def test_card_only_change_is_observable_and_leaves_other_projects(catalog):
+    notes_ops = catalog.operations(["demo-notes"])
+    program = catalog.program(TITLES)
+    card = project_card("demo-work")
+    card["title"] = card.get("title", "") + " (renamed)"
+    res = catalog.register_project(card)
+    assert [c["kind"] for c in res["changes"]] == ["project_changed"]
+    assert catalog.events_since(0)[-1]["kind"] == "project_changed"
+    assert catalog.project("demo-work")["title"].endswith("(renamed)")
+    assert catalog.operations(["demo-notes"]) == notes_ops and catalog.program(TITLES) == program
+
+
 def test_program_revision_is_immutable(catalog):
     p = catalog.program(TITLES)
     m = copy.deepcopy(p["manifest"])
