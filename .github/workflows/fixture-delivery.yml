@@ -1,0 +1,53 @@
+name: Fixture delivery
+
+# Every push to main builds one wheel from that exact commit, installs it as the read-only fixture instance on the
+# self-hosted host, and checks the served revision, the three tools, a permitted read and a denied write. A failed
+# activation restores the previous release. Manual dispatch is for status, stop or recovery only.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "deliver, status or stop"
+        type: choice
+        options: ["deliver", "status", "stop"]
+        default: "deliver"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fixture-delivery
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    runs-on: [self-hosted, Linux, X64, dev]
+    timeout-minutes: 20
+    env:
+      ACTION: ${{ github.event_name == 'push' && 'deliver' || inputs.action }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build the artifact
+        if: env.ACTION == 'deliver'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" wheel -q --disable-pip-version-check --no-deps -w "$RUNNER_TEMP/dist" .
+          (cd "$RUNNER_TEMP/dist" && sha256sum -- *.whl)
+
+      - name: Activate and check
+        if: env.ACTION == 'deliver'
+        run: deploy/fixture-delivery.sh deliver "$RUNNER_TEMP"/dist/*.whl "$GITHUB_SHA" "$GITHUB_WORKSPACE"
+
+      - name: Status
+        if: env.ACTION == 'status'
+        run: deploy/fixture-delivery.sh status
+
+      - name: Stop
+        if: env.ACTION == 'stop'
+        run: deploy/fixture-delivery.sh stop

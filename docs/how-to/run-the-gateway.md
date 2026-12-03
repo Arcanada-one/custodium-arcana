@@ -60,6 +60,17 @@ claude mcp add --transport http --scope user custodium http://127.0.0.1:8790/mcp
 
 Then ask the agent, for example, to list the titles of open tasks in `demo-work`. The expected path is one `custodium.search` and one `custodium.execute` of `items.titles` with `{"project_id": "demo-work", "state": "open", "limit": 5}`. The same program revision serves `demo-notes` with other arguments.
 
+## 6. Automatic fixture delivery
+
+`.github/workflows/fixture-delivery.yml` runs on every push to `main` on a self-hosted runner. It builds one wheel from that exact commit and hands it to `deploy/fixture-delivery.sh`, which:
+
+- installs the wheel into a release directory named by the commit, with a fresh catalog that holds only the bundled synthetic fixtures, no secrets map, and one synthetic token (generated on the host, never printed) that may read the two fixture projects and nothing else;
+- refuses to replace a served revision that is not an ancestor of the new one, so an older run never overwrites a newer activation;
+- serves it as a systemd user unit on `127.0.0.1`, then checks through a real MCP client: `/health` reports the commit, the serving process runs from that release, a request without a token gets 401, `tools/list` is exactly the three tools, a fixture read succeeds and a write is refused with `AUTHZ_DENIED`;
+- on success keeps this and the previous release and writes a receipt with the wheel's sha256; on failure restores the previous release and checks it again, or stops the instance when there is none.
+
+Manual dispatch offers `status`, `stop` and a re-run of `deliver` for recovery; it is not a release gate. The instance is a fixture endpoint for integration checks, not a production deployment, and dependencies are resolved at install time, so only the Custodium wheel itself is byte-identified.
+
 ## What execute does
 
 - `mode: run` runs a program with typed `arguments`; `mode: reuse` does the same but requires the `expected_contract_digest` you already hold and returns `STALE_CONTRACT` if it changed.
