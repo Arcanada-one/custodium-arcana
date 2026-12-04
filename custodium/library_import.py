@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from importlib import resources
@@ -41,8 +42,19 @@ def _package_schema() -> dict:
     return json.loads(raw)
 
 
+# Every lookup reads the named objects themselves: refs/replace (and the GIT_* environment that could point git at
+# another repository or object store) must not substitute other bytes under the pinned commit id (C76).
+GIT = ["git", "--no-replace-objects"]
+
+
+def _git_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
 def _git(library: str, *args: str) -> bytes:
-    run = subprocess.run(["git", "-C", library, *args], capture_output=True)
+    run = subprocess.run([*GIT, "-C", library, *args], capture_output=True, env=_git_env())
     if run.returncode != 0:
         raise _refuse(f"git {args[0]} failed: {run.stderr.decode(errors='replace').strip()[:200]}")
     return run.stdout
@@ -60,17 +72,27 @@ def _tree(library: str, commit: str, package: str) -> dict[str, tuple[str, str]]
     return out
 
 
-def project(record: dict, files: dict[str, bytes]) -> tuple[dict, str]:
-    """The one fixed mapping from a package record to the runtime manifest and source. No defaults are added."""
+def _strict(what: str, raw: bytes):
+    """Strict JSON (schemas.strict_loads) before any schema validation, projection or catalog write."""
+    try:
+        return schemas.strict_loads(raw)
+    except UnicodeDecodeError:
+        raise _refuse(f"{what} is not UTF-8") from None
+    except json.JSONDecodeError as exc:
+        raise _refuse(f"{what} is not JSON: {exc}") from None
+    except (ValueError, RecursionError) as exc:
+        raise _refuse(f"{what} is not strict JSON: {exc}") from None
+
+
+def project(record: dict, files: dict[str, bytes], parsed: dict[str, object]) -> tuple[dict, str]:
+    """The one fixed mapping from a package record to the runtime manifest and source. No defaults are added.
+    parsed holds the strictly parsed schema members, keyed by closure path."""
     manifest = {k: record[k] for k in ("program_id", "revision", "title", "purpose", "tags", "use_cases") if k in record}
     manifest["requires"] = [d["ref"] for d in record["dependencies"]]
     manifest["max_risk_class"] = record["effects"]["max_risk_class"]
     manifest["limits"] = dict(record["budgets"])
     for key in ("input_schema", "output_schema"):
-        try:
-            manifest[key] = json.loads(files[record[key]])
-        except ValueError as exc:
-            raise _refuse(f"{key} {record[key]} is not JSON: {exc}") from None
+        manifest[key] = parsed[record[key]]
     try:
         source = files[record["entrypoint"]].decode("utf-8")
     except UnicodeDecodeError:
@@ -102,10 +124,7 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
         if mode not in REGULAR:
             raise _refuse(f"{path} is not a regular file (mode {mode})")
     raw_record = _git(library, "cat-file", "blob", tree["manifest.json"][1])
-    try:
-        record = json.loads(raw_record)
-    except ValueError as exc:
-        raise _refuse(f"manifest.json is not JSON: {exc}") from None
+    record = _strict("manifest.json", raw_record)
     errors = sorted(schemas.closed_validator(_package_schema()).iter_errors(record), key=lambda e: list(e.path))
     if errors:
         e = errors[0]
@@ -133,6 +152,8 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
         if media.get(record[key]) != "application/schema+json":
             raise _refuse(f"{key} must be an application/schema+json closure member")
 
+    parsed = {record[key]: _strict(record[key], files[record[key]]) for key in ("input_schema", "output_schema")}
+
     kinds = sorted({d["kind"] for d in record["dependencies"]} - SUPPORTED_DEPENDENCY_KINDS)
     if kinds:
         raise _refuse(f"dependency kind {kinds} is not supported; only interface dependencies are dispatched")
@@ -140,7 +161,7 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
     if effects["max_risk_class"] not in SUPPORTED_EFFECTS["max_risk_class"] or set(effects["kinds"]) - SUPPORTED_EFFECTS["kinds"]:
         raise _refuse(f"effects {effects} are not supported; this importer admits read-only packages")
 
-    manifest, source = project(record, files)
+    manifest, source = project(record, files, parsed)
     provenance = {"owner": owner, "source_commit": commit, "package_path": package,
                   "manifest_sha256": hashlib.sha256(raw_record).hexdigest(),
                   "package_record": raw_record.decode("utf-8")}

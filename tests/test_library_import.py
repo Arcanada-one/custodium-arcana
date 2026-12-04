@@ -318,3 +318,77 @@ def test_annotated_tag_id_is_not_accepted_as_the_commit(iso, lib):
     tag = _git(lib.root, "rev-parse", "v1")
     assert tag != _git(lib.root, "rev-parse", "v1^{commit}")
     refused(iso, lib, tag, "is not a commit in the library repository")
+
+
+# ---------------------------------------------------------------- C76: the pinned commit's own objects, never a replacement
+def _replaced_title_record():
+    record = _record(_files())
+    record["title"] = "Replacement title"
+    return record
+
+
+@pytest.mark.parametrize("what", ["commit", "manifest blob"])
+def test_replacement_objects_are_not_followed(iso, lib, what):
+    """A local refs/replace entry makes ls-tree/cat-file read other bytes while rev-parse still names the original
+    commit. The replacement here is an otherwise valid package, so only object identity can tell them apart."""
+    original = lib.write()
+    replacement = lib.write(record=_replaced_title_record())
+    if what == "commit":
+        _git(lib.root, "replace", original, replacement)
+    else:
+        _git(lib.root, "replace", _git(lib.root, "rev-parse", f"{original}:{PKG}/manifest.json"),
+             _git(lib.root, "rev-parse", f"{replacement}:{PKG}/manifest.json"))
+    assert "Replacement title" in _git(lib.root, "cat-file", "blob", f"{original}:{PKG}/manifest.json")
+    out = import_package(iso, str(lib.root), original, PKG, OWNER)
+    raw = subprocess.run(["git", "--no-replace-objects", "-C", str(lib.root), "cat-file", "blob",
+                          f"{original}:{PKG}/manifest.json"], check=True, capture_output=True).stdout
+    assert out["contract_digest"] == PROJECTED_CONTRACT and out["manifest_sha256"] == hashlib.sha256(raw).hexdigest()
+    prov = iso.program_import("items.titles", "1")
+    assert prov["source_commit"] == original and prov["package_record"].encode() == raw
+    assert iso.program("items.titles", "1")["manifest"]["title"] != "Replacement title"
+
+
+# ---------------------------------------------------------------- C77: strict JSON before any schema or projection
+def _member(files, record, path, data):
+    files[path] = data
+    for c in record["source_closure"]:
+        if c["path"] == path:
+            c["bytes"], c["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+
+
+def test_duplicate_member_in_the_record_is_refused(iso, lib):
+    raw = (json.dumps(_record(_files()), indent=2)[:-2] + ',\n  "effects": {"max_risk_class": "read", "kinds": ["read"]}\n}\n').encode()
+    refused(iso, lib, lib.write(raw_record=raw), "manifest.json is not strict JSON: duplicate member 'effects'")
+
+
+def test_nested_duplicate_in_the_record_is_refused(iso, lib):
+    text = json.dumps(_record(_files()), indent=2)
+    text = text.replace('"max_risk_class": "read"', '"max_risk_class": "write_reversible", "max_risk_class": "read"', 1)
+    refused(iso, lib, lib.write(raw_record=text.encode()), "duplicate member 'max_risk_class'")
+
+
+@pytest.mark.parametrize("key, body, match", [
+    ("input_schema", None, "duplicate member 'additionalProperties'"),
+    ("output_schema", '{"type": "object", "properties": {"a": {}, "\\u0061": {}}}', "duplicate member 'a'"),
+    ("input_schema", '{"type": "object", "properties": {"limit": {"type": "integer", "maximum": NaN}}}', "non-JSON constant NaN"),
+    ("input_schema", '{"type": "object", "properties": {"limit": {"type": "integer", "maximum": Infinity}}}', "non-JSON constant Infinity"),
+    ("input_schema", '{"type": "object", "properties": {"limit": {"type": "integer", "minimum": -Infinity}}}', "non-JSON constant -Infinity"),
+    ("input_schema", '{"type": "object", "properties": {"limit": {"type": "integer", "maximum": 1e999}}}', "non-finite number 1e999"),
+])
+def test_schema_member_outside_strict_json_is_refused(iso, lib, key, body, match):
+    files = _files()
+    record = _record(files)
+    if body is None:
+        body = files[record[key]].decode().replace('"additionalProperties": false',
+                                                   '"additionalProperties": false, "additionalProperties": true', 1)
+        assert "true" in body
+    _member(files, record, record[key], body.encode())
+    refused(iso, lib, lib.write(record=record, files=files), f"{record[key]} is not strict JSON: {match}")
+
+
+def test_strict_json_valid_control_keeps_the_contract(iso, lib):
+    files = _files()
+    record = _record(files)
+    _member(files, record, "input.schema.json", json.dumps(json.loads(files["input.schema.json"]), indent=4).encode())
+    out = import_package(iso, str(lib.root), lib.write(record=record, files=files), PKG, OWNER)
+    assert out["changed"] is True and out["contract_digest"] == PROJECTED_CONTRACT

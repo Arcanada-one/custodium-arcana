@@ -6,6 +6,7 @@ byte-identical tests/schema_vectors.json. Keep the two copies equal."""
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from typing import Any
 
@@ -17,6 +18,32 @@ from referencing.jsonschema import DRAFT202012
 from .errors import INVALID_REQUEST, CustodiumError
 
 DIALECTS = ("https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/schema#")
+
+
+def strict_loads(raw: bytes):
+    """Package JSON as one meaning only (C77): UTF-8, no duplicate member names after unescaping at any depth, no
+    NaN/Infinity constants and no number that overflows to a non-finite float. json.loads alone keeps the last
+    duplicate and accepts all three, so the same bytes could validate as one document and run as another.
+    Raises ValueError (json.JSONDecodeError for text that is not JSON at all). Same body in custodium-programs
+    tools/schema_policy.py; keep the two copies equal."""
+    def members(pairs):
+        out = {}
+        for name, value in pairs:
+            if name in out:
+                raise ValueError(f"duplicate member {name!r}")
+            out[name] = value
+        return out
+
+    def constant(name):
+        raise ValueError(f"non-JSON constant {name}")
+
+    def number(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {text}")
+        return value
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=members, parse_constant=constant, parse_float=number)
 
 
 def _no_retrieval(uri: str):
