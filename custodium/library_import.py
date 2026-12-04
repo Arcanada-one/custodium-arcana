@@ -15,8 +15,10 @@ import hashlib
 import json
 import os
 import re
+import selectors
+import signal
 import subprocess
-import threading
+import time
 from importlib import resources
 
 from . import schemas
@@ -60,44 +62,78 @@ def _package_schema() -> dict:
 GIT = ["git", "--no-replace-objects"]
 
 
+_read_fd = os.read  # one indirection so a test can count the bytes taken from each pipe
+
+
 def _git_env() -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def _git(library: str, *args: str, limit: int) -> bytes:
     """Run git and return at most limit bytes of stdout; more output, a timeout or a non-zero exit is a refusal.
-    The body is read in bounded chunks and never truncated-then-parsed; stderr keeps only its first 200 bytes (C213)."""
+
+    One monotonic deadline (GIT_TIMEOUT_S) covers reading stdout and stderr and waiting for exit (C81/C214). Reads
+    never block: both pipes and the child's exit (a pidfd, which does not reap it) are multiplexed, so a descendant
+    that inherited a pipe cannot hold the reader past the deadline. git runs in its own session; on every exit path
+    the whole process group is killed before the leader is reaped, so the group id cannot have been recycled.
+    A descendant that leaves the session is outside this group: it is not killed, but it no longer delays the
+    return. The body is read in bounded chunks and never truncated-then-parsed; stderr keeps its first 200 bytes."""
+    deadline = time.monotonic() + GIT_TIMEOUT_S
     proc = subprocess.Popen([*GIT, "-C", library, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=_git_env())
-    err, timed_out = bytearray(), threading.Event()
-
-    def drain():
-        for chunk in iter(lambda: proc.stderr.read(4096), b""):
-            err.extend(chunk[:max(0, 200 - len(err))])
-
-    def expire():
-        timed_out.set()
-        proc.kill()
-    reader, timer = threading.Thread(target=drain, daemon=True), threading.Timer(GIT_TIMEOUT_S, expire)
-    reader.start()
-    timer.start()
+                            stderr=subprocess.PIPE, env=_git_env(), start_new_session=True)
+    out, err, timed_out, exited = bytearray(), bytearray(), False, False
+    sel, pidfd = selectors.DefaultSelector(), None
     try:
-        out = bytearray()
-        while len(out) <= limit:
-            chunk = proc.stdout.read(min(65536, limit + 1 - len(out)))
-            if not chunk:
+        out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+        for fd in (out_fd, err_fd):
+            os.set_blocking(fd, False)
+            sel.register(fd, selectors.EVENT_READ)
+        pidfd = os.pidfd_open(proc.pid)
+        sel.register(pidfd, selectors.EVENT_READ)
+        open_pipes = {out_fd, err_fd}
+        while (open_pipes or not exited) and len(out) <= limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
                 break
-            out.extend(chunk)
-        if len(out) > limit:
-            proc.kill()
-        proc.stdout.close()
-        code = proc.wait()
-        reader.join(GIT_TIMEOUT_S)
+            for key, _ in sel.select(remaining):
+                fd = key.fd
+                if fd == pidfd:
+                    # git has exited (not yet reaped): end its descendants now, so one that inherited a pipe cannot
+                    # turn a finished read into a timeout; what is already in the pipes is still read to EOF.
+                    exited = True
+                    sel.unregister(pidfd)
+                    _kill_group(proc.pid)
+                    continue
+                try:
+                    chunk = _read_fd(fd, min(65536, limit + 1 - len(out)) if fd == out_fd else 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    open_pipes.discard(fd)
+                    sel.unregister(fd)
+                elif fd == out_fd:
+                    out.extend(chunk)
+                else:
+                    err.extend(chunk[:max(0, 200 - len(err))])
     finally:
-        timer.cancel()
-    if timed_out.is_set():
+        _kill_group(proc.pid)  # the unreaped leader still holds the group id
+        sel.close()
+        for f in (proc.stdout, proc.stderr):
+            f.close()
+        if pidfd is not None:
+            os.close(pidfd)
+        code = proc.wait()
+    if timed_out:
         raise _refuse(f"git {args[0]} did not finish within {GIT_TIMEOUT_S} s")
     if len(out) > limit:
         raise _refuse(f"git {args[0]} output exceeds {limit} bytes")
@@ -198,7 +234,9 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
             raise _refuse(f"{c['path']} does not match its declared size ({tree[c['path']][2]} bytes, declared {c['bytes']})")
     files = {}
     for c in record["source_closure"]:
-        data = _git(library, "cat-file", "blob", tree[c["path"]][1], limit=c["bytes"])
+        # The transport limit is the integer object-header size, already equal to the declaration: a schema-valid
+        # declaration written as 1064.0 is a JSON number, not a byte count to pass to a read (C214).
+        data = _git(library, "cat-file", "blob", tree[c["path"]][1], limit=tree[c["path"]][2])
         if len(data) != c["bytes"] or hashlib.sha256(data).hexdigest() != c["sha256"]:
             raise _refuse(f"{c['path']} does not match its declared size or sha256")
         files[c["path"]] = data

@@ -8,7 +8,10 @@ import copy
 import hashlib
 import json
 import os
+import signal
 import subprocess
+import threading
+import time
 from importlib import resources
 
 import pytest
@@ -474,9 +477,96 @@ def test_git_output_is_read_with_a_hard_cap(lib):
 def test_git_subprocess_has_a_time_bound(lib, monkeypatch):
     monkeypatch.setattr(library_import, "GIT", ["sh", "-c", "sleep 5", "git"])
     monkeypatch.setattr(library_import, "GIT_TIMEOUT_S", 0.3)
-    with pytest.raises(CustodiumError) as ei:
-        library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10)
-    assert "git cat-file did not finish within 0.3 s" in ei.value.message
+    box, elapsed = _within(WATCHDOG_S, lambda: library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10))
+    assert "git cat-file did not finish within 0.3 s" in box["error"].message
+    assert 0.3 <= elapsed < 0.3 + MARGIN_S, elapsed
+
+
+# C81/C214: the deadline is measured as elapsed return and owned cleanup, with a descendant that inherited the pipes.
+# MARGIN_S is scheduling slack on the shared, niced development host (the measured return is ~0.01 s over the
+# deadline); WATCHDOG_S is the external bound the reader must beat: the pre-C81 reader stayed blocked for the
+# descendant's full 30 s sleep.
+DEADLINE_S, MARGIN_S, WATCHDOG_S = 0.5, 1.5, 5.0
+
+
+def _within(seconds, fn):
+    """Run fn in a thread and fail if it has not returned after seconds: the watchdog is outside the reader."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the test
+            box["error"] = exc
+    t = threading.Thread(target=run, daemon=True)
+    start = time.monotonic()
+    t.start()
+    t.join(seconds)
+    elapsed = time.monotonic() - start
+    assert not t.is_alive(), f"watchdog: the reader was still blocked after {seconds} s"
+    return box, elapsed
+
+
+def _gone(pid, within=2.0):
+    """True once pid no longer exists or is a zombie (killed, awaiting its reaper)."""
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except (FileNotFoundError, ProcessLookupError):  # gone between open and read
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@pytest.mark.parametrize("script,outcome", [
+    # git still running, a descendant holds both pipes: refused at the deadline, both processes killed
+    ("sleep 30 & echo $! $$ > \"$PIDS\"; wait", "timeout"),
+    # git already exited with its output, a descendant still holds the pipes: the output is returned at once
+    ("sleep 30 & echo $! $$ > \"$PIDS\"; printf ok", "ok"),
+    # a descendant that left the session is outside the owned group: not killed, but it cannot delay the return
+    ("setsid sleep 30 & echo $! $$ > \"$PIDS\"; wait", "escaped"),
+])
+def test_deadline_holds_with_a_descendant_owning_the_pipes(lib, monkeypatch, tmp_path, script, outcome):
+    pids_file = tmp_path / "pids"
+    monkeypatch.setenv("PIDS", str(pids_file))
+    monkeypatch.setattr(library_import, "GIT", ["sh", "-c", script, "git"])
+    monkeypatch.setattr(library_import, "GIT_TIMEOUT_S", DEADLINE_S)
+    pids = []
+    try:
+        box, elapsed = _within(WATCHDOG_S, lambda: library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10))
+        pids = [int(p) for p in pids_file.read_text().split()]
+        child, leader = pids
+        assert _gone(leader)
+        if outcome == "ok":
+            assert box["value"] == b"ok" and elapsed < MARGIN_S, (box, elapsed)
+            assert _gone(child)
+        else:
+            assert f"did not finish within {DEADLINE_S} s" in box["error"].message
+            assert DEADLINE_S <= elapsed < DEADLINE_S + MARGIN_S, elapsed
+            assert _gone(child) is (outcome == "timeout")
+    finally:
+        for pid in pids or ([int(p) for p in pids_file.read_text().split()] if pids_file.exists() else []):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_integral_number_size_declaration_is_admitted(iso, lib):
+    """C214: bytes written as 1064.0 is schema-valid; the read limit is the integer object-header size, so the
+    package is admitted with its record bytes unchanged instead of failing inside the reader."""
+    record = _record(_files())
+    for c in record["source_closure"]:
+        c["bytes"] = float(c["bytes"])
+    raw = (json.dumps(record, indent=2) + "\n").encode()
+    assert b'"bytes": 1064.0' in raw
+    commit = lib.write(raw_record=raw)
+    out = import_package(iso, str(lib.root), commit, PKG, OWNER)
+    assert out["changed"] is True and out["contract_digest"] == PROJECTED_CONTRACT and out["code_digest"] == CODE_DIGEST
+    assert out["manifest_sha256"] == hashlib.sha256(raw).hexdigest()
 
 
 def test_bounded_import_keeps_the_valid_package_and_its_repeat(iso, lib, monkeypatch):
@@ -504,24 +594,21 @@ def test_git_output_beyond_the_cap_is_never_read(lib, monkeypatch):
     big = lib.root / "big.bin"
     big.write_bytes(b"y" * 4_000_000)
     oid = _git(lib.root, "hash-object", "-w", str(big))
-    seen = []
-    real = subprocess.Popen
+    seen, fds = [], []
+    real_popen, real_read = subprocess.Popen, library_import._read_fd
 
     def popen(argv, *a, **k):
-        proc = real(argv, *a, **k)
-        raw = proc.stdout
-
-        class Counting:
-            def read(self, n=-1):
-                chunk = raw.read(n)
-                seen.append(len(chunk))
-                return chunk
-
-            def close(self):
-                raw.close()
-        proc.stdout = Counting()
+        proc = real_popen(argv, *a, **k)
+        fds.append(proc.stdout.fileno())
         return proc
+
+    def counting(fd, n):
+        chunk = real_read(fd, n)
+        if fd in fds:
+            seen.append(len(chunk))
+        return chunk
     monkeypatch.setattr(library_import.subprocess, "Popen", popen)
+    monkeypatch.setattr(library_import, "_read_fd", counting)
     with pytest.raises(CustodiumError):
         library_import._git(str(lib.root), "cat-file", "blob", oid, limit=1000)
     assert sum(seen) == 1001
