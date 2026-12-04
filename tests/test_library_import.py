@@ -619,3 +619,113 @@ def test_git_stderr_is_kept_bounded(lib, monkeypatch):
     with pytest.raises(CustodiumError) as ei:
         library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10)
     assert "git cat-file failed: " in ei.value.message and ei.value.message.count("e" * 10) and len(ei.value.message) < 300
+
+
+# ---------------------------------------------------------------- C83/C216/C199/C84: closed input at import admission
+def _input_variant(schema):
+    files = _files()
+    if schema is not None:
+        files["input.schema.json"] = (json.dumps(schema, indent=2) + "\n").encode()
+    return files, _record(files)
+
+
+def _seeded_input():
+    return json.loads(_files()["input.schema.json"])
+
+
+def _without_closure():
+    s = _seeded_input()
+    del s["additionalProperties"]
+    return s
+
+
+@pytest.mark.parametrize("schema", [
+    True, False,                                         # boolean input schema
+    "omitted",                                           # object, additionalProperties omitted
+    {"additionalProperties": True},                      # object, explicitly open
+    {"additionalProperties": {}},                        # object, open through an empty subschema
+    {"type": ["object"], "additionalProperties": False},  # closed, but type is not exactly "object"
+], ids=["true", "false", "omitted", "explicit-true", "empty-subschema", "type-list"])
+def test_library_input_must_be_a_closed_object(iso, lib, schema):
+    """The library contract (validate.py: dict, type object, additionalProperties exactly false) holds at the import
+    boundary before any catalog mutation; the shared core check for interfaces and operations is not tightened."""
+    if schema == "omitted":
+        schema = _without_closure()
+    elif isinstance(schema, dict):
+        schema = {**_seeded_input(), **schema}
+    files, record = _input_variant(schema)
+    refused(iso, lib, lib.write(record=record, files=files), "input_schema must be a closed object")
+
+
+def test_closed_input_control_keeps_exact_bytes_and_contract(iso, lib):
+    files, record = _input_variant(None)
+    commit = lib.write(record=record, files=files)
+    out = import_package(iso, str(lib.root), commit, PKG, OWNER)
+    assert out["changed"] is True and out["contract_digest"] == PROJECTED_CONTRACT
+    assert _git(lib.root, "show", f"{commit}:{PKG}/input.schema.json").encode() == files["input.schema.json"].rstrip(b"\n")
+
+
+@pytest.mark.parametrize("schema", [True, False], ids=["true", "false"])
+def test_boolean_output_schema_keeps_its_existing_policy(iso, lib, schema):
+    """Control pinned on 03bd95db before the change: a boolean output schema is admitted. The closed-input rule does
+    not reach output schemas, so this stays as it was."""
+    files = _files()
+    files["output.schema.json"] = (json.dumps(schema) + "\n").encode()
+    out = import_package(iso, str(lib.root), lib.write(record=_record(files), files=files), PKG, OWNER)
+    assert out["changed"] is True and out["contract_digest"] != PROJECTED_CONTRACT
+
+
+# ---------------------------------------------------------------- C216/C84: setup after spawn is under cleanup
+def test_setup_failure_after_spawn_kills_and_reaps_the_group(lib, monkeypatch):
+    """A failure between Popen and the read loop (selector construction here) keeps the original error, kills the
+    group, closes both pipes and reaps the leader within the bound."""
+    monkeypatch.setattr(library_import, "GIT", ["sh", "-c", "sleep 30", "git"])
+    procs, real_popen = [], subprocess.Popen
+
+    def popen(argv, *a, **k):
+        procs.append(real_popen(argv, *a, **k))
+        return procs[-1]
+
+    def broken_selector():
+        raise OSError("injected selector failure")
+    monkeypatch.setattr(library_import.subprocess, "Popen", popen)
+    monkeypatch.setattr(library_import.selectors, "DefaultSelector", broken_selector)
+    try:
+        box, elapsed = _within(WATCHDOG_S, lambda: library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10))
+        (proc,) = procs
+        assert isinstance(box.get("error"), OSError) and "injected selector failure" in str(box["error"]), box
+        assert proc.stdout.closed and proc.stderr.closed
+        assert proc.returncode is not None and _gone(proc.pid)
+        assert elapsed < MARGIN_S, elapsed
+    finally:
+        for p in procs:
+            if p.returncode is None:
+                p.kill()
+                p.wait()
+
+
+# ---------------------------------------------------------------- C540: completion observed after the deadline
+def test_completion_observed_after_the_deadline_is_refused(lib, monkeypatch):
+    """Strict contract: a ready batch returned at or after the deadline is not accepted, even when it completes the
+    read. The first select is delayed inside the deadline (the output and exit are then pending), every later one
+    past it, so the batch that would finish the read is observed late."""
+    monkeypatch.setattr(library_import, "GIT", ["sh", "-c", "printf ok", "git"])
+    monkeypatch.setattr(library_import, "GIT_TIMEOUT_S", DEADLINE_S)
+    real = library_import.selectors.DefaultSelector
+    calls = []
+
+    class LateSelector:
+        def __init__(self):
+            self.inner = real()
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def select(self, timeout=None):
+            calls.append(timeout)
+            time.sleep(0.2 if len(calls) == 1 else DEADLINE_S)
+            return self.inner.select(0)
+    monkeypatch.setattr(library_import.selectors, "DefaultSelector", LateSelector)
+    box, elapsed = _within(WATCHDOG_S, lambda: library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10))
+    assert len(calls) >= 2, calls
+    assert "value" not in box and f"did not finish within {DEADLINE_S} s" in box["error"].message, box

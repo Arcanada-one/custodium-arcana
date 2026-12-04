@@ -91,8 +91,9 @@ def _git(library: str, *args: str, limit: int) -> bytes:
     proc = subprocess.Popen([*GIT, "-C", library, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=_git_env(), start_new_session=True)
     out, err, timed_out, exited = bytearray(), bytearray(), False, False
-    sel, pidfd = selectors.DefaultSelector(), None
-    try:
+    sel, pidfd = None, None
+    try:  # everything after the spawn, setup included, runs under the cleanup below (C216/C84)
+        sel = selectors.DefaultSelector()
         out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
         for fd in (out_fd, err_fd):
             os.set_blocking(fd, False)
@@ -105,7 +106,12 @@ def _git(library: str, *args: str, limit: int) -> bytes:
             if remaining <= 0:
                 timed_out = True
                 break
-            for key, _ in sel.select(remaining):
+            ready = sel.select(remaining)
+            if time.monotonic() >= deadline:
+                # a batch observed at or after the deadline is not accepted, even if it would finish the read (C540)
+                timed_out = True
+                break
+            for key, _ in ready:
                 fd = key.fd
                 if fd == pidfd:
                     # git has exited (not yet reaped): end its descendants now, so one that inherited a pipe cannot
@@ -127,7 +133,8 @@ def _git(library: str, *args: str, limit: int) -> bytes:
                     err.extend(chunk[:max(0, 200 - len(err))])
     finally:
         _kill_group(proc.pid)  # the unreaped leader still holds the group id
-        sel.close()
+        if sel is not None:
+            sel.close()
         for f in (proc.stdout, proc.stderr):
             f.close()
         if pidfd is not None:
@@ -248,6 +255,12 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
             raise _refuse(f"{key} must be an application/schema+json closure member")
 
     parsed = {record[key]: _strict(record[key], files[record[key]]) for key in ("input_schema", "output_schema")}
+    # The library contract (tools/validate.py) admits only a closed input object. It is enforced here, at the import
+    # boundary, before any catalog write; the shared core check used by interfaces and operations is unchanged and
+    # output schemas keep their existing policy (C83/C216/C199/C84).
+    entry = parsed[record["input_schema"]]
+    if not (isinstance(entry, dict) and entry.get("type") == "object" and entry.get("additionalProperties") is False):
+        raise _refuse("input_schema must be a closed object: type object and additionalProperties false")
 
     kinds = sorted({d["kind"] for d in record["dependencies"]} - SUPPORTED_DEPENDENCY_KINDS)
     if kinds:

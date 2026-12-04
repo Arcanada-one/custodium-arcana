@@ -105,7 +105,12 @@ class Catalog:
         class _Tx:
             def __enter__(self_inner):
                 catalog._lock.acquire()
-                catalog.db.execute("BEGIN IMMEDIATE")
+                try:
+                    catalog.db.execute("BEGIN IMMEDIATE")
+                except BaseException:
+                    # __exit__ never runs when entry fails: release here and keep the original error (C217)
+                    catalog._lock.release()
+                    raise
                 return catalog.db
 
             def __exit__(self_inner, exc_type, exc, tb):
