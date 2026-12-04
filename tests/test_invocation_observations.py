@@ -347,3 +347,21 @@ def test_summary_says_when_it_did_not_see_every_fact(tmp_path, capsys):
         (2, True, 2), (3, False, 3), (3, False, 3)]
     assert cli.main(["observations", "--catalog", c.path, "--limit", "2"]) == 0
     assert len(capsys.readouterr().out.splitlines()) == 2
+
+
+@pytest.mark.parametrize("flag", ["--limit", "--since"])
+def test_negative_bounds_are_refused_before_the_reader(tmp_path, capsys, flag):
+    """C219: --limit -1 read LIMIT 0 and called an empty catalog truncated."""
+    from custodium import cli
+    from custodium.catalog import Catalog
+    c = Catalog(tmp_path / "c.db")
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["observations", "--catalog", c.path, "--summary", flag, "-1"])
+    assert stop.value.code == 2 and "must be 0 or more" in capsys.readouterr().err
+    import json
+    assert cli.main(["observations", "--catalog", c.path, "--summary", "--limit", "0"]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert (empty["count"], empty["truncated"]) == (0, False)
+    c.ledger_create({**_inv(), "invocation_id": "one"})
+    assert cli.main(["observations", "--catalog", c.path, "--summary", "--limit", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["truncated"] is True

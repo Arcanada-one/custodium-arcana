@@ -25,6 +25,14 @@ def _gateway(args) -> Gateway:
     return Gateway(catalog, policy, secrets, adapters)
 
 
+def _non_negative(text: str) -> int:
+    """A negative --limit read nothing and then reported an empty catalog as truncated (C219)."""
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more: {text}")
+    return n
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="custodium")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -52,8 +60,8 @@ def main(argv: list[str] | None = None) -> int:
     ob = sub.add_parser("observations", help="print value-free invocation observations after a sequence number; "
                         "opens the catalog read-only, so it is safe beside a serving process")
     ob.add_argument("--catalog", required=True)
-    ob.add_argument("--since", type=int, default=0)
-    ob.add_argument("--limit", type=int, default=500)
+    ob.add_argument("--since", type=_non_negative, default=0)
+    ob.add_argument("--limit", type=_non_negative, default=500)
     ob.add_argument("--summary", action="store_true", help="one JSON object of counts instead of the facts")
 
     srv = sub.add_parser("serve", help="serve MCP over streamable HTTP")
