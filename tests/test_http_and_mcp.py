@@ -88,6 +88,7 @@ def test_http_adapter_serves_the_same_program_and_keeps_the_secret_out(gateway, 
                              "complete": False, "continuation": "4"}
     assert [s["query"] for s in SEEN] == [{"state": "open", "limit": "3"}, {"state": "open", "limit": "1", "cursor": "3"}]
     assert all(s["auth"] == "synthetic-secret-value" for s in SEEN)
+    assert [s["path"] for s in SEEN] == ["/v1/items", "/v1/items"]  # C208: the exact route, not any path
     assert "synthetic-secret-value" not in json.dumps(out)
     stored = catalog.ledger_get(out["invocation_id"])
     assert "synthetic-secret-value" not in json.dumps(stored)
@@ -232,3 +233,93 @@ def test_invoke_refuses_a_stored_bad_base_before_resolving_a_secret(base):
         HttpReadAdapter(client).invoke(op, {}, CallContext(ALICE, "inv", "key", Secrets()))
     assert "base_url" in ei.value.message
     assert resolved == [] and sent == []
+
+
+def _probe(base, path, args=None):
+    """Invoke the HTTP adapter against a recording transport; return (outcome, raw paths sent, secrets resolved)."""
+    sent, resolved = [], []
+
+    class Secrets:
+        def resolve(self, ref):
+            resolved.append(ref)
+            return "synthetic-secret-value"
+
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: sent.append(r.url) or httpx.Response(200, json={"data": {"items": [], "next_cursor": None}})))
+    op = http_card(base)["operations"][0]
+    op["exec"]["adapter"]["config"]["path"] = path
+    try:
+        HttpReadAdapter(client).invoke(op, args or {}, CallContext(ALICE, "inv", "key", Secrets()))
+        outcome = "ok"
+    except CustodiumError as e:
+        outcome = e.message
+    return outcome, [(u.host, u.raw_path.split(b"?")[0]) for u in sent], resolved
+
+
+BAD_PATHS = ["v1/items", ".evil.test/x", "@evil.test/x", "/v1/items?x=1", "/v1/items#f", "/v1/../admin",
+             "/v1/./items", "/v1/%2e%2e/admin", "/v1\\items", "/v1/items x", "//evil.test/x"]
+
+
+@pytest.mark.parametrize("path", BAD_PATHS)
+def test_registration_refuses_a_path_template_that_is_not_a_plain_route(catalog, path):
+    """C61/C207/C71: query belongs in the declared mapping; the template is a slash-led route of plain segments."""
+    card = http_card("https://example.test/api")
+    card["operations"][0]["exec"]["adapter"]["config"]["path"] = path
+    with pytest.raises(CustodiumError) as ei:
+        catalog.register_project(card)
+    assert ei.value.code == "INVALID_REQUEST" and "path" in ei.value.message
+
+
+@pytest.mark.parametrize("path", BAD_PATHS)
+def test_invoke_refuses_a_stored_bad_path_before_resolving_a_secret(path):
+    outcome, sent, resolved = _probe("https://example.test/api", path)
+    assert "path" in outcome and sent == [] and resolved == []
+
+
+@pytest.mark.parametrize("value", ["..", ".", "%2e%2e"])
+def test_an_argument_cannot_become_a_dot_segment(value):
+    outcome, sent, resolved = _probe("https://example.test/api", "/v1/items/{project_id}", {"project_id": value})
+    if value == "%2e%2e":  # quoted to %252e%252e: an ordinary segment, kept inside the route
+        assert outcome == "ok" and sent == [("example.test", b"/api/v1/items/%252e%252e")]
+    else:
+        assert "argument project_id" in outcome and sent == [] and resolved == []
+
+
+def test_a_non_root_base_dispatches_the_exact_contained_route():
+    """C208 positive oracle: admitted non-root base, a slash inside an argument stays one segment."""
+    outcome, sent, resolved = _probe("https://example.test/api/", "/v1/items/{project_id}", {"project_id": "a/b"})
+    assert outcome == "ok" and sent == [("example.test", b"/api/v1/items/a%2Fb")] and resolved == ["demo-http-key"]
+    outcome, sent, _ = _probe("https://example.test", "", {})
+    assert outcome == "ok" and sent == [("example.test", b"/")]
+
+
+def test_the_composed_target_check_refuses_an_encoded_dot_segment_on_its_own():
+    """Layered control: even a raw '%2e%2e' that reached composition (e.g. from a legacy row) is refused there."""
+    from custodium.adapters import contained_target
+    for path in ("/v1/%2e%2e/admin", "/v1/%2E", "/../apix"):
+        with pytest.raises(CustodiumError):
+            contained_target("https://example.test/api", path, "UPSTREAM_ERROR")
+    assert contained_target("https://example.test/api", "/v1/%252e%252e", "E").raw_path == b"/api/v1/%252e%252e"
+
+
+@pytest.mark.parametrize("path,layer", [
+    (".evil.test/x", "origin: a missing slash moves the host"),
+    ("@evil.test/x", "origin: userinfo moves the host"),
+    ("x", "prefix: /apix shares the raw prefix of /api but not its segment"),
+    ("/v1/items x", "rewrite: the client would percent-encode the space"),
+    ("/v1/items?x=1", "query in the composed URL"),
+])
+def test_each_layer_of_the_composed_target_check_refuses_on_its_own(path, layer):
+    """C207/C71 controls against contained_target directly, so each layer is exercised even behind the template check."""
+    from custodium.adapters import contained_target
+    with pytest.raises(CustodiumError) as ei:
+        contained_target("https://example.test/api", path, "UPSTREAM_ERROR")
+    assert "leaves the registered route" in ei.value.message, layer
+
+
+def test_a_root_base_refuses_a_host_change_that_keeps_a_valid_looking_path():
+    """Only the origin layer can catch this: base path is empty, the composed path is a plain /x."""
+    from custodium.adapters import contained_target
+    with pytest.raises(CustodiumError):
+        contained_target("https://example.test", ".evil.test/x", "UPSTREAM_ERROR")
+    assert contained_target("https://example.test", "/x", "E").host == "example.test"

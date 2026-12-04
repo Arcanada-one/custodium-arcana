@@ -18,10 +18,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -30,6 +31,36 @@ from .ports import Actor, CallContext
 
 
 MAX_IDENTITY = 256
+
+PATH_TEMPLATE = re.compile(r"(/([A-Za-z0-9_~!$&'()*+,;=:@.-]|\{[A-Za-z_][A-Za-z0-9_]*\})*)*")
+
+
+def check_path_template(path: object, where: str, code: str = INVALID_REQUEST) -> str:
+    """A registered path is empty or a slash-led route of plain segments (C61, C207, C71).
+
+    Refused: a missing leading slash (it can change the host), an empty segment, '?', '#', '%', '\\', whitespace or any
+    other character outside the plain set, and a '.' or '..' segment. Query parameters belong in the declared mapping."""
+    if not isinstance(path, str) or not PATH_TEMPLATE.fullmatch(path) or "//" in path \
+            or any(seg in (".", "..") for seg in path.split("/")):
+        raise CustodiumError(code, f"{where}: path must be empty or a slash-led route of plain segments "
+                                   "(no '.', '..', empty segment, query, fragment or escape)")
+    return path
+
+
+def contained_target(base: str, path: str, code: str) -> httpx.URL:
+    """The URL that will be dispatched, checked before any secret is resolved: same origin as the base, the base's path
+    segments as a whole-segment prefix, no dot segment, no query or fragment, and no rewrite by URL normalization."""
+    want = base + path
+    url = httpx.URL(want)
+    b = httpx.URL(base)
+    base_segs = [x for x in b.raw_path.split(b"/") if x]
+    segs = url.raw_path.split(b"/")[1:]
+    if (url.scheme, url.host, url.port) != (b.scheme, b.host, b.port) or url.query or url.fragment \
+            or any(unquote(x.decode()) in (".", "..") for x in segs) or segs[:len(base_segs)] != base_segs \
+            or url.raw_path != (urlsplit(want).path or "/").encode():
+        raise CustodiumError(code, "the composed request path leaves the registered route")
+    return url
+
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
@@ -189,13 +220,17 @@ class HttpReadAdapter:
             raise CustodiumError(UPSTREAM_ERROR, "the HTTP adapter performs reads only")
         cfg = ex["adapter"]["config"]
         base = check_base_url(cfg.get("base_url"), "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
-        path = cfg.get("path", "")
+        path = check_path_template(cfg.get("path", ""), "registered operation", UPSTREAM_ERROR)
         for name in list(args):
             token = "{" + name + "}"
             if token in path:
-                path = path.replace(token, quote(str(args[name]), safe=""))
+                value = quote(str(args[name]), safe="")
+                if value in (".", "..", ""):
+                    raise CustodiumError(UPSTREAM_ERROR, f"argument {name} cannot fill a path segment")
+                path = path.replace(token, value)
         if "{" in path:
             raise CustodiumError(UPSTREAM_ERROR, "a path parameter has no argument")
+        target = contained_target(base, path, UPSTREAM_ERROR)  # before any secret is resolved
         params = {}
         for qname, arg in (cfg.get("query") or {}).items():
             if arg in args and args[arg] is not None:
@@ -214,7 +249,7 @@ class HttpReadAdapter:
         try:
             # never follow a redirect, whatever client was injected: the registered URL is the only target the
             # binding's credential is meant for
-            resp = self._client.get(base + path, params=params, headers=headers, timeout=cfg.get("timeout_s", 10),
+            resp = self._client.get(target, params=params, headers=headers, timeout=cfg.get("timeout_s", 10),
                                     follow_redirects=False)
         except httpx.HTTPError as exc:
             raise CustodiumError(UPSTREAM_ERROR, f"upstream request failed: {type(exc).__name__}") from None
