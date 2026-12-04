@@ -92,16 +92,22 @@ def check_fixed_query(cfg: dict, where: str, code: str = INVALID_REQUEST) -> dic
     The caller supplies none of them and cannot drop or change one: a name that is also an argument slot in
     "query" is refused, so nothing a caller sends can reach that name. Names and values are short non-empty
     strings, sent as written. Called at registration and again before any secret is resolved."""
-    fixed = cfg.get("fixed_query")
-    if fixed is None:
+    if "fixed_query" not in cfg:
         return {}
+    fixed = cfg["fixed_query"]   # a key that is present but null is refused: the card expected a flag
     slots = cfg.get("query") or {}
     ok = (isinstance(fixed, dict) and 0 < len(fixed) <= MAX_FIXED_QUERY and isinstance(slots, dict)
           and all(isinstance(k, str) and isinstance(v, str) and 0 < len(k) <= 64 and 0 < len(v) <= 64
-                  and k not in slots for k, v in fixed.items()))
+                  for k, v in fixed.items()))
+    if ok:
+        # names are compared without case: whether a target reads Peek as peek is the target's property, so two
+        # names that differ only by case are treated as one name
+        folded = [k.casefold() for k in fixed]
+        ok = len(set(folded)) == len(folded) and not set(folded) & {str(s).casefold() for s in slots}
     if not ok:
         raise CustodiumError(code, f"{where}: fixed_query must map 1-{MAX_FIXED_QUERY} names to non-empty strings "
-                                   "of at most 64 characters, and no name may also be an argument slot in query")
+                                   "of at most 64 characters; no name may also be an argument slot in query, and "
+                                   "names that differ only by case count as the same name")
     return dict(fixed)
 
 

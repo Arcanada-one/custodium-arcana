@@ -18,6 +18,7 @@
 #   CUSTODIUM_FIXTURE_ROOT  base directory for releases and receipts   (default: $HOME/custodium-fixture)
 #   CUSTODIUM_FIXTURE_UNIT  systemd user unit name                     (default: custodium-fixture)
 #   CUSTODIUM_FIXTURE_PORT  loopback port                              (default: 8795)
+#   CUSTODIUM_FIXTURE_EXTENSION optional host extension directory      (default: $HOME/.config/custodium-fixture/extension)
 #   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
 #   CUSTODIUM_FIXTURE_RECEIPT_FAULT test only: any value makes the final receipt publication fail
 #   CUSTODIUM_FIXTURE_POINTER_FAULT test only: "previous" or "current" makes publishing that pointer fail
@@ -39,9 +40,25 @@
 # publication manifest. That proves the retained artifact, not the integrity of the installed environment; the restored
 # release is checked again after activation. An unqualified fallback is not activated.
 #
-# The instance binds only to 127.0.0.1, registers only the bundled synthetic fixtures in a fresh catalog, has no
-# secrets map, and its single synthetic token may read the two fixture projects and nothing else (default deny).
-# The token is generated on the host into a 0600 file and is never printed.
+# The instance binds only to 127.0.0.1, registers the bundled synthetic fixtures in a fresh catalog, and its synthetic
+# reader token may read the two fixture projects and nothing else (default deny). Tokens are generated on the host
+# into owner-only files and are never printed.
+#
+# Host extension (optional, CUSTODIUM_FIXTURE_EXTENSION): a directory of this account holding extension.json and
+# tree/{interfaces,projects}/*.json. When it is present, owned by this account, not writable by others and well
+# formed, a NEW release copies it, registers its tree after the fixtures, issues one more local token per declared
+# actor (read on the declared projects only, no program), writes the declared secrets map and lets the unit read the
+# declared environment file. This script never reads a value from that file. Whether a release has the extension is
+# fixed when the release is built, so a fallback release starts the way it was built. The extension's declared
+# checks run after the delivery checks passed; they are reported in their own receipt block (positions, verdicts and
+# integers only; names stay in an owner-only file next to the receipts) and never decide activation or recovery.
+# A refused or unregistrable extension is dropped whole and recorded; it never fails a delivery.
+#
+#   extension.json: {"schema": "custodium-fixture-extension/1", "environment_file": "/abs/path" | null,
+#                    "secrets_map": {"<secret ref>": "<ENV_NAME>"},
+#                    "actors": {"<actor id>": {"projects": {"<project id>": ["read"]}}},
+#                    "checks": [{"actor": "...", "project_id": "...", "operation_id": "...", "repeat": 1,
+#                                "expect": {"equals": <value>} | {"integer_min": 0}}]}
 set -euo pipefail
 umask 077
 
@@ -49,6 +66,7 @@ ROOT=${CUSTODIUM_FIXTURE_ROOT:-$HOME/custodium-fixture}
 UNIT=${CUSTODIUM_FIXTURE_UNIT:-custodium-fixture}
 PORT=${CUSTODIUM_FIXTURE_PORT:-8795}
 HERE=$(cd "$(dirname "$0")" && pwd)
+EXT=${CUSTODIUM_FIXTURE_EXTENSION:-$HOME/.config/custodium-fixture/extension}
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 UNIT_FILE=$HOME/.config/systemd/user/$UNIT.service
 URL=http://127.0.0.1:$PORT
@@ -75,6 +93,13 @@ current_rev() { [ -L "$ROOT/current" ] && basename "$(readlink "$ROOT/current")"
 
 write_unit() {  # <release dir> <revision>
   # Called inside an if/&& list, where set -e is off: every consequential step must return its failure itself.
+  local mapflag="" envline="" envf
+  if [ -f "$1/config/secrets-map.json" ] && [ -f "$1/config/extension/extension.json" ]; then
+    mapflag=" --secrets-map $1/config/secrets-map.json"
+    envf=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("environment_file") or "")' "$1/config/extension/extension.json" 2>/dev/null || true)
+    # "-": a missing file does not stop the unit; the extension's operations then answer UNAVAILABLE
+    [ -n "$envf" ] && envline="EnvironmentFile=-$envf"
+  fi
   mkdir -p "$(dirname "$UNIT_FILE")" || { log "unit directory not writable"; return 1; }
   cat > "$UNIT_FILE" <<EOF || { log "unit file write failed"; return 1; }
 [Unit]
@@ -82,8 +107,9 @@ Description=Custodium read-only fixture instance
 
 [Service]
 Environment=CUSTODIUM_REVISION=$2
+$envline
 WorkingDirectory=$1/data
-ExecStart=$1/venv/bin/custodium serve --catalog $1/data/catalog.db --policy $1/config/policy.json --tokens $1/config/tokens.json --fixtures --host 127.0.0.1 --port $PORT
+ExecStart=$1/venv/bin/custodium serve --catalog $1/data/catalog.db --policy $1/config/policy.json --tokens $1/config/tokens.json$mapflag --fixtures --host 127.0.0.1 --port $PORT
 NoNewPrivileges=yes
 UMask=0077
 Restart=on-failure
@@ -129,6 +155,13 @@ check() {  # <release dir> <revision> <receipt out>; exit 0 only when every chec
   "$rel/venv/bin/python" -I "$smoke" "$rel/config/token" "$URL" "$rev" "$out" || return 1
   # the smoke talked to whatever held the port; it counts only if the unit still owned it afterwards
   bound_revision "$rev" || { log "unit $UNIT no longer owns port $PORT after the checks of $rev"; return 1; }
+  # host extension checks: after the verdict above, in their own files, and never part of it
+  rm -f "$out.ext"
+  if [ -f "$rel/config/extension/extension.json" ] && grep -q -- '--extension' "$smoke" 2>/dev/null; then
+    "$rel/venv/bin/python" -I "$smoke" --extension "$rel/config" "$URL" "$out.ext" "$ROOT/receipts/$rev.extension.json" \
+      || { rm -f "$out.ext"; log "host extension checks could not run; the delivery verdict is not affected"; }
+  fi
+  return 0
 }
 
 source_query() {  # <source> ancestor <old> <new> | tree <rev>; prints the answer, nonzero when unknown
@@ -184,10 +217,21 @@ publish_receipt() {  # <smoke receipt> <release dir> <tree> <final receipt>; ato
   # the release's own CLI. A release without that command, or an unreadable catalog, is recorded as not readable;
   # it never fails a delivery.
   obs=$("$2/venv/bin/custodium" observations --catalog "$2/data/catalog.db" --summary 2>/dev/null) || obs='{"readable": false}'
-  python3 -I - "$1" "$2/artifact/SHA256SUMS" "$3" "$obs" > "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
+  python3 -I - "$1" "$2/artifact/SHA256SUMS" "$3" "$obs" "$2/config/extension.state" > "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 smoke, sums, tree = sys.argv[1:4]
 r = json.load(open(smoke))
+# the host extension block: what the release was built with, and its own checks when they ran. Not part of "ok".
+try:
+    ext = json.load(open(sys.argv[5]))
+except (OSError, ValueError):
+    ext = {"present": False, "admitted": False}
+if ext.get("admitted"):
+    try:
+        ext["checks"] = json.load(open(smoke + ".ext"))
+    except (OSError, ValueError):
+        ext["checks"] = {"ran": False}
+r["host_extension"] = ext
 digest, name = open(sums).read().split()[:2]
 r["artifact"] = {"file": name, "sha256": digest}
 r["source_tree"] = tree or None
@@ -257,19 +301,100 @@ deliver() {
     (cd "$rel/artifact" && sha256sum -- *.whl > SHA256SUMS)
     python3 -m venv "$rel/venv"
     "$rel/venv/bin/pip" install -q --disable-pip-version-check "$rel/artifact/"*.whl
-    "$rel/venv/bin/python" -I - "$rel/config" <<'PY'
-import hashlib, json, os, secrets, sys
-cfg = sys.argv[1]
-tok = secrets.token_urlsafe(32)
-with open(os.path.join(cfg, "token"), "w") as f:
-    f.write(tok)
-json.dump({"tokens": {hashlib.sha256(tok.encode()).hexdigest(): {"actor_id": "reader", "namespace": "fixture", "expires_at": None}}},
-          open(os.path.join(cfg, "tokens.json"), "w"))
-json.dump({"actors": {"fixture/reader": {"projects": {"demo-work": ["read"], "demo-notes": ["read"]}, "programs": ["*"]}}},
-          open(os.path.join(cfg, "policy.json"), "w"))
+    "$rel/venv/bin/python" -I - "$rel/config" "$EXT" <<'PY'
+import hashlib, json, os, re, secrets, shutil, stat, sys
+cfg, ext = sys.argv[1:3]
+tokens, actors = {}, {"fixture/reader": {"projects": {"demo-work": ["read"], "demo-notes": ["read"]}, "programs": ["*"]}}
+def issue(actor, file):
+    tok = secrets.token_urlsafe(32)
+    with open(os.path.join(cfg, file), "w") as f:
+        f.write(tok)
+    tokens[hashlib.sha256(tok.encode()).hexdigest()] = {"actor_id": actor, "namespace": "fixture", "expires_at": None}
+issue("reader", "token")
+
+class Refused(Exception):
+    """A fixed reason. Only these texts reach the log; any other failure is reported by its type."""
+
+def admit(ext):
+    """Copy a trusted, well-formed host extension into the release; return its digest. Raises Refused."""
+    files = []
+    for base, dirs, names in os.walk(ext):
+        for p in [base] + [os.path.join(base, n) for n in names]:
+            st = os.lstat(p)
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                raise Refused("ownership or mode")
+        files += [os.path.join(base, n) for n in names]
+    rel = sorted(os.path.relpath(p, ext) for p in files)
+    if "extension.json" not in rel or not all(r == "extension.json" or re.fullmatch(r"tree/(interfaces|projects)/[A-Za-z0-9_.-]+\.json", r) for r in rel):
+        raise Refused("unexpected files")
+    doc = json.load(open(os.path.join(ext, "extension.json")))
+    ident = re.compile(r"[a-z][a-z0-9-]{0,62}")
+    extra, smap, env = doc.get("actors") or {}, doc.get("secrets_map") or {}, doc.get("environment_file")
+    ok = (doc.get("schema") == "custodium-fixture-extension/1" and isinstance(extra, dict) and isinstance(smap, dict)
+          and all(ident.fullmatch(a) and a != "reader" and isinstance(g, dict) and set(g) == {"projects"}
+                  and isinstance(g["projects"], dict) and g["projects"]
+                  and all(ident.fullmatch(p) and p not in ("demo-work", "demo-notes") and v == ["read"] for p, v in g["projects"].items())
+                  for a, g in extra.items())
+          and all(isinstance(k, str) and 0 < len(k) <= 128 and isinstance(v, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", v)
+                  for k, v in smap.items())
+          and (env is None or (isinstance(env, str) and re.fullmatch(r"/[A-Za-z0-9_./-]{1,200}", env) and ".." not in env))
+          and isinstance(doc.get("checks") or [], list)
+          and all(isinstance(c, dict) and c.get("actor") in extra and ident.fullmatch(str(c.get("project_id")))
+                  and isinstance(c.get("operation_id"), str) for c in doc.get("checks") or []))
+    if not ok:
+        raise Refused("extension.json shape")
+    h = hashlib.sha256()
+    for r in rel:
+        data = open(os.path.join(ext, r), "rb").read()
+        h.update(r.encode() + b"\0" + hashlib.sha256(data).digest())
+        dst = os.path.join(cfg, "extension", r)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(data)
+    # the release as it is without the extension, kept until the tree has registered
+    json.dump({"tokens": dict(tokens)}, open(os.path.join(cfg, "tokens.base.json"), "w"))
+    json.dump({"actors": dict(actors)}, open(os.path.join(cfg, "policy.base.json"), "w"))
+    for a, g in sorted(extra.items()):   # one local token per declared actor: read on its own projects, no program
+        issue(a, "token." + a)
+        actors["fixture/" + a] = {"projects": g["projects"], "programs": []}
+    json.dump(smap, open(os.path.join(cfg, "secrets-map.json"), "w"))
+    return h.hexdigest(), len(extra), len(doc.get("checks") or [])
+
+state = {"present": os.path.isdir(ext), "admitted": False}
+if state["present"]:
+    try:
+        digest, n_actors, n_checks = admit(ext)
+        state.update(admitted=True, sha256=digest, actors=n_actors, declared_checks=n_checks)
+    except Exception as exc:  # noqa: BLE001 - an extension never fails a delivery
+        shutil.rmtree(os.path.join(cfg, "extension"), ignore_errors=True)
+        for stale in [n for n in os.listdir(cfg) if n.startswith("token.") or n in ("secrets-map.json", "tokens.base.json", "policy.base.json")]:
+            os.unlink(os.path.join(cfg, stale))
+        tokens = {h: t for h, t in tokens.items() if t["actor_id"] == "reader"}
+        actors = {"fixture/reader": actors["fixture/reader"]}
+        state["refused"] = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+        print("host extension refused: " + state["refused"], file=sys.stderr)
+json.dump(state, open(os.path.join(cfg, "extension.state"), "w"))
+json.dump({"tokens": tokens}, open(os.path.join(cfg, "tokens.json"), "w"))
+json.dump({"actors": actors}, open(os.path.join(cfg, "policy.json"), "w"))
 PY
-    chmod 0400 "$rel/config/"*
     "$rel/venv/bin/custodium" register --catalog "$rel/data/catalog.db" --fixtures > "$rel/data/register.json"
+    if [ -d "$rel/config/extension/tree" ]; then
+      if "$rel/venv/bin/custodium" register --catalog "$rel/data/catalog.db" "$rel/config/extension/tree" > "$rel/data/register-extension.json" 2>/dev/null; then
+        log "host extension: admitted and registered"
+        rm -f "$rel/config/tokens.base.json" "$rel/config/policy.base.json"
+      else
+        # a tree that does not register is dropped whole: its actors, tokens, secrets map, environment file and
+        # checks go, and the catalog is built again from the fixtures alone, since a part of the tree may have landed
+        log "host extension: its tree did not register; the release is built without it"
+        mv -f "$rel/config/tokens.base.json" "$rel/config/tokens.json"
+        mv -f "$rel/config/policy.base.json" "$rel/config/policy.json"
+        rm -rf "$rel/config/extension" "$rel/config/secrets-map.json" "$rel/config"/token.* "$rel/data/register-extension.json"
+        rm -f "$rel/data/catalog.db" "$rel/data/catalog.db-wal" "$rel/data/catalog.db-shm"
+        "$rel/venv/bin/custodium" register --catalog "$rel/data/catalog.db" --fixtures > "$rel/data/register.json"
+        echo '{"present": true, "admitted": false, "refused": "registration"}' > "$rel/config/extension.state"
+      fi
+    fi
+    find "$rel/config" -type f -exec chmod 0400 {} +
     mkdir -p "$rel/delivery"
     cp "$HERE/fixture-delivery.sh" "$HERE/fixture-smoke.py" "$rel/delivery/"
     chmod 0500 "$rel/delivery/fixture-delivery.sh"; chmod 0400 "$rel/delivery/fixture-smoke.py"
@@ -290,7 +415,7 @@ PY
       log "ACTIVATED_RECEIPT_UNPUBLISHED: $rev serves and passed its checks (served revision: $(served_revision)); smoke evidence kept at $smoke"
       exit 5
     fi
-    rm -f "$smoke"
+    rm -f "$smoke" "$smoke.ext"
     # keep only the current and the fallback release
     fb=$( [ -L "$ROOT/previous" ] && basename "$(readlink "$ROOT/previous")" || true)
     for d in "$ROOT"/releases/*; do
@@ -309,7 +434,7 @@ PY
       fi
       if [ "$cur" = "$rev" ]; then rm -f "$ROOT/previous"; fi   # the failed revision is no longer a verified fallback
       if publish_receipt "$smoke" "$ROOT/releases/$fb" "" "$ROOT/receipts/$fb.restored.json" >/dev/null; then
-        rm -f "$smoke"
+        rm -f "$smoke" "$smoke.ext"
       else
         log "restore receipt not published; smoke evidence kept at $smoke"
       fi

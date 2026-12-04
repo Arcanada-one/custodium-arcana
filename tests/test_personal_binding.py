@@ -599,3 +599,23 @@ def test_an_operation_without_a_fixed_query_sends_none(gw, catalog, target):
     catalog.register_project(card(target))
     assert run(gw, ALICE)["state"] == "succeeded"
     assert SEEN[-1]["query"] == {"state": "open", "limit": "2"}
+
+
+def test_a_fixed_query_key_that_is_present_but_null_is_refused(catalog, target):
+    """A card that names the key expects a flag; treating null as "none" would drop it without a sound."""
+    c = peek_card(target)
+    c["operations"][0]["exec"]["adapter"]["config"]["fixed_query"] = None
+    e = code_of(lambda: catalog.register_project(c))
+    assert e.code == "INVALID_REQUEST" and "fixed_query" in e.message
+    assert catalog.operation("demo-http", "remote.peek") is None
+
+
+@pytest.mark.parametrize("fixed,query", [
+    ({"peek": "true"}, {"Peek": "p"}),               # a target may read Peek as peek: the slot could override
+    ({"PEEK": "true"}, {"peek": "p"}),
+    ({"peek": "true", "Peek": "false"}, {}),         # two fixed members that differ only by case
+])
+def test_names_that_differ_only_by_case_are_refused_at_registration(catalog, target, fixed, query):
+    e = code_of(lambda: catalog.register_project(peek_card(target, fixed=fixed, query=query)))
+    assert e.code == "INVALID_REQUEST" and "fixed_query" in e.message
+    assert catalog.operation("demo-http", "remote.peek") is None

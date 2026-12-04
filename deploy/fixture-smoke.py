@@ -13,6 +13,12 @@ Checks, all required:
 - a write (items.add on demo-work, fresh idempotency key) is refused with AUTHZ_DENIED, because the token may
   only read; a reused key would replay the stored record instead of asking the policy again.
 The receipt holds no token, path or host detail.
+
+Host extension mode: python fixture-smoke.py --extension <release config dir> <base url> <public out> <private out>
+
+Runs the checks a host-local extension declares (config/extension/extension.json), each as the actor it names with
+that actor's own token, as a direct operation call. The public block holds positions, verdicts and integers only; the
+private file also names actors and operations and stays on the host. Never part of the delivery verdict.
 """
 
 import asyncio
@@ -75,12 +81,69 @@ async def run(token: str, base: str) -> dict:
     return out
 
 
+async def extension_check(base: str, token: str, check: dict) -> dict:
+    """One declared check. outcome: equals_expected | differs | integer | not_integer | error | capture_failed."""
+    ref = f"{check['project_id']}:{check['operation_id']}"
+    expect, values = check.get("expect") or {}, []
+    async with streamablehttp_client(base + "/mcp", headers={"Authorization": "Bearer " + token}) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            desc = await s.call_tool("custodium.describe", {"id": ref, "sections": ["summary"]})
+            if desc.isError:
+                return {"ok": False, "outcome": "error", "stage": "describe"}
+            obj = json.loads(desc.content[0].text)["object"]
+            for _ in range(max(1, min(int(check.get("repeat", 1)), 3))):
+                res = await s.call_tool("custodium.execute", {"capability_request": {
+                    "schema_version": "1", "request_id": "ext-" + uuid.uuid4().hex, "operation_id": check["operation_id"],
+                    "operation_version": obj["revision"], "contract_digest": obj["contract_digest"],
+                    "trace_id": "ext-" + uuid.uuid4().hex, "mandate_ref": None, "input": {},
+                    "context": {"project_id": check["project_id"], "environment": "test",
+                                "purpose": "fixture host extension check"}}})
+                text = res.content[0].text
+                if res.isError:
+                    err = json.loads(text[text.index("{"):]).get("error", {}) if "{" in text else {}
+                    return {"ok": False, "outcome": "error", "stage": "execute", "error_code": err.get("code"),
+                            "_private": str(err.get("message"))[:300]}
+                values.append(json.loads(text).get("result"))
+    if "equals" in expect:
+        same = all(v == expect["equals"] for v in values)
+        return {"ok": same, "outcome": "equals_expected" if same else "differs", "calls": len(values)}
+    ints = all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+    if not ints:
+        return {"ok": False, "outcome": "not_integer", "calls": len(values)}
+    return {"ok": all(v >= int(expect.get("integer_min", 0)) for v in values), "outcome": "integer",
+            "calls": len(values), "values": values, "stable": len(set(values)) == 1}
+
+
+def extension_main(cfg: str, base: str, public_out: str, private_out: str) -> int:
+    import os
+    ext = json.load(open(os.path.join(cfg, "extension", "extension.json")))
+    public, private = [], []
+    for n, check in enumerate(ext.get("checks") or []):
+        try:
+            token = open(os.path.join(cfg, "token." + check["actor"])).read().strip()
+            got = asyncio.run(extension_check(base, token, check))
+        except Exception as exc:  # noqa: BLE001 - a check that could not be captured is its own outcome
+            got = {"ok": False, "outcome": "capture_failed", "error_type": type(exc).__name__, "_private": str(exc)[:300]}
+        detail = got.pop("_private", None)   # free text stays on the host
+        public.append({"n": n, **got})
+        got = {**got, "detail": detail} if detail else got
+        private.append({"n": n, "actor": check.get("actor"), "operation": f"{check.get('project_id')}:{check.get('operation_id')}",
+                        "expect": check.get("expect"), **got})
+    for path, rows in ((public_out, public), (private_out, private)):
+        with open(path, "w") as f:
+            json.dump({"checks": rows, "ok": bool(rows) and all(r["ok"] for r in rows)}, f, indent=1, sort_keys=True)
+    return 0
+
+
 def ok_read(r: dict) -> bool:
     # the bundled fixture projects each hold open items, so an empty answer is a failure, not a pass
     return r["is_error"] is False and r["state"] == "succeeded" and bool(r["invocation_id"]) and r["titles"] > 0
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--extension"]:
+        return extension_main(*sys.argv[2:6])
     token_file, base, revision, receipt = sys.argv[1:5]
     token = open(token_file).read().strip()
     with urllib.request.urlopen(base + "/health", timeout=5) as r:
