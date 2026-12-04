@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -501,9 +502,10 @@ class Catalog:
 
     def observations_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
         _read_bounds(seq, limit)
-        rows = self._q("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
-                       (seq, limit)).fetchall()
-        return [{"seq": r["seq"], "observed_at": r["created_at"], **_read_fact(json.loads(r["fact"]))} for r in rows]
+        started = time.monotonic()
+        with self._lock:
+            self._usable()
+            return _read_page(self.db, seq, limit, started)[0]
 
     # ---------------------------------------------------------------- ledger
     def ledger_get(self, invocation_id: str) -> dict | None:
@@ -622,14 +624,96 @@ def _declared_complete(result: Any) -> bool | None:
 
 INT64_MAX = 2**63 - 1
 
+# Local fixture reader budgets (Custodium-Brain C91, 2026-12-04). Conservative safety defaults for the local fixture,
+# not measured performance targets and not a production SLA. A page returns at most OBSERVATION_PAGE_MAX facts; a
+# caller that wants to know whether more exist fetches one sentinel row, hence OBSERVATION_FETCH_MAX.
+OBSERVATION_PAGE_MAX = 500
+OBSERVATION_FETCH_MAX = OBSERVATION_PAGE_MAX + 1
+OBSERVATION_INPUT_BYTES_MAX = 8 * 1024 * 1024    # cumulative UTF-8 bytes of stored facts, before any JSON decode
+OBSERVATION_OUTPUT_BYTES_MAX = 8 * 1024 * 1024   # cumulative bytes of the serialized projected facts
+OBSERVATION_READ_SECONDS = 2.0                   # monotonic, end to end: lock wait, SQL, fetch, projection, sizing
 
-def _read_bounds(seq: int, limit: int) -> None:
-    """Refuse a bound SQLite cannot hold before the database is touched; nothing is clamped (C89). A caller that
-    reads one sentinel row past its own limit passes limit+1 here, so its displayed limit ends at INT64_MAX-1.
-    These are representability bounds only, not an operational row, byte or time budget."""
-    for name, value in (("seq", seq), ("limit", limit)):
-        if type(value) is not int or not 0 <= value <= INT64_MAX:
-            raise ValueError(f"observation read bound {name} must be an integer from 0 to {INT64_MAX}: {value!r}")
+
+class ObservationReadAborted(RuntimeError):
+    """A reader budget was exhausted. Nothing was returned: there is no partial page and no cursor to advance."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+    def to_dict(self) -> dict:
+        return {"error": "OBSERVATION_READ_ABORTED", "reason": self.reason, "message": str(self)}
+
+
+def _read_bounds(seq: int, limit: int, most_rows: int = OBSERVATION_FETCH_MAX) -> None:
+    """Refuse a request outside the bounds before the database is touched; nothing is clamped (C89, C91).
+    seq must be representable in SQLite. limit ends at OBSERVATION_FETCH_MAX: the page cap plus the one sentinel
+    row a caller reads to learn whether more facts exist."""
+    for name, value, most in (("seq", seq, INT64_MAX), ("limit", limit, most_rows)):
+        if type(value) is not int or not 0 <= value <= most:
+            raise ValueError(f"observation read bound {name} must be an integer from 0 to {most}: {value!r}")
+
+
+def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
+               sentinel: bool = False) -> tuple[list[dict], bool]:
+    """One page under the C91 budgets and whether more facts exist, or ObservationReadAborted. Sizes are read first,
+    so a fact over the input budget is refused before its text is fetched. Facts are append-only, and the second
+    statement is bounded by the last seq the first one saw, so both describe the same rows; the bytes are checked
+    again on the fetched text. With sentinel, one row past the limit is looked at for existence only: its text is
+    never fetched and its size is not charged, so an oversized next fact does not make the page before it unreadable."""
+    deadline = started + OBSERVATION_READ_SECONDS
+
+    def late() -> bool:
+        return time.monotonic() >= deadline
+
+    def check_time() -> None:
+        if late():
+            raise ObservationReadAborted("deadline", f"observation read passed {OBSERVATION_READ_SECONDS} seconds")
+
+    def add_input(total: int, size: int, at: int) -> int:
+        total += size
+        if total > OBSERVATION_INPUT_BYTES_MAX:
+            raise ObservationReadAborted(
+                "input_bytes", f"stored facts pass {OBSERVATION_INPUT_BYTES_MAX} bytes at seq {at}; read a smaller page")
+        return total
+
+    con.set_progress_handler(lambda: 1 if late() else 0, 1000)
+    try:
+        check_time()
+        total, last, seen, more = 0, None, 0, False
+        for row_seq, size in con.execute(
+                "SELECT seq, length(CAST(fact AS BLOB)) FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
+                (seq, limit + 1 if sentinel else limit)):
+            seen += 1
+            if seen > limit:
+                more = True
+                break
+            total, last = add_input(total, size, row_seq), row_seq
+            check_time()
+        if last is None:
+            return [], more
+        out, total, written = [], 0, 0
+        for row_seq, text, created_at in con.execute(
+                "SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?",
+                (seq, last, limit)):
+            total = add_input(total, len(text.encode()), row_seq)
+            item = {"seq": row_seq, "observed_at": created_at, **_read_fact(json.loads(text))}
+            written += len(json.dumps(item, sort_keys=True)) + 1
+            if written > OBSERVATION_OUTPUT_BYTES_MAX:
+                raise ObservationReadAborted(
+                    "output_bytes",
+                    f"projected facts pass {OBSERVATION_OUTPUT_BYTES_MAX} bytes at seq {row_seq}; read a smaller page")
+            out.append(item)
+            check_time()
+        return out, more
+    except sqlite3.OperationalError as exc:
+        if late() or "interrupted" in str(exc):
+            raise ObservationReadAborted("deadline", f"observation read passed {OBSERVATION_READ_SECONDS} seconds") from exc
+        if "locked" in str(exc) or "busy" in str(exc):
+            raise ObservationReadAborted("locked", f"the catalog stayed locked: {exc}") from exc
+        raise
+    finally:
+        con.set_progress_handler(None, 0)
 
 
 def _read_fact(fact: dict) -> dict:
@@ -650,13 +734,27 @@ def read_observations(path: str | Path, seq: int = 0, limit: int = 500) -> list[
     # as_uri() percent-encodes the path. Interpolating it raw let a literal %, ? or # in a file name select another
     # file, and a # moved mode=ro into the fragment, so a missing path was created (C87).
     _read_bounds(seq, limit)
-    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
+    started = time.monotonic()
+    # The lock wait is part of the budget: a little under it, so a locked catalog is reported inside the deadline.
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                          timeout=max(OBSERVATION_READ_SECONDS - 0.2, 0.0))
     try:
-        rows = con.execute("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
-                           (seq, limit)).fetchall()
+        return _read_page(con, seq, limit, started)[0]
     finally:
         con.close()
-    return [{"seq": r[0], "observed_at": r[2], **_read_fact(json.loads(r[1]))} for r in rows]
+
+
+def read_observations_page(path: str | Path, seq: int = 0, limit: int = OBSERVATION_PAGE_MAX) -> tuple[list[dict], bool]:
+    """read_observations plus whether more facts exist after the page. limit ends at OBSERVATION_PAGE_MAX; the
+    sentinel row is checked for existence only."""
+    _read_bounds(seq, limit, OBSERVATION_PAGE_MAX)
+    started = time.monotonic()
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                          timeout=max(OBSERVATION_READ_SECONDS - 0.2, 0.0))
+    try:
+        return _read_page(con, seq, limit, started, sentinel=True)
+    finally:
+        con.close()
 
 
 def summarize_observations(obs: list[dict]) -> dict:

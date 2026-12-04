@@ -31,6 +31,8 @@ An `items` entry holds `call` (round and index of the call key), `project_id`, `
 
 `custodium.invocation-observation/1` was written only by revision `1d5d880b`. It carried the same summary (without `items`) under the name `steps`. The reader returns such a fact with its original schema id and the summary under `logical_steps`.
 
+**Removed field.** `request_digest` is not part of what a reader returns. Create facts written before revision `c2acfe3c` hold it in their stored bytes, under schema `/1` and `/2` alike; those bytes are not rewritten, and both readers and the command drop the field from every returned fact. New create facts do not store it. The digest covers the arguments, so exporting it would let a reader test a small candidate domain; the ledger keeps it for idempotency. A consumer that required the field in a returned fact must stop requiring it: there is no compatibility output. No JSON schema file for the returned fact exists in this repository; this page is its description.
+
 ## Reading
 
 ```
@@ -38,6 +40,23 @@ custodium observations --catalog <catalog.db> [--since SEQ] [--limit N] [--summa
 ```
 
 The command opens the catalog file read-only: no schema statement, no journal-mode change, no write lock. It can run beside a serving process under the same account. `--summary` prints one object of counts; `final_logical_steps` adds the last snapshot of each invocation. A summary covers at most `--limit` facts after `--since`; `truncated` is true when more exist, and such a summary is not a total. The path is taken literally: `%`, `?` and `#` in a file name are part of the name, and a missing file is an error, never created.
+
+### Reader budgets
+
+Both library readers (`read_observations`, `Catalog.observations_since`) and the command work under fixed budgets. They are conservative safety defaults for the local fixture, not measured performance targets and not a production service level.
+
+| Budget | Value | Meaning |
+|---|---|---|
+| Page | 500 facts | `--limit` ends at 500. A library caller may ask for 501: the page plus one sentinel row. A larger request is refused before the database is opened; nothing is clamped. |
+| Input | 8 MiB | Cumulative UTF-8 bytes of the stored facts of one page, counted from their sizes before any fact text is fetched or decoded. One fact over the budget is refused without reading its text. |
+| Output | 8 MiB | Cumulative bytes of the projected facts as the command prints them (sorted keys, one line each). Counted independently of the input. |
+| Time | 2 seconds | Monotonic, end to end: lock wait, both statements, fetch, projection and sizing. A statement still running at the deadline is interrupted. |
+
+When a budget runs out the read stops with `ObservationReadAborted` (`reason` is `input_bytes`, `output_bytes`, `deadline` or `locked`). Nothing is returned: there is no partial page, and the command prints nothing to standard output, writes `{"error": "OBSERVATION_READ_ABORTED", "reason": ..., "message": ...}` to standard error and exits 2. The reader keeps no cursor, so nothing advances. Ask for a smaller page.
+
+The command learns `truncated` by looking one row past the limit for existence only; that row's text is not fetched and its size is not charged, so an oversized fact does not make the page before it unreadable. Zero keeps its meaning: `--limit 0` returns no facts and reports `truncated` when any exist.
+
+The budgets cover one page of one reader. A reconciliation that reads the ledger and the facts in one transaction under one shared budget does not exist yet.
 
 There is no network route for observations. The fixture delivery adds the summary of the delivered release's catalog to its receipt as `invocation_observations`, or `{"readable": false}` when the release has no such command or the catalog cannot be read.
 

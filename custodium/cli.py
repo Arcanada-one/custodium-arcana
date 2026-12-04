@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .adapters import FixtureAdapter, HttpReadAdapter
 from .bootstrap import fixtures_dir, load_tree
-from .catalog import INT64_MAX, Catalog
+from .catalog import INT64_MAX, OBSERVATION_PAGE_MAX, Catalog
 from .errors import CustodiumError
 from .gateway import Gateway
 from .ports import EnvSecrets, FilePolicy, TokenFileAuth
@@ -27,7 +27,7 @@ def _gateway(args) -> Gateway:
 
 def _bounded(most: int):
     """A negative --limit read nothing and then reported an empty catalog as truncated (C219). A value past what
-    SQLite holds overflowed the binding; --limit ends one lower because one sentinel row is read past it (C89)."""
+    SQLite holds overflowed the binding (C89). --limit ends at the page cap of the reader budgets (C91)."""
     def parse(text: str) -> int:
         n = int(text)
         if n < 0:
@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
                         "opens the catalog read-only, so it is safe beside a serving process")
     ob.add_argument("--catalog", required=True)
     ob.add_argument("--since", type=_bounded(INT64_MAX), default=0)
-    ob.add_argument("--limit", type=_bounded(INT64_MAX - 1), default=500)
+    ob.add_argument("--limit", type=_bounded(OBSERVATION_PAGE_MAX), default=OBSERVATION_PAGE_MAX)
     ob.add_argument("--summary", action="store_true", help="one JSON object of counts instead of the facts")
 
     srv = sub.add_parser("serve", help="serve MCP over streamable HTTP")
@@ -102,11 +102,14 @@ def main(argv: list[str] | None = None) -> int:
             for e in Catalog(args.catalog).events_since(args.since):
                 print(json.dumps(e, sort_keys=True))
         elif args.cmd == "observations":
-            from .catalog import read_observations, summarize_observations
+            from .catalog import ObservationReadAborted, read_observations_page, summarize_observations
 
-            # one more than the limit is read, so a summary that did not see every fact says so (C86)
-            obs = read_observations(args.catalog, args.since, args.limit + 1)
-            truncated, obs = len(obs) > args.limit, obs[:args.limit]
+            # the reader looks one row past the limit, so a summary that did not see every fact says so (C86)
+            try:
+                obs, truncated = read_observations_page(args.catalog, args.since, args.limit)
+            except ObservationReadAborted as stop:  # a budget ran out: no partial output (C91)
+                print(json.dumps(stop.to_dict()), file=sys.stderr)
+                return 2
             if args.summary:
                 print(json.dumps({**summarize_observations(obs), "since": args.since, "limit": args.limit,
                                   "truncated": truncated}, sort_keys=True))
