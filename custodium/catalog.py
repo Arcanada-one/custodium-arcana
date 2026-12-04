@@ -244,6 +244,8 @@ class Catalog:
                 cfg_ = adapter.get("config") if isinstance(adapter.get("config"), dict) else {}
                 check_base_url(cfg_.get("base_url"), f"{oid}: exec.adapter.config")
                 check_path_template(cfg_.get("path", ""), f"{oid}: exec.adapter.config")
+                from .adapters import check_fixed_query
+                check_fixed_query(cfg_, f"{oid}: exec.adapter.config")
             auth = (adapter.get("config") or {}).get("auth") if isinstance(adapter.get("config"), dict) else None
             if isinstance(auth, dict):
                 from .adapters import check_personal_auth  # local: adapters -> ports -> catalog at import time

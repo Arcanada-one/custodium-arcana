@@ -83,6 +83,28 @@ def check_base_url(base: object, where: str, code: str = INVALID_REQUEST) -> str
     return base.rstrip("/")
 
 
+MAX_FIXED_QUERY = 8
+
+
+def check_fixed_query(cfg: dict, where: str, code: str = INVALID_REQUEST) -> dict[str, str]:
+    """Query members the registration fixes for every request (MAIL-01: a mailbox read that must stay a peek).
+
+    The caller supplies none of them and cannot drop or change one: a name that is also an argument slot in
+    "query" is refused, so nothing a caller sends can reach that name. Names and values are short non-empty
+    strings, sent as written. Called at registration and again before any secret is resolved."""
+    fixed = cfg.get("fixed_query")
+    if fixed is None:
+        return {}
+    slots = cfg.get("query") or {}
+    ok = (isinstance(fixed, dict) and 0 < len(fixed) <= MAX_FIXED_QUERY and isinstance(slots, dict)
+          and all(isinstance(k, str) and isinstance(v, str) and 0 < len(k) <= 64 and 0 < len(v) <= 64
+                  and k not in slots for k, v in fixed.items()))
+    if not ok:
+        raise CustodiumError(code, f"{where}: fixed_query must map 1-{MAX_FIXED_QUERY} names to non-empty strings "
+                                   "of at most 64 characters, and no name may also be an argument slot in query")
+    return dict(fixed)
+
+
 def check_personal_auth(auth: dict, where: str) -> None:
     """Registration-time shape check of an auth block that binds credentials per caller (auth.callers)."""
     callers = auth.get("callers")
@@ -205,6 +227,7 @@ class HttpReadAdapter:
 
     exec.adapter: {"kind": "http", "config": {"base_url": "https://host", "path": "/v1/items/{id}",
     "query": {"q": "query", "limit": "limit"}, "result": "items" (optional top-level key),
+    "fixed_query": {"peek": "true"} (optional; sent on every request, never taken from arguments),
     "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "..."} (optional, shared), or
     "auth": {"header": ..., "identity_field": "name", "callers": {"<namespace>/<actor>": {"secret_ref": "...",
              "identity": "<expected target identity>", "epoch": 1}}} (personal; see caller_binding),
@@ -231,11 +254,13 @@ class HttpReadAdapter:
         if "{" in path:
             raise CustodiumError(UPSTREAM_ERROR, "a path parameter has no argument")
         target = contained_target(base, path, UPSTREAM_ERROR)  # before any secret is resolved
+        fixed = check_fixed_query(cfg, "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
         params = {}
         for qname, arg in (cfg.get("query") or {}).items():
             if arg in args and args[arg] is not None:
                 v = args[arg]
                 params[qname] = json.dumps(v) if isinstance(v, (dict, list)) else (str(v).lower() if isinstance(v, bool) else str(v))
+        params.update(fixed)  # last, and disjoint from the argument slots by registration
         headers = {"Accept": "application/json", "User-Agent": "custodium/0.1"}
         auth = cfg.get("auth")
         personal = caller_binding(operation, ctx.actor) if auth else None

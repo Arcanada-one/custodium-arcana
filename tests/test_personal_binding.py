@@ -534,3 +534,68 @@ def test_a_program_grant_withdrawn_mid_program_stops_the_next_dispatch(gw, catal
     states = [(s["project_id"], s["state"]) for s in inv["steps"]]
     assert states == [("demo-http", "succeeded")] + ([("demo-notes", "failed")] if when == "after-fence" else [])
     assert inv["result"] is None
+
+
+# ---------------------------------------------------------------- fixed query (MAIL-01: a read that must stay a peek)
+def peek_card(port, fixed=None, query=None, result="name", out=None):
+    """A direct personal read whose query is fixed at registration: the caller supplies no arguments at all."""
+    c = card(port, direct=True)
+    op = c["operations"][0]
+    op["operation_id"] = "remote.peek"
+    op["exec"].pop("implements", None)
+    op["exec"]["input_schema"] = {"type": "object", "additionalProperties": False, "properties": {}}
+    op["exec"]["output_schema"] = out or {"type": "string", "maxLength": 128}
+    cfg = op["exec"]["adapter"]["config"]
+    cfg["query"] = {} if query is None else query
+    cfg["fixed_query"] = {"peek": "true", "limit": "1"} if fixed is None else fixed
+    cfg["result"] = result
+    return c
+
+
+def peek(gw, catalog, actor, **over):
+    from test_gateway import v1_request
+
+    req = v1_request(catalog.operation("demo-http", "remote.peek"), **{"input": {}, **over})
+    return gw.execute(actor, {"capability_request": req})
+
+
+def test_a_fixed_query_is_sent_on_every_call_and_only_the_selected_member_is_kept(gw, catalog, target):
+    catalog.register_project(peek_card(target))
+    outs = [peek(gw, catalog, a) for a in (ALICE, BOB)]
+    assert [o["result"] for o in outs] == ["svc-alice", "svc-bob"]
+    assert [s["query"] for s in SEEN] == [{"peek": "true", "limit": "1"}] * 2
+    assert [s["key"] for s in SEEN] == ["alice-key-1", "bob-key-1"]
+    for o in outs:   # the item list and the profile of the answer were never kept
+        kept = json.dumps(o) + json.dumps(catalog.ledger_get(o["invocation_id"]))
+        assert "item 0" not in kept and "private@example.invalid" not in kept
+
+
+def test_a_caller_cannot_drop_or_change_a_fixed_query_member(gw, catalog, target):
+    catalog.register_project(peek_card(target))
+    for attempt in ({"peek": "false"}, {"peek": False}, {"limit": 50}, {"peek": None}):
+        e = code_of(lambda: peek(gw, catalog, ALICE, input=attempt))
+        assert e.code == "INVALID_ARGUMENTS", attempt
+    assert SEEN == []   # refused before the target; a read without peek never left the gateway
+    assert peek(gw, catalog, ALICE)["result"] == "svc-alice"   # control: the plain call still works
+    assert SEEN[-1]["query"] == {"peek": "true", "limit": "1"}
+
+
+@pytest.mark.parametrize("fixed,query", [
+    ({"peek": "true"}, {"peek": "peek"}),            # an argument slot under a fixed name could override it
+    ({"peek": True}, {}),                            # values are sent as written: strings only
+    ({"": "true"}, {}),
+    ({"peek": ""}, {}),
+    ("peek=true", {}),
+    ([["peek", "true"]], {}),
+    ({"peek": "true", "x" * 65: "1"}, {}),
+])
+def test_a_malformed_or_overridable_fixed_query_is_refused_at_registration(catalog, target, fixed, query):
+    e = code_of(lambda: catalog.register_project(peek_card(target, fixed=fixed, query=query)))
+    assert e.code == "INVALID_REQUEST" and "fixed_query" in e.message
+    assert catalog.operation("demo-http", "remote.peek") is None
+
+
+def test_an_operation_without_a_fixed_query_sends_none(gw, catalog, target):
+    catalog.register_project(card(target))
+    assert run(gw, ALICE)["state"] == "succeeded"
+    assert SEEN[-1]["query"] == {"state": "open", "limit": "2"}
