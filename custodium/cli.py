@@ -91,10 +91,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "observations":
             from .catalog import read_observations, summarize_observations
 
-            obs = read_observations(args.catalog, args.since, args.limit)
+            # one more than the limit is read, so a summary that did not see every fact says so (C86)
+            obs = read_observations(args.catalog, args.since, args.limit + 1)
+            truncated, obs = len(obs) > args.limit, obs[:args.limit]
             if args.summary:
-                print(json.dumps({**summarize_observations(obs), "since": args.since, "limit": args.limit},
-                                 sort_keys=True))
+                print(json.dumps({**summarize_observations(obs), "since": args.since, "limit": args.limit,
+                                  "truncated": truncated}, sort_keys=True))
             else:
                 for o in obs:
                     print(json.dumps(o, sort_keys=True))

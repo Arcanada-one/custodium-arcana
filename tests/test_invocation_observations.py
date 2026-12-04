@@ -307,3 +307,43 @@ def test_read_only_reader_and_summary_beside_a_serving_catalog(gateway, catalog,
     assert (catalog.catalog_revision(), catalog.snapshot_digest(), catalog.observations_since(0)) == before
     with catalog._tx() as db:  # a writer still enters after the read-only reader
         assert db.in_transaction
+
+
+@pytest.mark.parametrize("name", ["c%41.db", "c?x=1.db", "c#frag.db", "c d.db", "c%2541.db", "ц.db"])
+def test_reader_opens_the_literal_path_and_never_creates_a_file(tmp_path, name):
+    """C87: a literal %, ? or # in the catalog path must name that file. Before the fix "c%41.db" read "cA.db",
+    "c?x=1.db" and "c#frag.db" read "c", and a missing "c#frag.db" created an empty file "c"."""
+    from custodium.catalog import Catalog, read_observations
+
+    decoys = {"cA.db": "decoy-a", "c": "decoy-c", "c%41.db": "decoy-p"} if name != "c%41.db" else {"cA.db": "decoy-a", "c": "decoy-c"}
+    for decoy, inv_id in decoys.items():
+        Catalog(tmp_path / decoy).ledger_create({**_inv(), "invocation_id": inv_id})
+    real = Catalog(tmp_path / name)
+    real.ledger_create({**_inv(), "invocation_id": "the-real-one"})
+    assert [o["invocation_id"] for o in read_observations(tmp_path / name)] == ["the-real-one"]
+    assert read_observations(tmp_path / name) == real.observations_since(0)  # the ordinary serving-catalog control
+    # a missing path is an error and leaves the directory as it was
+    before = sorted(p.name for p in tmp_path.iterdir())
+    for missing in ("absent#frag.db", "absent?mode=rwc", "absent%41.db"):
+        with pytest.raises(sqlite3.OperationalError):
+            read_observations(tmp_path / missing)
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+def test_summary_says_when_it_did_not_see_every_fact(tmp_path, capsys):
+    """C86: a capped summary must not pass for a total."""
+    import json
+
+    from custodium import cli
+    from custodium.catalog import Catalog
+    c = Catalog(tmp_path / "c.db")
+    for n in range(3):
+        c.ledger_create({**_inv(), "invocation_id": f"inv-{n}"})
+    out = {}
+    for limit in (2, 3, 4):
+        assert cli.main(["observations", "--catalog", c.path, "--summary", "--limit", str(limit)]) == 0
+        out[limit] = json.loads(capsys.readouterr().out)
+    assert [(out[k]["count"], out[k]["truncated"], out[k]["max_seq"]) for k in (2, 3, 4)] == [
+        (2, True, 2), (3, False, 3), (3, False, 3)]
+    assert cli.main(["observations", "--catalog", c.path, "--limit", "2"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 2

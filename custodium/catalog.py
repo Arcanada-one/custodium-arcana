@@ -609,8 +609,10 @@ def _request_binding(request: dict) -> dict:
 def _declared_complete(result: Any) -> bool | None:
     """The result's own top-level boolean "complete", or None when it declares none.
 
-    A succeeded invocation is a finished program run, not an accepted episode: a result that carries
-    complete=false (a continuation follows) is a partial answer and must not be counted as a complete one."""
+    Invocation success, result data-exhaustion complete, and independent goal acceptance are separate. A bounded
+    first-N goal can be accepted with complete=false when its frozen rubric, correctness and freshness checks pass;
+    an exhaustive goal cannot be accepted from that partial result. Without independent assessment, episode
+    acceptance is unknown (C219). This only copies the boolean; it judges nothing."""
     if isinstance(result, dict) and isinstance(result.get("complete"), bool):
         return result["complete"]
     return None
@@ -627,7 +629,9 @@ def _read_fact(fact: dict) -> dict:
 def read_observations(path: str | Path, seq: int = 0, limit: int = 500) -> list[dict]:
     """Observations of a catalog file opened read-only: no schema statement, no journal-mode change, no write lock.
     This is the reader for a catalog that another process is serving."""
-    con = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True, timeout=2.0)
+    # as_uri() percent-encodes the path. Interpolating it raw let a literal %, ? or # in a file name select another
+    # file, and a # moved mode=ro into the fragment, so a missing path was created (C87).
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
     try:
         rows = con.execute("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
                            (seq, limit)).fetchall()
