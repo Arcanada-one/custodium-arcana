@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from importlib import resources
 
 from . import schemas
@@ -29,6 +30,18 @@ PACKAGE_RE = re.compile(r"^(?:[a-z0-9][a-z0-9._-]*/)*([a-z][a-z0-9_.]*)/revision
 REGULAR = {"100644", "100755"}
 SUPPORTED_DEPENDENCY_KINDS = {"interface"}
 SUPPORTED_EFFECTS = {"max_risk_class": {"read"}, "kinds": {"read"}}
+
+# Pre-read bounds (C213), all checked from object headers before a body is read, and enforced again as hard caps
+# on every git read. MEMBER_MAX, TREE_MAX_ENTRIES (32 closure members + manifest.json) and PATH_MAX are the package
+# schema's own limits; MANIFEST_MAX and PACKAGE_SCHEMA_MAX are this importer's choice (the published records are
+# 1-2 KiB and the schema is 4950 bytes).
+MEMBER_MAX = 262144
+MANIFEST_MAX = 262144
+PACKAGE_SCHEMA_MAX = 65536
+TREE_MAX_ENTRIES = 33
+PATH_MAX = 200
+TREE_ENTRY_OVERHEAD = 160  # mode, type, object id (sha1 or sha256), padded size, separators
+GIT_TIMEOUT_S = 30
 
 
 def _refuse(message: str) -> CustodiumError:
@@ -53,22 +66,59 @@ def _git_env() -> dict:
     return env
 
 
-def _git(library: str, *args: str) -> bytes:
-    run = subprocess.run([*GIT, "-C", library, *args], capture_output=True, env=_git_env())
-    if run.returncode != 0:
-        raise _refuse(f"git {args[0]} failed: {run.stderr.decode(errors='replace').strip()[:200]}")
-    return run.stdout
+def _git(library: str, *args: str, limit: int) -> bytes:
+    """Run git and return at most limit bytes of stdout; more output, a timeout or a non-zero exit is a refusal.
+    The body is read in bounded chunks and never truncated-then-parsed; stderr keeps only its first 200 bytes (C213)."""
+    proc = subprocess.Popen([*GIT, "-C", library, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=_git_env())
+    err, timed_out = bytearray(), threading.Event()
+
+    def drain():
+        for chunk in iter(lambda: proc.stderr.read(4096), b""):
+            err.extend(chunk[:max(0, 200 - len(err))])
+
+    def expire():
+        timed_out.set()
+        proc.kill()
+    reader, timer = threading.Thread(target=drain, daemon=True), threading.Timer(GIT_TIMEOUT_S, expire)
+    reader.start()
+    timer.start()
+    try:
+        out = bytearray()
+        while len(out) <= limit:
+            chunk = proc.stdout.read(min(65536, limit + 1 - len(out)))
+            if not chunk:
+                break
+            out.extend(chunk)
+        if len(out) > limit:
+            proc.kill()
+        proc.stdout.close()
+        code = proc.wait()
+        reader.join(GIT_TIMEOUT_S)
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        raise _refuse(f"git {args[0]} did not finish within {GIT_TIMEOUT_S} s")
+    if len(out) > limit:
+        raise _refuse(f"git {args[0]} output exceeds {limit} bytes")
+    if code != 0:
+        raise _refuse(f"git {args[0]} failed: {bytes(err).decode(errors='replace').strip()}")
+    return bytes(out)
 
 
-def _tree(library: str, commit: str, package: str) -> dict[str, tuple[str, str]]:
-    """path relative to the package -> (mode, blob id), for every entry under the package at that commit."""
+def _tree(library: str, commit: str, package: str) -> dict[str, tuple[str, str, int | None]]:
+    """path relative to the package -> (mode, blob id, size from the object header), for every entry under the
+    package at that commit. The listing itself is bounded in bytes and entries before any blob is read."""
+    cap = (TREE_MAX_ENTRIES + 1) * (TREE_ENTRY_OVERHEAD + len(package) + 1 + PATH_MAX)
     out = {}
-    for entry in _git(library, "ls-tree", "-r", "-z", "--full-tree", commit, "--", package + "/").split(b"\0"):
+    for entry in _git(library, "ls-tree", "-r", "-l", "-z", "--full-tree", commit, "--", package + "/", limit=cap).split(b"\0"):
         if not entry:
             continue
+        if len(out) == TREE_MAX_ENTRIES:
+            raise _refuse(f"{package} at {commit[:12]} has more than {TREE_MAX_ENTRIES} entries")
         meta, path = entry.decode().split("\t", 1)
-        mode, kind, oid = meta.split()
-        out[path[len(package) + 1:]] = (mode, oid if kind == "blob" else "")
+        mode, kind, oid, size = meta.split()
+        out[path[len(package) + 1:]] = (mode, oid if kind == "blob" else "", int(size) if size.isdigit() else None)
     return out
 
 
@@ -105,7 +155,7 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
     if not COMMIT_RE.match(commit or ""):
         raise _refuse("the source commit must be a full 40-hex commit id")
     try:
-        resolved = _git(library, "rev-parse", "--verify", "--end-of-options", commit + "^{commit}").decode().strip()
+        resolved = _git(library, "rev-parse", "--verify", "--end-of-options", commit + "^{commit}", limit=128).decode().strip()
     except CustodiumError:
         resolved = None
     if resolved != commit:
@@ -115,15 +165,19 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
         raise _refuse("the package path must be <...>/<family>/revisions/<numeric revision>")
     family, revision = m.groups()
 
-    if hashlib.sha256(_git(library, "cat-file", "blob", f"{commit}:{PACKAGE_SCHEMA_PATH}")).hexdigest() != PACKAGE_SCHEMA_SHA256:
+    package_schema = _git(library, "cat-file", "blob", f"{commit}:{PACKAGE_SCHEMA_PATH}", limit=PACKAGE_SCHEMA_MAX)
+    if hashlib.sha256(package_schema).hexdigest() != PACKAGE_SCHEMA_SHA256:
         raise _refuse(f"{PACKAGE_SCHEMA_PATH} at {commit[:12]} is not the package schema this importer supports")
     tree = _tree(library, commit, package)
     if "manifest.json" not in tree:
         raise _refuse(f"{package}/manifest.json does not exist at {commit[:12]}")
-    for path, (mode, _) in sorted(tree.items()):
+    for path, (mode, _, size) in sorted(tree.items()):
         if mode not in REGULAR:
             raise _refuse(f"{path} is not a regular file (mode {mode})")
-    raw_record = _git(library, "cat-file", "blob", tree["manifest.json"][1])
+        bound = MANIFEST_MAX if path == "manifest.json" else MEMBER_MAX
+        if size > bound:
+            raise _refuse(f"{path} is {size} bytes, over the {bound}-byte bound")
+    raw_record = _git(library, "cat-file", "blob", tree["manifest.json"][1], limit=MANIFEST_MAX)
     record = _strict("manifest.json", raw_record)
     errors = sorted(schemas.closed_validator(_package_schema()).iter_errors(record), key=lambda e: list(e.path))
     if errors:
@@ -139,9 +193,12 @@ def import_package(catalog: Catalog, library: str, commit: str, package: str, ow
     if set(listed) != on_tree:
         extra, missing = sorted(on_tree - set(listed)), sorted(set(listed) - on_tree)
         raise _refuse(f"the source closure does not match the package: unlisted {extra}, missing {missing}")
+    for c in record["source_closure"]:
+        if tree[c["path"]][2] != c["bytes"]:
+            raise _refuse(f"{c['path']} does not match its declared size ({tree[c['path']][2]} bytes, declared {c['bytes']})")
     files = {}
     for c in record["source_closure"]:
-        data = _git(library, "cat-file", "blob", tree[c["path"]][1])
+        data = _git(library, "cat-file", "blob", tree[c["path"]][1], limit=c["bytes"])
         if len(data) != c["bytes"] or hashlib.sha256(data).hexdigest() != c["sha256"]:
             raise _refuse(f"{c['path']} does not match its declared size or sha256")
         files[c["path"]] = data

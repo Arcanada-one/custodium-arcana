@@ -386,9 +386,149 @@ def test_schema_member_outside_strict_json_is_refused(iso, lib, key, body, match
     refused(iso, lib, lib.write(record=record, files=files), f"{record[key]} is not strict JSON: {match}")
 
 
+def test_record_in_another_unicode_encoding_is_refused(iso, lib):
+    """json.loads(bytes) silently accepts UTF-16/32; the raw bytes recorded as provenance must be the UTF-8 text."""
+    raw = json.dumps(_record(_files()), indent=2).encode("utf-16")
+    refused(iso, lib, lib.write(raw_record=raw), "manifest.json is not UTF-8")
+
+
 def test_strict_json_valid_control_keeps_the_contract(iso, lib):
     files = _files()
     record = _record(files)
     _member(files, record, "input.schema.json", json.dumps(json.loads(files["input.schema.json"]), indent=4).encode())
     out = import_package(iso, str(lib.root), lib.write(record=record, files=files), PKG, OWNER)
     assert out["changed"] is True and out["contract_digest"] == PROJECTED_CONTRACT
+
+
+# ---------------------------------------------------------------- C213: bounds hold before untrusted bytes are read
+class Spy:
+    """Every git argv the importer starts, to show which objects were never read."""
+
+    def __init__(self, monkeypatch):
+        self.argv = []
+        real = subprocess.Popen
+
+        def popen(argv, *a, **k):
+            self.argv.append(list(argv))
+            return real(argv, *a, **k)
+        monkeypatch.setattr(library_import.subprocess, "Popen", popen)
+
+    def read_blobs(self):
+        return [a[-1] for a in self.argv if "cat-file" in a]
+
+
+def test_every_git_read_goes_through_the_bounded_reader():
+    source = resources.files("custodium").joinpath("library_import.py").read_text()
+    assert "subprocess.run" not in source and "check_output" not in source and source.count("subprocess.Popen(") == 1
+
+
+def _oid(lib, commit, path):
+    return _git(lib.root, "rev-parse", f"{commit}:{PKG}/{path}")
+
+
+def test_member_over_the_size_bound_is_refused_before_any_read(iso, lib, monkeypatch):
+    files = _files()
+    record = _record(files)  # declares the small original program.js
+    files["program.js"] = b"//" + b"x" * (library_import.MEMBER_MAX + 1) + b"\n"
+    commit = lib.write(record=record, files=files)
+    spy = Spy(monkeypatch)
+    refused(iso, lib, commit, f"program.js is {library_import.MEMBER_MAX + 4} bytes, over the {library_import.MEMBER_MAX}-byte bound")
+    assert spy.read_blobs() == [f"{commit}:{library_import.PACKAGE_SCHEMA_PATH}"]
+
+
+def test_member_size_differing_from_the_declaration_is_refused_before_its_read(iso, lib, monkeypatch):
+    files = _files()
+    record = _record(files)
+    files["program.js"] += b"// padding\n" * 400
+    commit = lib.write(record=record, files=files)
+    spy = Spy(monkeypatch)
+    refused(iso, lib, commit, "program.js does not match its declared size")
+    assert _oid(lib, commit, "program.js") not in spy.read_blobs()
+    assert _oid(lib, commit, "manifest.json") in spy.read_blobs()
+
+
+def test_manifest_over_its_bound_is_refused_before_its_read(iso, lib, monkeypatch):
+    raw = json.dumps(_record(_files()), indent=2).encode() + b" " * library_import.MANIFEST_MAX + b"\n"
+    commit = lib.write(raw_record=raw)
+    spy = Spy(monkeypatch)
+    refused(iso, lib, commit, f"manifest.json is {len(raw)} bytes, over the {library_import.MANIFEST_MAX}-byte bound")
+    assert _oid(lib, commit, "manifest.json") not in spy.read_blobs()
+
+
+def test_tree_over_its_entry_bound_is_refused_before_any_member_read(iso, lib, monkeypatch):
+    commit = lib.write(extra={f"extra/{i:02d}.md": b"x\n" for i in range(library_import.TREE_MAX_ENTRIES)})
+    spy = Spy(monkeypatch)
+    refused(iso, lib, commit, f"more than {library_import.TREE_MAX_ENTRIES} entries")
+    assert spy.read_blobs() == [f"{commit}:{library_import.PACKAGE_SCHEMA_PATH}"]
+
+
+def test_git_output_is_read_with_a_hard_cap(lib):
+    commit = lib.write()
+    oid = _oid(lib, commit, "program.js")
+    assert len(library_import._git(str(lib.root), "cat-file", "blob", oid, limit=1064)) == 1064
+    with pytest.raises(CustodiumError) as ei:
+        library_import._git(str(lib.root), "cat-file", "blob", oid, limit=1063)
+    assert "git cat-file output exceeds 1063 bytes" in ei.value.message
+
+
+def test_git_subprocess_has_a_time_bound(lib, monkeypatch):
+    monkeypatch.setattr(library_import, "GIT", ["sh", "-c", "sleep 5", "git"])
+    monkeypatch.setattr(library_import, "GIT_TIMEOUT_S", 0.3)
+    with pytest.raises(CustodiumError) as ei:
+        library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10)
+    assert "git cat-file did not finish within 0.3 s" in ei.value.message
+
+
+def test_bounded_import_keeps_the_valid_package_and_its_repeat(iso, lib, monkeypatch):
+    commit = lib.write()
+    Spy(monkeypatch)
+    assert import_package(iso, str(lib.root), commit, PKG, OWNER)["contract_digest"] == PROJECTED_CONTRACT
+    before = state(iso)
+    assert import_package(iso, str(lib.root), commit, PKG, OWNER)["changed"] is False and state(iso) == before
+
+
+def test_both_replacement_switches_and_a_clean_git_environment(lib, monkeypatch):
+    """--no-replace-objects and GIT_NO_REPLACE_OBJECTS each disable replacements alone; both are kept so neither a
+    caller's environment nor a later edit of one of them re-enables them. An inherited GIT_DIR is dropped."""
+    assert library_import.GIT[:2] == ["git", "--no-replace-objects"]
+    commit = lib.write()
+    monkeypatch.setenv("GIT_DIR", "/nonexistent")
+    monkeypatch.setenv("GIT_REPLACE_REF_BASE", "refs/other/")
+    env = library_import._git_env()
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1" and [k for k in env if k.startswith("GIT_")] == ["GIT_NO_REPLACE_OBJECTS"]
+    assert library_import._git(str(lib.root), "rev-parse", "HEAD", limit=128).decode().strip() == commit
+
+
+def test_git_output_beyond_the_cap_is_never_read(lib, monkeypatch):
+    """The cap bounds what is read from the pipe, not only what is accepted afterwards."""
+    big = lib.root / "big.bin"
+    big.write_bytes(b"y" * 4_000_000)
+    oid = _git(lib.root, "hash-object", "-w", str(big))
+    seen = []
+    real = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        proc = real(argv, *a, **k)
+        raw = proc.stdout
+
+        class Counting:
+            def read(self, n=-1):
+                chunk = raw.read(n)
+                seen.append(len(chunk))
+                return chunk
+
+            def close(self):
+                raw.close()
+        proc.stdout = Counting()
+        return proc
+    monkeypatch.setattr(library_import.subprocess, "Popen", popen)
+    with pytest.raises(CustodiumError):
+        library_import._git(str(lib.root), "cat-file", "blob", oid, limit=1000)
+    assert sum(seen) == 1001
+
+
+def test_git_stderr_is_kept_bounded(lib, monkeypatch):
+    monkeypatch.setattr(library_import, "GIT", ["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' e >&2; exit 3", "git"])
+    with pytest.raises(CustodiumError) as ei:
+        library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10)
+    assert "git cat-file failed: " in ei.value.message and ei.value.message.count("e" * 10) and len(ei.value.message) < 300
