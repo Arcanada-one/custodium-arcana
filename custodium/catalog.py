@@ -54,7 +54,16 @@ CREATE TABLE IF NOT EXISTS invocations (
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1);
 CREATE UNIQUE INDEX IF NOT EXISTS invocations_idem ON invocations(actor, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS invocation_observations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, invocation_id TEXT NOT NULL, generation INTEGER NOT NULL,
+  kind TEXT NOT NULL, fact TEXT NOT NULL, created_at TEXT NOT NULL);
 """
+
+# OBS-01 increment 1 (C79/C214/C217): one observation per committed ledger transition, written in the same transaction.
+# It is a separate table, never the catalog outbox, whose MAX(seq) is catalog_revision: invocation activity must not
+# move the catalog revision or its event stream. Facts are value-free (digests, states, counts); usage, cost and
+# elapsed resources are not observed here and stay absent, not zero.
+OBSERVATION_SCHEMA = "custodium.invocation-observation/1"
 
 _META_SCHEMA = jsonschema.Draft202012Validator.META_SCHEMA
 
@@ -438,6 +447,18 @@ class Catalog:
         progs = [(p["program_id"], p["revision"], p["contract_digest"]) for p in self.programs()]
         return digest({"operations": ops, "programs": progs})
 
+    # ---------------------------------------------------------------- invocation observations (OBS-01)
+    def _observe(self, db: sqlite3.Connection, kind: str, invocation_id: str, generation: int, **fact: Any) -> None:
+        fact = {"schema": OBSERVATION_SCHEMA, "kind": kind, "invocation_id": invocation_id, "generation": generation,
+                **fact}
+        db.execute("INSERT INTO invocation_observations (invocation_id, generation, kind, fact, created_at) "
+                   "VALUES (?,?,?,?,?)", (invocation_id, generation, kind, json.dumps(fact, sort_keys=True), now()))
+
+    def observations_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
+        rows = self._q("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
+                       (seq, limit)).fetchall()
+        return [{"seq": r["seq"], "observed_at": r["created_at"], **json.loads(r["fact"])} for r in rows]
+
     # ---------------------------------------------------------------- ledger
     def ledger_get(self, invocation_id: str) -> dict | None:
         row = self._q("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
@@ -456,6 +477,8 @@ class Catalog:
                  json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
+            self._observe(db, "ledger_create", inv["invocation_id"], 1, state=inv["state"],
+                          request_digest=inv["request_digest"], steps=_step_summary(inv["steps"]))
         inv["generation"] = 1
 
     def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
@@ -483,7 +506,13 @@ class Catalog:
                     params.append(json.dumps(steps))
             cur = db.execute(f"UPDATE invocations SET {', '.join(sets)} WHERE invocation_id=? AND generation=? "
                              f"AND state IN ({marks})", (*params, invocation_id, generation, *from_states))
-            return generation + 1 if cur.rowcount == 1 else None
+            if cur.rowcount != 1:
+                return None  # a stale claim changes nothing and is not observed
+            row = db.execute("SELECT steps FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
+            self._observe(db, "ledger_claim", invocation_id, generation + 1, state=state,
+                          from_states=sorted(from_states), steps=_step_summary(json.loads(row["steps"])),
+                          error_code=None if error is None else error.get("code"))
+            return generation + 1
 
     def ledger_update(self, invocation_id: str, generation: int, *, state: str, steps: list, result: Any = None,
                       error: dict | None = None) -> None:
@@ -498,6 +527,19 @@ class Catalog:
             if cur.rowcount != 1:
                 raise CustodiumError(INVOCATION_CLAIMED, "another call took this invocation over; this one stopped",
                                      invocation_id=invocation_id)
+            self._observe(db, "ledger_update", invocation_id, generation, state=state, steps=_step_summary(steps),
+                          result_present=result is not None, error_code=None if error is None else error.get("code"))
+
+
+def _step_summary(steps: list) -> dict:
+    """Value-free view of the child calls: counts by state and by operation, no arguments or results."""
+    by_state, by_operation = {}, {}
+    for s in steps:
+        by_state[s.get("state")] = by_state.get(s.get("state"), 0) + 1
+        op = f'{s.get("project_id")}/{s.get("operation_id")}'
+        by_operation[op] = by_operation.get(op, 0) + 1
+    return {"count": len(steps), "by_state": dict(sorted(by_state.items())),
+            "by_operation": dict(sorted(by_operation.items()))}
 
 
 def _inv_row(r: sqlite3.Row) -> dict:
