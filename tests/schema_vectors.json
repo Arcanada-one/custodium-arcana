@@ -1,0 +1,461 @@
+{
+ "about": "Shared schema-policy vectors for custodium-arcana tests/schema_vectors.json and custodium-programs tests/schema_vectors.json; the two copies must stay byte-identical. Policy: Draft 2020-12 only (omitted $schema means 2020-12); every $ref/$dynamicRef resolves inside the schema itself; nothing is retrieved from files or the network.",
+ "vectors": [
+  {
+   "invalid": [
+    {
+     "value": "7"
+    }
+   ],
+   "name": "local-pointer",
+   "schema": {
+    "$defs": {
+     "value": {
+      "type": "integer"
+     }
+    },
+    "properties": {
+     "value": {
+      "$ref": "#/$defs/value"
+     }
+    },
+    "required": [
+     "value"
+    ],
+    "type": "object"
+   },
+   "valid": [
+    {
+     "value": 7
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "a": "1"
+    }
+   ],
+   "name": "ref-to-own-id",
+   "schema": {
+    "$defs": {
+     "i": {
+      "type": "integer"
+     }
+    },
+    "$id": "https://custodium.invalid/own.json",
+    "properties": {
+     "a": {
+      "$ref": "https://custodium.invalid/own.json#/$defs/i"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "a": 1
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "a": "1"
+    }
+   ],
+   "name": "ref-to-embedded-id",
+   "schema": {
+    "$defs": {
+     "e": {
+      "$id": "https://custodium.invalid/emb.json",
+      "type": "integer"
+     }
+    },
+    "properties": {
+     "a": {
+      "$ref": "https://custodium.invalid/emb.json"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "a": 1
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "x": {
+      "v": "1"
+     }
+    }
+   ],
+   "name": "relative-ref-inside-embedded-resource",
+   "schema": {
+    "$defs": {
+     "inner": {
+      "$defs": {
+       "n": {
+        "type": "integer"
+       }
+      },
+      "$id": "https://custodium.invalid/inner.json",
+      "properties": {
+       "v": {
+        "$ref": "#/$defs/n"
+       }
+      },
+      "type": "object"
+     }
+    },
+    "properties": {
+     "x": {
+      "$ref": "https://custodium.invalid/inner.json"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "x": {
+      "v": 1
+     }
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    1
+   ],
+   "name": "unreferenced-embedded-resource-with-relative-ref",
+   "schema": {
+    "$defs": {
+     "inner": {
+      "$defs": {
+       "n": {
+        "type": "integer"
+       }
+      },
+      "$id": "https://custodium.invalid/alone.json",
+      "properties": {
+       "v": {
+        "$ref": "#/$defs/n"
+       }
+      },
+      "type": "object"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {}
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "child": 1
+    }
+   ],
+   "name": "recursive-root",
+   "schema": {
+    "properties": {
+     "child": {
+      "$ref": "#"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "child": {}
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "a": "1"
+    }
+   ],
+   "name": "anchor",
+   "schema": {
+    "$defs": {
+     "x": {
+      "$anchor": "num",
+      "type": "integer"
+     }
+    },
+    "properties": {
+     "a": {
+      "$ref": "#num"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "a": 1
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "b": 1
+    }
+   ],
+   "name": "ref-text-in-annotations-ignored",
+   "schema": {
+    "properties": {
+     "a": {
+      "default": {
+       "$ref": "https://custodium.invalid/default.json"
+      },
+      "examples": [
+       {
+        "$ref": "file:///custodium-sentinel/example.json"
+       }
+      ],
+      "type": "object"
+     },
+     "b": {
+      "const": {
+       "$ref": "https://custodium.invalid/const.json"
+      }
+     },
+     "c": {
+      "enum": [
+       {
+        "$ref": "file:///custodium-sentinel/enum.json"
+       }
+      ]
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "b": {
+      "$ref": "https://custodium.invalid/const.json"
+     }
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "a": 1
+    }
+   ],
+   "name": "explicit-2020-12",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "dependentRequired": {
+     "a": [
+      "b"
+     ]
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "a": 1,
+     "b": 2
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "a": 1
+    }
+   ],
+   "name": "explicit-2020-12-trailing-hash",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema#",
+    "dependentRequired": {
+     "a": [
+      "b"
+     ]
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "a": 1,
+     "b": 2
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "name": "outside-file-ref",
+   "schema": {
+    "properties": {
+     "value": {
+      "$ref": "file:///custodium-sentinel/external.schema.json"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "outside-https-ref",
+   "schema": {
+    "properties": {
+     "value": {
+      "$ref": "https://custodium.invalid/external.schema.json"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "unresolved-local-pointer",
+   "schema": {
+    "properties": {
+     "value": {
+      "$ref": "#/$defs/missing"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "outside-ref-in-unvisited-branch",
+   "schema": {
+    "anyOf": [
+     true,
+     {
+      "$ref": "https://custodium.invalid/branch.json"
+     }
+    ],
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "outside-dynamic-ref",
+   "schema": {
+    "properties": {
+     "a": {
+      "$dynamicRef": "https://custodium.invalid/meta.json#node"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "root-draft-07",
+   "schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "dependentRequired": {
+     "a": [
+      "b"
+     ]
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "embedded-resource-draft-07",
+   "schema": {
+    "$defs": {
+     "e7": {
+      "$id": "https://custodium.invalid/e7.json",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "dependentRequired": {
+       "a": [
+        "b"
+       ]
+      },
+      "type": "object"
+     }
+    },
+    "properties": {
+     "x": {
+      "$ref": "https://custodium.invalid/e7.json"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "plain-subschema-draft-07",
+   "schema": {
+    "properties": {
+     "x": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "http-variant-of-2020-12",
+   "schema": {
+    "$schema": "http://json-schema.org/draft/2020-12/schema",
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "non-string-dialect",
+   "schema": {
+    "$schema": 7,
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "ref-into-annotation-reaches-draft-07",
+   "schema": {
+    "properties": {
+     "a": {
+      "default": {
+       "$schema": "http://json-schema.org/draft-07/schema#",
+       "type": "integer"
+      }
+     },
+     "b": {
+      "$ref": "#/properties/a/default"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "invalid-keyword-value",
+   "schema": {
+    "properties": {
+     "a": {
+      "type": "nonsense"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  }
+ ]
+}

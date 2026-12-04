@@ -18,6 +18,7 @@ from typing import Any, Iterable
 import jsonschema
 
 from .digest import digest, digest_bytes
+from .schemas import admit as admit_schema
 from .errors import INVALID_REQUEST, INVOCATION_CLAIMED, CustodiumError
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
@@ -67,11 +68,7 @@ def _check_id(value: Any, what: str) -> str:
 def _check_schema(value: Any, what: str) -> dict:
     if not isinstance(value, dict) or value.get("type") != "object":
         raise CustodiumError(INVALID_REQUEST, f"{what} must be a JSON Schema with type object")
-    try:
-        jsonschema.Draft202012Validator.check_schema(value)
-    except jsonschema.SchemaError as exc:
-        raise CustodiumError(INVALID_REQUEST, f"{what} is not a valid JSON Schema: {exc.message}") from None
-    return value
+    return admit_schema(value, what)
 
 
 def signature(body: dict) -> dict:
@@ -126,7 +123,7 @@ class Catalog:
         _check_schema(body.get("input_schema"), "input_schema")
         if not isinstance(body.get("output_schema"), dict):
             raise CustodiumError(INVALID_REQUEST, "output_schema must be a JSON Schema")
-        jsonschema.Draft202012Validator.check_schema(body["output_schema"])
+        admit_schema(body["output_schema"], "output_schema")
         if body.get("risk_class") not in RISK_ORDER or body.get("idempotency") not in IDEMPOTENCY:
             raise CustodiumError(INVALID_REQUEST, "risk_class or idempotency is not a declared value")
         sig = digest(signature(body))
@@ -171,7 +168,7 @@ class Catalog:
                 if not isinstance(doc.get(key), str) or not doc[key]:
                     raise CustodiumError(INVALID_REQUEST, f"{oid}: doc.{key} is required")
             _check_schema(ex.get("input_schema"), f"{oid}: exec.input_schema")
-            jsonschema.Draft202012Validator.check_schema(ex.get("output_schema", {}))
+            admit_schema(ex.get("output_schema", {}), f"{oid}: exec.output_schema")
             if ex.get("risk_class") not in RISK_ORDER or ex.get("idempotency") not in IDEMPOTENCY:
                 raise CustodiumError(INVALID_REQUEST, f"{oid}: risk_class or idempotency is not a declared value")
             adapter = ex.get("adapter")
@@ -326,7 +323,7 @@ class Catalog:
         if not rev:
             raise CustodiumError(INVALID_REQUEST, "revision is required")
         _check_schema(manifest.get("input_schema"), "program input_schema")
-        jsonschema.Draft202012Validator.check_schema(manifest.get("output_schema", {}))
+        admit_schema(manifest.get("output_schema", {}), "program output_schema")
         requires = manifest.get("requires")
         if not isinstance(requires, list) or not requires:
             raise CustodiumError(INVALID_REQUEST, "requires must list at least one interface")

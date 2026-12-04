@@ -11,7 +11,7 @@ from typing import Any
 
 import jsonschema
 
-from . import PROFILE
+from . import PROFILE, schemas
 from .catalog import RISK_ORDER, Catalog, now, signature
 from .adapters import caller_binding, has_caller_binding, is_personal
 from .digest import digest
@@ -46,8 +46,14 @@ def _tokens(text: str) -> set[str]:
     return set(TOKEN_RE.findall(text.lower()))
 
 
+def _admitted(schema: Any, what: str) -> Any:
+    """A stored schema is checked against the current policy again before it is used (C69/C205): a row admitted
+    by an older revision must not acquire file/network retrieval or another dialect at runtime."""
+    return schemas.admit(schema, f"{what}: the stored schema is no longer admitted;", UNAVAILABLE)
+
+
 def _validate_args(schema: dict, args: Any, what: str) -> None:
-    v = jsonschema.Draft202012Validator(schema)
+    v = schemas.closed_validator(_admitted(schema, what))
     errors = sorted(v.iter_errors(args), key=lambda e: list(e.path))
     if not errors:
         return
@@ -291,6 +297,7 @@ class Gateway:
             raise CustodiumError(STALE_CONTRACT, "the program contract changed; describe it again",
                                  current_revision=p["revision"], current_contract_digest=p["contract_digest"])
         args = req.get("arguments") or {}
+        _admitted(p["manifest"].get("output_schema", {}), program_id + " output")
         _validate_args(p["manifest"]["input_schema"], args, program_id)
         request = {"kind": "program", "program_id": program_id, "revision": p["revision"],
                    "contract_digest": p["contract_digest"], "arguments": args}
@@ -444,6 +451,7 @@ class Gateway:
             if not self.policy.allows(actor, pid, risk):
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
                                      project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
+            _admitted(op["exec"].get("output_schema", {}), op["operation_id"] + " output")  # before any dispatch
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
             # refuses a caller without its own binding before any dispatch. The binding is part of the executable
             # contract digest, so the call-key rule below already stops a remapped resume from dispatching.
@@ -622,18 +630,26 @@ class Gateway:
 
     def _record(self, step: dict, op: dict, result: Any, inv_id: str, reconciled: bool = False) -> Any:
         try:
-            jsonschema.validate(result, op["exec"]["output_schema"])
-        except jsonschema.ValidationError:
+            # the explicit 2020-12 class and the closed registry; jsonschema.validate chose the class from $schema
+            # and fetched unknown references. A schema refused here (only a legacy row can reach this after the
+            # pre-dispatch check) keeps the same effect handling as a malformed answer.
+            errors = next(schemas.closed_validator(_admitted(op["exec"]["output_schema"], op["operation_id"] + " output"))
+                          .iter_errors(result), None)
+        except CustodiumError:
+            errors = "policy"
+        if errors is not None:
             step["response_digest"] = digest(result)
             step["response_valid"] = False
+            why = ("the stored output schema is no longer admitted, so the answer cannot be checked" if errors == "policy"
+                   else "the target answered outside the declared output schema")
             if op["exec"]["risk_class"] == "read":
                 step["state"] = "failed"
-                raise CustodiumError(UPSTREAM_ERROR, "the target answered outside the declared output schema") from None
-            # A malformed answer does not show that a write was not applied. Keep it as an unknown effect;
-            # the raw answer is neither stored nor released.
+                raise CustodiumError(UPSTREAM_ERROR, why) from None
+            # A malformed or uncheckable answer does not show that a write was not applied. Keep it as an unknown
+            # effect; the raw answer is neither stored nor released.
             step["state"] = "outcome_unknown"
-            raise CustodiumError(OUTCOME_UNKNOWN, "the target answered a write outside the declared output schema; "
-                                 "the effect may have applied", invocation_id=inv_id) from None
+            raise CustodiumError(OUTCOME_UNKNOWN, f"{why}; the write's effect may have applied",
+                                 invocation_id=inv_id) from None
         step["state"] = "succeeded"
         step["result_digest"] = digest(result)
         step["_result"] = result
