@@ -28,7 +28,7 @@
       "preparation_dependencies": [],
       "live_dependencies": [],
       "scope": "Source-only reusable-program library, parameterized packages, ownership and lifecycle metadata.",
-      "qualification": "Independent repository/bootstrap evidence is not yet verified here."
+      "qualification": "Source-only LIB-01 is accepted at custodium-programs 3d3f17bcf466a38bdac9e04613488f56f773a867. Import, runtime admission and lifecycle integration remain LIB-02."
     },
     {
       "id": "LIB-02",

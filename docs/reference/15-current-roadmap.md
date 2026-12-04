@@ -1,6 +1,6 @@
 # Current roadmap: reusable methods and outcome resolution
 
-Documentation amendment: 2026-12-03. Runtime baseline: portable gateway 0.3.2. This is a delivery map, not native task status or evidence of ecosystem completion.
+Documentation amendment: 2026-12-04. Runtime baseline: portable gateway 0.3.2. This is a delivery map, not native task status or evidence of ecosystem completion.
 
 ## 1. Scope and what exists
 
@@ -36,7 +36,7 @@ The machine-readable [program-library roadmap](../../specifications/program-libr
 ## 3. Immediate implementation order
 
 1. **Close the existing core's personal-identity and authorization evidence.** Verify two distinct authorized callers, changed or revoked bindings, dependent-step checks immediately before dispatch, result release and recovery. Reuse existing narrow Mailbox integration; do not wait for a general research platform before completing it.
-2. **Establish the source-only program library and episode telemetry in parallel.** Separate source from runnable deployment, credentials and production data. Pin contracts and program digests. Record worker/model costs before claiming savings.
+2. **Import the accepted source-only library and establish episode telemetry in parallel.** The [public MIT library](https://github.com/Arcanada-one/custodium-programs/tree/3d3f17bcf466a38bdac9e04613488f56f773a867) satisfies LIB-01's source-only boundary. LIB-02 now connects immutable packages to runtime admission, selective invalidation and archive recovery. Keep source publication separate from executable admission; record worker/model costs before claiming savings.
 3. **Integrate bounded standard reads.** File metadata/content, message list/read and named database queries receive parameter schemas, resource policies, fresh-data tests and typed errors. Do not create a separate source file for each date, folder, recipient or caller.
 4. **Extend reusable effects and outcome resolution.** Preserve the current three MCP tools. Introduce a separately versioned outcome operation or internal resolver port; do not add fields to strict CapabilityRequest v1. Use durable pending state and delegated workers only within current authority and budget. Admit checked methods before reuse.
 5. **Connect knowledge and run the paired experiments.** Talomnia supplies roles/skills/blueprints; authorized search supplies derived candidate retrieval; the knowledge owner supplies hypotheses and acceptance criteria. Measure model use, correctness, latency, resources and cost across the complete declared boundary.
@@ -59,6 +59,10 @@ See [acceptance criteria](08-acceptance.md), [client qualification](12-client-co
 ## 5. Reporting and publication
 
 Keep these states separate: design adopted, source integrated, adapter exercised, consumer migrated and production evidenced. Runtime source or a synthetic delivery smoke does not prove personal OAuth access, every collective's migration or all-project coverage.
+
+Source-only milestone: LIB-01 is accepted at [custodium-programs 3d3f17b](https://github.com/Arcanada-one/custodium-programs/commit/3d3f17bcf466a38bdac9e04613488f56f773a867): public MIT source library, versioned package and lifecycle schemas, one parameterized example and focused closure corrections. The evidence view is 1 of 12 complete, 11 remaining. This is not native task status, runtime admission or ecosystem migration. LIB-02 integration and personal end-to-end qualification remain open.
+
+The unchanged six execution stages are not six completed releases. The 1/12 count is a package evidence view, not a weighted percentage of effort or functional coverage.
 
 For each accepted change record exact source, checks, applicable artifact and served revision through the deployment owner's existing process. Documentation in this repository is public; private operational identifiers, host topology, production logs and editorial notes stay in their authorized systems. Public documentation changes follow the same coordinated main publication and exact-artifact requirements where the deployment pipeline applies.
 
