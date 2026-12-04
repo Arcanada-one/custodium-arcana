@@ -9,6 +9,7 @@ description = "Custodium: a portable three-method MCP gateway (search, describe,
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
+classifiers = ["Operating System :: POSIX :: Linux"]
 dependencies = [
   "mcp>=1.25,<2",
   "jsonschema>=4.20,<5",

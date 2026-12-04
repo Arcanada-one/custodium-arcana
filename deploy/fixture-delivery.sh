@@ -178,15 +178,23 @@ fallback_qualified() {  # <revision>: the retained wheel matches the release's o
 }
 
 publish_receipt() {  # <smoke receipt> <release dir> <tree> <final receipt>; atomic replace, never in place
-  local tmp
+  local tmp obs
   tmp=$(mktemp "$(dirname "$4")/.receipt.XXXXXX") || return 1
-  python3 -I - "$1" "$2/artifact/SHA256SUMS" "$3" > "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
+  # OBS-01: counts of the invocation observations this release's catalog holds after the checks, read read-only by
+  # the release's own CLI. A release without that command, or an unreadable catalog, is recorded as not readable;
+  # it never fails a delivery.
+  obs=$("$2/venv/bin/custodium" observations --catalog "$2/data/catalog.db" --summary 2>/dev/null) || obs='{"readable": false}'
+  python3 -I - "$1" "$2/artifact/SHA256SUMS" "$3" "$obs" > "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 smoke, sums, tree = sys.argv[1:4]
 r = json.load(open(smoke))
 digest, name = open(sums).read().split()[:2]
 r["artifact"] = {"file": name, "sha256": digest}
 r["source_tree"] = tree or None
+try:
+    r["invocation_observations"] = json.loads(sys.argv[4])
+except ValueError:
+    r["invocation_observations"] = {"readable": False}
 print(json.dumps(r, indent=1, sort_keys=True))
 PY
   [ -n "${CUSTODIUM_FIXTURE_RECEIPT_FAULT:-}" ] && { log "injected receipt publication fault"; rm -f "$tmp"; return 1; }

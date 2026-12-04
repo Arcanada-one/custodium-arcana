@@ -85,8 +85,15 @@ def _git(library: str, *args: str, limit: int) -> bytes:
     never block: both pipes and the child's exit (a pidfd, which does not reap it) are multiplexed, so a descendant
     that inherited a pipe cannot hold the reader past the deadline. git runs in its own session; on every exit path
     the whole process group is killed before the leader is reaped, so the group id cannot have been recycled.
-    A descendant that leaves the session is outside this group: it is not killed, but it no longer delays the
-    return. The body is read in bounded chunks and never truncated-then-parsed; stderr keeps its first 200 bytes."""
+    A descendant that leaves the session is outside this group and is not killed. If it holds a pipe open, the read
+    never reaches end of file, so the call is refused at the deadline even when git itself has already exited 0 with
+    its output: output without an end of file is not accepted as complete (C366). The return is bounded either way.
+    The body is read in bounded chunks and never truncated-then-parsed; stderr keeps its first 200 bytes.
+
+    Linux only: the exit is observed through os.pidfd_open (Linux 5.3+). Elsewhere the import is refused before git
+    is started; nothing else in the gateway depends on it."""
+    if not hasattr(os, "pidfd_open"):
+        raise _refuse("library import needs Linux (os.pidfd_open); this platform is not supported")
     deadline = time.monotonic() + GIT_TIMEOUT_S
     proc = subprocess.Popen([*GIT, "-C", library, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=_git_env(), start_new_session=True)

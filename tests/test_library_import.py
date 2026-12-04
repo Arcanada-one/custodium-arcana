@@ -528,6 +528,11 @@ def _gone(pid, within=2.0):
     ("sleep 30 & echo $! $$ > \"$PIDS\"; printf ok", "ok"),
     # a descendant that left the session is outside the owned group: not killed, but it cannot delay the return
     ("setsid sleep 30 & echo $! $$ > \"$PIDS\"; wait", "escaped"),
+    # C366: git already exited 0 with its output, a descendant outside the session still holds the pipes. The read
+    # never reaches end of file, so the output is not accepted: refused at the deadline, the outsider not killed
+    # (the leader waits for the outsider's marker: one that has not left the session yet is still killed with the group)
+    ("setsid sh -c 'echo up > \"$PIDS.up\"; exec sleep 30' & echo $! $$ > \"$PIDS\"; "
+     "while [ ! -s \"$PIDS.up\" ]; do sleep 0.01; done; printf ok", "escaped"),
 ])
 def test_deadline_holds_with_a_descendant_owning_the_pipes(lib, monkeypatch, tmp_path, script, outcome):
     pids_file = tmp_path / "pids"
@@ -553,6 +558,16 @@ def test_deadline_holds_with_a_descendant_owning_the_pipes(lib, monkeypatch, tmp
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_platform_without_pidfd_is_refused_before_git_starts(lib, monkeypatch):
+    """C366: the reader is Linux only; elsewhere it refuses instead of failing after the spawn."""
+    started = []
+    monkeypatch.setattr(library_import.subprocess, "Popen", lambda *a, **k: started.append(a))
+    monkeypatch.delattr(library_import.os, "pidfd_open")
+    with pytest.raises(CustodiumError) as ei:
+        library_import._git(str(lib.root), "cat-file", "blob", "x", limit=10)
+    assert "needs Linux" in ei.value.message and started == []
 
 
 def test_integral_number_size_declaration_is_admitted(iso, lib):

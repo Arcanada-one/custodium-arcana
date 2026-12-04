@@ -1,0 +1,53 @@
+# Invocation observations
+
+Status: local capture only, 2026-12-04. Nothing here is exported, ingested by a central store or reconciled with usage data. Those parts of OBS-01 are not built.
+
+## What is recorded
+
+Every committed transition of the invocation ledger writes one fact to the `invocation_observations` table in the same SQLite transaction. A transition that is rolled back or lost to another holder leaves no fact, and a fact that cannot be written rolls the transition back. The table has its own sequence. It is not the catalog outbox, so invocation activity never moves `catalog_revision` or the catalog event stream.
+
+Schema id: `custodium.invocation-observation/2`.
+
+| Field | Meaning |
+|---|---|
+| `seq`, `observed_at` | Position in the observation sequence and the time of the transition. |
+| `kind` | `ledger_create`, `ledger_claim` (a takeover, resume or cancel) or `ledger_update` (a write by the current holder). |
+| `invocation_id`, `generation`, `state` | The invocation, its holder generation and its state after the transition. |
+| `request_digest`, `request` | On `ledger_create`: the digest of the request and what it was admitted against: kind, program or operation identity, revision and contract digest. Never the arguments. |
+| `logical_steps` | Snapshot of the stored child steps: `count`, `by_state`, `by_operation` and one `items` entry per call key. |
+| `from_states`, `error_code` | For a claim: the states it could take over. The error code of a failed or unknown outcome, without its message. |
+| `result_present`, `result_declares_complete` | Whether a result was stored, and the result's own top-level boolean `complete`, or null when it declares none. |
+| `not_observed` | The measures this fact does not contain. |
+
+An `items` entry holds `call` (round and index of the call key), `project_id`, `operation_id`, the `contract_digest` the step was bound to, `risk_class`, `state`, `personal_binding` (whether a personal credential binding was used; never its fingerprint) and `reconciled`.
+
+## How to read it
+
+- **A logical step is not a dispatch.** The gateway stores one step per call key and replaces it on a retry. A resumed step may be invoked again or reconciled instead. The step count therefore does not say how many requests left an adapter. Dispatch attempts, reconciliation calls, usage, cost and elapsed time are not observed.
+- **Snapshots are cumulative.** Each fact carries the whole step view at that moment. Adding the counts of several facts of one invocation counts the same step several times. Use the last fact of each invocation.
+- **Succeeded is not complete.** A succeeded invocation is a finished program run. A result with `complete` false carries a continuation and is a partial answer, not an accepted episode.
+- **Refusals before the ledger are absent.** A request refused before an invocation is created (an unknown program, invalid program arguments, a stale contract digest) writes no ledger row and no fact. A child call refused after the invocation exists is recorded as a `failed` transition with zero logical steps.
+- **Value-free.** Facts hold identities, digests of contracts, states and counts. Argument and result digests stay in the ledger, because a digest of a small argument set can be guessed.
+
+`custodium.invocation-observation/1` was written only by revision `1d5d880b`. It carried the same summary (without `items`) under the name `steps`. The reader returns such a fact with its original schema id and the summary under `logical_steps`.
+
+## Reading
+
+```
+custodium observations --catalog <catalog.db> [--since SEQ] [--limit N] [--summary]
+```
+
+The command opens the catalog file read-only: no schema statement, no journal-mode change, no write lock. It can run beside a serving process under the same account. `--summary` prints one object of counts; `final_logical_steps` adds the last snapshot of each invocation.
+
+There is no network route for observations. The fixture delivery adds the summary of the delivered release's catalog to its receipt as `invocation_observations`, or `{"readable": false}` when the release has no such command or the catalog cannot be read.
+
+## Transaction failures
+
+The catalog uses one shared connection. WAL is requested when the catalog is opened and the resulting mode is kept in `Catalog.journal_mode`; an in-memory catalog reports `memory`, and a file that cannot change mode keeps its rollback journal.
+
+- A COMMIT that fails with the transaction still open (a busy rollback-journal catalog) is rolled back before the connection is used again. The original error is reported with a note naming the resolution.
+- A COMMIT that fails with no transaction left is ambiguous. Nothing is claimed about it; the next read states what is durable.
+- If the rollback itself fails, the connection is quarantined: reads and writes answer `UNAVAILABLE` until the process reopens the catalog.
+- An error raised inside a transaction is never replaced by a cleanup error.
+
+A failure to record a result after an adapter call leaves the invocation `running` with its pre-dispatch step. A later takeover marks that step `outcome_unknown` and applies the operation's idempotency rule, so a write without idempotency or reconciliation is not sent again.

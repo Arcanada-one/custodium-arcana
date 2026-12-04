@@ -49,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--catalog", required=True)
     ev.add_argument("--since", type=int, default=0)
 
+    ob = sub.add_parser("observations", help="print value-free invocation observations after a sequence number; "
+                        "opens the catalog read-only, so it is safe beside a serving process")
+    ob.add_argument("--catalog", required=True)
+    ob.add_argument("--since", type=int, default=0)
+    ob.add_argument("--limit", type=int, default=500)
+    ob.add_argument("--summary", action="store_true", help="one JSON object of counts instead of the facts")
+
     srv = sub.add_parser("serve", help="serve MCP over streamable HTTP")
     srv.add_argument("--catalog", required=True)
     srv.add_argument("--policy", required=True, help="FilePolicy JSON (default deny)")
@@ -81,6 +88,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "events":
             for e in Catalog(args.catalog).events_since(args.since):
                 print(json.dumps(e, sort_keys=True))
+        elif args.cmd == "observations":
+            from .catalog import read_observations, summarize_observations
+
+            obs = read_observations(args.catalog, args.since, args.limit)
+            if args.summary:
+                print(json.dumps({**summarize_observations(obs), "since": args.since, "limit": args.limit},
+                                 sort_keys=True))
+            else:
+                for o in obs:
+                    print(json.dumps(o, sort_keys=True))
         elif args.cmd == "serve":
             import uvicorn
 

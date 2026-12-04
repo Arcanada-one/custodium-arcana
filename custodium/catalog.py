@@ -19,7 +19,7 @@ import jsonschema
 
 from .digest import digest, digest_bytes
 from .schemas import admit as admit_schema
-from .errors import INVALID_REQUEST, INVOCATION_CLAIMED, CustodiumError
+from .errors import INVALID_REQUEST, INVOCATION_CLAIMED, UNAVAILABLE, CustodiumError
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privileged": 3}
@@ -63,7 +63,14 @@ CREATE TABLE IF NOT EXISTS invocation_observations (
 # It is a separate table, never the catalog outbox, whose MAX(seq) is catalog_revision: invocation activity must not
 # move the catalog revision or its event stream. Facts are value-free (digests, states, counts); usage, cost and
 # elapsed resources are not observed here and stay absent, not zero.
-OBSERVATION_SCHEMA = "custodium.invocation-observation/1"
+# /2 (C201/C85): the child-call view is named logical_steps. It is a snapshot of the stored steps at that transition:
+# one entry per call key, replaced on a retry. It is not a count of adapter dispatches or reconciliations, and
+# snapshots of one invocation are cumulative, never additive. /1 facts (written by 1d5d880b only) carried the same
+# summary under "steps"; the reader returns them under the /2 name and keeps their schema id.
+OBSERVATION_SCHEMA = "custodium.invocation-observation/2"
+OBSERVATION_SCHEMA_1 = "custodium.invocation-observation/1"
+# What a /2 fact never contains, stated in every fact so that absence is not read as zero.
+NOT_OBSERVED = ("adapter_dispatch_attempts", "reconcile_calls", "usage", "cost", "elapsed", "refusals_before_ledger")
 
 _META_SCHEMA = jsonschema.Draft202012Validator.META_SCHEMA
 
@@ -95,7 +102,10 @@ class Catalog:
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
+        # WAL is requested, not assumed: an in-memory catalog answers "memory", and a file whose mode cannot change
+        # keeps its rollback journal. Transaction recovery below is qualified for all three (C85).
+        self.journal_mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        self._quarantined: str | None = None
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(invocations)")}
@@ -105,7 +115,31 @@ class Catalog:
     def _q(self, sql: str, params: tuple = ()) -> "_Rows":
         """Reads take the same lock as write transactions, so a reader never sees half a publication."""
         with self._lock:
+            self._usable()
             return _Rows(self.db.execute(sql, params).fetchall())
+
+    def _usable(self) -> None:
+        if self._quarantined is not None:
+            raise CustodiumError(UNAVAILABLE, "the catalog connection is quarantined: " + self._quarantined)
+
+    def _resolve_owned_tx(self) -> str:
+        """After a failed COMMIT or a failed body: leave no transaction of ours on the shared connection (C85).
+
+        A COMMIT refused as busy (a rollback-journal catalog with a reader) keeps the transaction open. Left so,
+        every read on this connection would see the uncommitted rows and the next BEGIN would fail. Never raises:
+        the caller's original error stays the one reported. A rollback that itself fails cannot be resolved here,
+        so the connection is quarantined and refuses reads and writes until the process reopens the catalog."""
+        try:
+            if not self.db.in_transaction:
+                return "none_active"  # SQLite already ended it; which way is for the next read to establish
+            self.db.execute("ROLLBACK")
+            if not self.db.in_transaction:
+                return "rolled_back"
+            why = "a transaction is still open after ROLLBACK"
+        except BaseException as exc:  # noqa: BLE001 - nothing may replace the original error
+            why = f"ROLLBACK failed with {type(exc).__name__}"
+        self._quarantined = why + "; restart the service to reopen the catalog"
+        return "quarantined"
 
     # ---------------------------------------------------------------- transactions
     def _tx(self):
@@ -115,6 +149,7 @@ class Catalog:
             def __enter__(self_inner):
                 catalog._lock.acquire()
                 try:
+                    catalog._usable()
                     catalog.db.execute("BEGIN IMMEDIATE")
                 except BaseException:
                     # __exit__ never runs when entry fails: release here and keep the original error (C217)
@@ -124,7 +159,17 @@ class Catalog:
 
             def __exit__(self_inner, exc_type, exc, tb):
                 try:
-                    catalog.db.execute("COMMIT" if exc_type is None else "ROLLBACK")
+                    if exc_type is not None:
+                        catalog._resolve_owned_tx()  # the body's error propagates unchanged
+                    else:
+                        try:
+                            catalog.db.execute("COMMIT")
+                        except BaseException as failed:
+                            # The original error is re-raised with the resolution attached. "none_active" is an
+                            # ambiguous commit: the caller must read the row again before acting on either outcome.
+                            failed.add_note("custodium: owned transaction after failed COMMIT: "
+                                            + catalog._resolve_owned_tx())
+                            raise
                 finally:
                     catalog._lock.release()
                 return False
@@ -450,14 +495,14 @@ class Catalog:
     # ---------------------------------------------------------------- invocation observations (OBS-01)
     def _observe(self, db: sqlite3.Connection, kind: str, invocation_id: str, generation: int, **fact: Any) -> None:
         fact = {"schema": OBSERVATION_SCHEMA, "kind": kind, "invocation_id": invocation_id, "generation": generation,
-                **fact}
+                "not_observed": list(NOT_OBSERVED), **fact}
         db.execute("INSERT INTO invocation_observations (invocation_id, generation, kind, fact, created_at) "
                    "VALUES (?,?,?,?,?)", (invocation_id, generation, kind, json.dumps(fact, sort_keys=True), now()))
 
     def observations_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
         rows = self._q("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
                        (seq, limit)).fetchall()
-        return [{"seq": r["seq"], "observed_at": r["created_at"], **json.loads(r["fact"])} for r in rows]
+        return [{"seq": r["seq"], "observed_at": r["created_at"], **_read_fact(json.loads(r["fact"]))} for r in rows]
 
     # ---------------------------------------------------------------- ledger
     def ledger_get(self, invocation_id: str) -> dict | None:
@@ -478,7 +523,8 @@ class Catalog:
                  None, None, now(), now()),
             )
             self._observe(db, "ledger_create", inv["invocation_id"], 1, state=inv["state"],
-                          request_digest=inv["request_digest"], steps=_step_summary(inv["steps"]))
+                          request_digest=inv["request_digest"], request=_request_binding(inv["request"]),
+                          logical_steps=_step_summary(inv["steps"]))
         inv["generation"] = 1
 
     def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
@@ -510,7 +556,7 @@ class Catalog:
                 return None  # a stale claim changes nothing and is not observed
             row = db.execute("SELECT steps FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
             self._observe(db, "ledger_claim", invocation_id, generation + 1, state=state,
-                          from_states=sorted(from_states), steps=_step_summary(json.loads(row["steps"])),
+                          from_states=sorted(from_states), logical_steps=_step_summary(json.loads(row["steps"])),
                           error_code=None if error is None else error.get("code"))
             return generation + 1
 
@@ -527,19 +573,90 @@ class Catalog:
             if cur.rowcount != 1:
                 raise CustodiumError(INVOCATION_CLAIMED, "another call took this invocation over; this one stopped",
                                      invocation_id=invocation_id)
-            self._observe(db, "ledger_update", invocation_id, generation, state=state, steps=_step_summary(steps),
-                          result_present=result is not None, error_code=None if error is None else error.get("code"))
+            self._observe(db, "ledger_update", invocation_id, generation, state=state,
+                          logical_steps=_step_summary(steps), result_present=result is not None,
+                          result_declares_complete=_declared_complete(result),
+                          error_code=None if error is None else error.get("code"))
 
 
 def _step_summary(steps: list) -> dict:
-    """Value-free view of the child calls: counts by state and by operation, no arguments or results."""
-    by_state, by_operation = {}, {}
+    """Value-free view of the stored child steps: counts and one item per call key, no arguments or results.
+
+    A stored step is a logical child call. The gateway replaces the step of a call key on a retry and may then
+    reconcile instead of invoking, so neither the count nor the items state how many requests left an adapter.
+    An item names the position (round:index of the call key), the operation and the executable contract it was
+    bound to, whether a personal credential binding was used, and its state. Argument and result digests stay in
+    the ledger: a digest of a small argument set can be guessed, so it is not copied into an exported fact."""
+    by_state, by_operation, items = {}, {}, []
     for s in steps:
         by_state[s.get("state")] = by_state.get(s.get("state"), 0) + 1
         op = f'{s.get("project_id")}/{s.get("operation_id")}'
         by_operation[op] = by_operation.get(op, 0) + 1
+        items.append({"call": ":".join(str(s.get("call_key", "")).split(":")[-2:]), "project_id": s.get("project_id"),
+                      "operation_id": s.get("operation_id"), "contract_digest": s.get("contract_digest"),
+                      "risk_class": s.get("risk_class"), "state": s.get("state"),
+                      "personal_binding": s.get("_binding") is not None, "reconciled": bool(s.get("reconciled"))})
     return {"count": len(steps), "by_state": dict(sorted(by_state.items())),
-            "by_operation": dict(sorted(by_operation.items()))}
+            "by_operation": dict(sorted(by_operation.items())), "items": items}
+
+
+def _request_binding(request: dict) -> dict:
+    """What the invocation was admitted against: identities and the contract digest, never the arguments."""
+    keys = ("kind", "program_id", "project_id", "operation_id", "revision", "contract_digest")
+    return {k: request[k] for k in keys if k in request}
+
+
+def _declared_complete(result: Any) -> bool | None:
+    """The result's own top-level boolean "complete", or None when it declares none.
+
+    A succeeded invocation is a finished program run, not an accepted episode: a result that carries
+    complete=false (a continuation follows) is a partial answer and must not be counted as a complete one."""
+    if isinstance(result, dict) and isinstance(result.get("complete"), bool):
+        return result["complete"]
+    return None
+
+
+def _read_fact(fact: dict) -> dict:
+    """/1 facts keep their schema id; their "steps" summary is the same logical view and is returned under its /2 name."""
+    if fact.get("schema") == OBSERVATION_SCHEMA_1 and "steps" in fact and "logical_steps" not in fact:
+        fact = dict(fact)
+        fact["logical_steps"] = fact.pop("steps")
+    return fact
+
+
+def read_observations(path: str | Path, seq: int = 0, limit: int = 500) -> list[dict]:
+    """Observations of a catalog file opened read-only: no schema statement, no journal-mode change, no write lock.
+    This is the reader for a catalog that another process is serving."""
+    con = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True, timeout=2.0)
+    try:
+        rows = con.execute("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
+                           (seq, limit)).fetchall()
+    finally:
+        con.close()
+    return [{"seq": r[0], "observed_at": r[2], **_read_fact(json.loads(r[1]))} for r in rows]
+
+
+def summarize_observations(obs: list[dict]) -> dict:
+    """Counts only. final_logical_steps adds the last snapshot of each invocation, never every snapshot; it is a
+    count of logical child steps, not of adapter dispatches."""
+    by_schema, by_transition, last = {}, {}, {}
+    for o in obs:
+        by_schema[o.get("schema")] = by_schema.get(o.get("schema"), 0) + 1
+        key = f'{o.get("kind")}/{o.get("state")}'
+        by_transition[key] = by_transition.get(key, 0) + 1
+        last[o.get("invocation_id")] = o
+    return {"readable": True, "count": len(obs), "max_seq": max((o["seq"] for o in obs), default=0),
+            "invocations": len(last), "by_schema": dict(sorted(by_schema.items())),
+            "by_transition": dict(sorted(by_transition.items())),
+            "final_states": dict(sorted(_count(o.get("state") for o in last.values()).items())),
+            "final_logical_steps": sum((o.get("logical_steps") or {}).get("count", 0) for o in last.values())}
+
+
+def _count(values) -> dict:
+    out: dict = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
 
 
 def _inv_row(r: sqlite3.Row) -> dict:

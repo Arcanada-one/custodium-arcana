@@ -49,6 +49,7 @@ Embeddings and non-generative rerankers have their own compute costs. A successf
 - [Outcome resolver and conditional workers](docs/reference/13-outcome-resolver.md)
 - [Evaluation and learning protocol](docs/reference/14-evaluation-and-learning.md)
 - [Current program-library and integration roadmap](docs/reference/15-current-roadmap.md)
+- [Invocation observations: local capture, reading and transaction failures](docs/reference/16-invocation-observations.md)
 - [Machine-readable contracts](specifications/README.md)
 
 ### Explanation

@@ -12,7 +12,7 @@ from custodium.errors import CustodiumError
 from custodium.gateway import Gateway
 from custodium.library_import import import_package
 from custodium.ports import FilePolicy, MemorySecrets
-from conftest import ALICE, POLICY
+from conftest import ALICE, POLICY  # noqa: F401 - gateway fixtures come from conftest
 from test_library_import import OWNER, PKG, Library, iso, lib  # noqa: F401 - fixtures
 from test_schema_policy import CountingAdapter
 
@@ -55,13 +55,29 @@ def test_reference_workload_is_captured_without_moving_the_catalog(iso, lib):
         assert mine[0]["request_digest"] == iso.ledger_get(inv["invocation_id"])["request_digest"]
         last = mine[-1]
         assert last["kind"] == "ledger_update" and last["state"] == "succeeded" and last["result_present"] is True
-        assert last["steps"]["by_operation"] == ops and last["generation"] == ledger[inv["invocation_id"]]["generation"]
-        assert all(o["schema"] == "custodium.invocation-observation/1" for o in mine)
-    final_children = sum(o["steps"]["count"] for o in obs if o["kind"] == "ledger_update" and o["state"] == "succeeded")
-    assert final_children == counter.calls == 3
+        assert last["logical_steps"]["by_operation"] == ops
+        assert last["generation"] == ledger[inv["invocation_id"]]["generation"]
+        assert all(o["schema"] == "custodium.invocation-observation/2" for o in mine)
+        # the admitted contract and each child's concrete contract, by identity and digest only
+        program = iso.program("items.titles")
+        assert mine[0]["request"] == {"kind": "program", "program_id": "items.titles", "revision": program["revision"],
+                                      "contract_digest": program["contract_digest"]}
+        for item in last["logical_steps"]["items"]:
+            op = iso.operation(item["project_id"], item["operation_id"])
+            assert item["contract_digest"] == op["contract_digest"] and item["state"] == "succeeded"
+            assert item["risk_class"] == "read" and item["personal_binding"] is False and item["reconciled"] is False
+        assert [i["call"] for i in last["logical_steps"]["items"]] == [f"{n}:0" for n in range(sum(ops.values()))]
+        # a succeeded run is not a complete episode: both results declare complete=false (a continuation follows)
+        assert inv["result"]["complete"] is False and last["result_declares_complete"] is False
+        assert all("usage" in o["not_observed"] and "adapter_dispatch_attempts" in o["not_observed"] for o in mine)
+    # On this workload nothing was retried, so the final logical steps happen to equal the adapter's own count.
+    final_logical = sum(o["logical_steps"]["count"] for o in obs
+                        if o["kind"] == "ledger_update" and o["state"] == "succeeded")
+    assert final_logical == counter.calls == 3
     # value-free: no arguments, results or titles in any fact
     allowed = {"seq", "observed_at", "schema", "kind", "invocation_id", "generation", "state", "request_digest",
-               "steps", "from_states", "error_code", "result_present"}
+               "request", "logical_steps", "from_states", "error_code", "result_present", "result_declares_complete",
+               "not_observed"}
     assert all(set(o) <= allowed for o in obs) and "Synthetic" not in repr(obs)
 
 
@@ -124,3 +140,170 @@ def test_existing_catalog_gains_the_table_without_changing_its_revision(tmp_path
     db.close()
     c = Catalog(path)
     assert c.catalog_revision() == "1" and c.observations_since(0) == []
+
+
+# ---------------------------------------------------------------- /2: logical steps, negative fixtures (C201, C85)
+def _obs(c, inv_id):
+    return [o for o in c.observations_since(0) if o["invocation_id"] == inv_id]
+
+
+def test_schema_1_fact_is_read_under_the_current_name(tmp_path):
+    """Facts written by 1d5d880b carry the summary as "steps". They keep their schema id and read as logical_steps."""
+    import json
+
+    from custodium.catalog import Catalog
+    c = Catalog(tmp_path / "c.db")
+    old = {"schema": "custodium.invocation-observation/1", "kind": "ledger_update", "invocation_id": "inv-old",
+           "generation": 1, "state": "succeeded", "result_present": True, "error_code": None,
+           "steps": {"count": 2, "by_state": {"succeeded": 2}, "by_operation": {"demo-work/tasks.list": 2}}}
+    with c._tx() as db:
+        db.execute("INSERT INTO invocation_observations (invocation_id, generation, kind, fact, created_at) "
+                   "VALUES ('inv-old', 1, 'ledger_update', ?, '2026-12-04T13:00:00Z')", (json.dumps(old),))
+    (got,) = c.observations_since(0)
+    assert got["schema"] == "custodium.invocation-observation/1" and "steps" not in got
+    assert got["logical_steps"] == old["steps"] and "not_observed" not in got  # nothing is invented for an old fact
+
+
+def test_refusal_before_dispatch_is_observed_as_a_failed_invocation_with_no_step(gateway, catalog):
+    """Negative fixture 1 (C201): the invocation is admitted to the ledger and the child call is refused before any
+    dispatch. One failed transition, zero logical steps, zero adapter calls."""
+    from test_gateway import v1_request
+
+    counter = CountingAdapter(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = counter
+    op = catalog.operation("demo-work", "tasks.list")
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, {"capability_request": v1_request(op, input={"state": "open", "limit": 2, "extra": 1})})
+    assert ei.value.code == "INVALID_ARGUMENTS" and counter.calls == 0
+    mine = _obs(catalog, ei.value.details["invocation_id"])
+    assert [(o["kind"], o["state"]) for o in mine] == [("ledger_create", "running"), ("ledger_update", "failed")]
+    assert mine[-1]["error_code"] == "INVALID_ARGUMENTS" and mine[-1]["logical_steps"]["count"] == 0
+    assert mine[-1]["result_present"] is False and mine[-1]["result_declares_complete"] is None
+    assert mine[0]["request"]["kind"] == "operation" and mine[0]["request"]["contract_digest"] == op["contract_digest"]
+    assert "extra" not in repr(mine)
+
+
+def test_unknown_outcome_then_resume_and_replay_keep_one_logical_step(gateway, catalog, fixture_adapter):
+    """Negative fixture 2 (C201): the first reply is lost, the invocation is resumed, then replayed by its key.
+    The adapter is reached twice for one logical step, so a logical step count is not a dispatch count, and the
+    snapshots of one invocation are cumulative: adding them counts the same step several times."""
+    counter = CountingAdapter(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = counter
+    req = {"program_id": "items.add", "arguments": {"project_id": "demo-work", "title": "one"}, "idempotency_key": "k-1"}
+    records = len(fixture_adapter._data["demo-work"])
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, req)
+    assert ei.value.code == "OUTCOME_UNKNOWN"
+    inv_id = ei.value.details["invocation_id"]
+    assert gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})["state"] == "succeeded"
+    mine = _obs(catalog, inv_id)
+    assert [(o["kind"], o["state"]) for o in mine] == [
+        ("ledger_create", "running"), ("ledger_update", "running"), ("ledger_update", "outcome_unknown"),
+        ("ledger_claim", "running"), ("ledger_update", "running"), ("ledger_update", "succeeded")]
+    assert [o["logical_steps"]["count"] for o in mine] == [0, 1, 1, 1, 1, 1]
+    assert [o["logical_steps"]["items"][0]["state"] for o in mine[1:]] == [
+        "dispatched", "outcome_unknown", "outcome_unknown", "dispatched", "succeeded"]
+    assert mine[2]["error_code"] == "OUTCOME_UNKNOWN" and mine[3]["generation"] == 2
+    final = mine[-1]["logical_steps"]
+    assert final["count"] == 1 and counter.calls == 2 and len(fixture_adapter._data["demo-work"]) == records + 1
+    assert sum(o["logical_steps"]["count"] for o in mine) == 5  # the additive reading, shown to be wrong
+    # replay by the same key: the stored answer, no adapter call, no new transition and so no new observation
+    assert gateway.execute(ALICE, req)["replayed"] is True
+    assert counter.calls == 2 and _obs(catalog, inv_id) == mine
+
+
+class _BusyCommit:
+    """COMMIT number `nth` fails as busy and leaves the transaction open, as a rollback-journal catalog does."""
+
+    def __init__(self, db, nth):
+        self.db, self.nth, self.commits = db, nth, 0
+
+    def __getattr__(self, name):
+        return getattr(self.db, name)
+
+    def execute(self, sql, *a):
+        if sql == "COMMIT":
+            self.commits += 1
+            if self.commits == self.nth:
+                raise sqlite3.OperationalError("database is locked")
+        return self.db.execute(sql, *a)
+
+
+@pytest.mark.parametrize("fault", ["commit_busy", "observation"])
+def test_failed_record_after_dispatch_never_repeats_an_unrepeatable_write(gateway, catalog, fixture_adapter,
+                                                                         monkeypatch, fault):
+    """C85/C217: the write is applied once, then recording its success fails (the COMMIT, or the observation insert
+    inside the same transaction). The original error is reported, the pre-dispatch step survives, no success is
+    observed or readable, and the later takeover refuses to send the write again."""
+    import custodium.gateway as gw_mod
+    from test_effects import direct_write_project
+    from test_gateway import v1_request
+
+    direct_write_project(catalog, idempotency="unsupported", fault=False)
+    counter = CountingAdapter(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = counter
+    stored = lambda: len(fixture_adapter._data.get("demo-raw", []))  # noqa: E731
+    records = stored()
+    req = v1_request(catalog.operation("demo-raw", "tasks.create"), input={"title": "once"})
+    real_db, real_observe = catalog.db, catalog._observe
+    if fault == "commit_busy":
+        catalog.db = _BusyCommit(real_db, 3)  # 1 create, 2 the pre-dispatch fence, 3 the terminal record
+        expected = "database is locked"
+    else:
+        def observe(db, kind, invocation_id, generation, **fact):
+            if fact.get("state") == "succeeded":
+                raise sqlite3.OperationalError("observation insert failed")
+            return real_observe(db, kind, invocation_id, generation, **fact)
+        monkeypatch.setattr(catalog, "_observe", observe)
+        expected = "observation insert failed"
+    with pytest.raises(sqlite3.OperationalError, match=expected):
+        gateway.execute(ALICE, {"capability_request": req})
+    catalog.db = real_db
+    monkeypatch.setattr(catalog, "_observe", real_observe)
+    assert counter.calls == 1 and stored() == records + 1
+    assert not real_db.in_transaction and catalog._quarantined is None
+    (row,) = _ledger(catalog)
+    inv_id = row["invocation_id"]
+    inv = catalog.ledger_get(inv_id)
+    # the fence write is still there; the success that was not committed is neither readable nor observed
+    assert inv["state"] == "running" and [s["state"] for s in inv["steps"]] == ["dispatched"] and inv["result"] is None
+    assert [(o["kind"], o["state"]) for o in _obs(catalog, inv_id)] == [
+        ("ledger_create", "running"), ("ledger_update", "running")]
+    assert gateway.execute(ALICE, {"mode": "status", "invocation_id": inv_id})["state"] == "running"
+    monkeypatch.setattr(gw_mod, "STALE_RUNNING_S", 0)
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})
+    assert ei.value.code == "OUTCOME_UNKNOWN" and "not retried" in ei.value.message
+    assert counter.calls == 1 and stored() == records + 1
+    after = catalog.ledger_get(inv_id)  # the takeover and its refusal are ordinary committed transactions
+    assert after["state"] == "outcome_unknown" and [s["state"] for s in after["steps"]] == ["outcome_unknown"]
+    assert _obs(catalog, inv_id)[-1]["state"] == "outcome_unknown"
+
+
+def test_read_only_reader_and_summary_beside_a_serving_catalog(gateway, catalog, capsys):
+    """The CLI reader opens the file read-only while the gateway's own connection is open, changes nothing, and its
+    summary adds the last snapshot of each invocation, not every snapshot."""
+    import json
+
+    from custodium import cli
+    from test_gateway import TITLES, run
+
+    run(gateway, ALICE, TITLES, project_id="demo-work", state="open", limit=2)
+    with pytest.raises(CustodiumError):
+        gateway.execute(ALICE, {"program_id": "items.add", "arguments": {"project_id": "demo-work", "title": "lost"}})
+    before = (catalog.catalog_revision(), catalog.snapshot_digest(), catalog.observations_since(0))
+    assert cli.main(["observations", "--catalog", catalog.path]) == 0
+    facts = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert facts == before[2]
+    assert cli.main(["observations", "--catalog", catalog.path, "--summary"]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert s["readable"] is True and s["count"] == len(facts) and s["max_seq"] == facts[-1]["seq"]
+    assert s["invocations"] == 2 and s["final_states"] == {"outcome_unknown": 1, "succeeded": 1}
+    assert s["by_schema"] == {"custodium.invocation-observation/2": len(facts)}
+    final = {o["invocation_id"]: o["logical_steps"]["count"] for o in facts}
+    assert s["final_logical_steps"] == sum(final.values()) < sum(o["logical_steps"]["count"] for o in facts)
+    assert cli.main(["observations", "--catalog", catalog.path, "--since", str(facts[1]["seq"]), "--limit", "1"]) == 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == facts[2:3]
+    assert (catalog.catalog_revision(), catalog.snapshot_digest(), catalog.observations_since(0)) == before
+    with catalog._tx() as db:  # a writer still enters after the read-only reader
+        assert db.in_transaction
