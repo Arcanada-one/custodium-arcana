@@ -24,8 +24,8 @@ def strict_loads(raw: bytes):
     """Package JSON as one meaning only (C77): UTF-8, no duplicate member names after unescaping at any depth, no
     NaN/Infinity constants and no number that overflows to a non-finite float. json.loads alone keeps the last
     duplicate and accepts all three, so the same bytes could validate as one document and run as another.
-    Raises ValueError (json.JSONDecodeError for text that is not JSON at all). Same body in custodium-programs
-    tools/schema_policy.py; keep the two copies equal."""
+    Raises ValueError (json.JSONDecodeError for text that is not JSON at all). Same body in custodium-arcana
+    custodium/schemas.py and custodium-programs tools/schema_policy.py; keep the two copies equal."""
     def members(pairs):
         out = {}
         for name, value in pairs:
