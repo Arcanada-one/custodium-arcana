@@ -57,6 +57,11 @@ def schema_problem(schema) -> "str | None":
                     target = resolver.lookup(node[keyword])
                 except Unresolvable:
                     return f"has a {keyword} {node[keyword]!r} that does not resolve inside the schema"
+                # a pointer can reach annotation data (examples, default); the target must itself be a schema
+                try:
+                    jsonschema.Draft202012Validator.check_schema(target.contents)
+                except jsonschema.SchemaError as exc:
+                    return f"has a {keyword} {node[keyword]!r} whose target is not a valid JSON Schema 2020-12: {exc.message}"
                 pending.append((target.contents, target.resolver))
         pending.extend((sub, resolver) for sub in DRAFT202012.subresources_of(node))
     return None

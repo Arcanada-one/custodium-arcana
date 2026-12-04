@@ -456,6 +456,88 @@
     "type": "object"
    },
    "verdict": "refuse"
+  },
+  {
+   "name": "ref-to-annotation-string",
+   "schema": {
+    "examples": [
+     "not-a-schema"
+    ],
+    "properties": {
+     "x": {
+      "$ref": "#/examples/0"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "name": "ref-to-annotation-invalid-schema",
+   "schema": {
+    "examples": [
+     {
+      "type": "not-a-type"
+     }
+    ],
+    "properties": {
+     "x": {
+      "$ref": "#/examples/0"
+     }
+    },
+    "type": "object"
+   },
+   "verdict": "refuse"
+  },
+  {
+   "invalid": [
+    {
+     "x": "1"
+    }
+   ],
+   "name": "ref-to-annotation-valid-schema",
+   "schema": {
+    "examples": [
+     {
+      "type": "integer"
+     }
+    ],
+    "properties": {
+     "x": {
+      "$ref": "#/examples/0"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {
+     "x": 1
+    }
+   ],
+   "verdict": "admit"
+  },
+  {
+   "invalid": [
+    {
+     "x": 1
+    }
+   ],
+   "name": "ref-to-annotation-false",
+   "schema": {
+    "examples": [
+     false
+    ],
+    "properties": {
+     "x": {
+      "$ref": "#/examples/0"
+     }
+    },
+    "type": "object"
+   },
+   "valid": [
+    {}
+   ],
+   "verdict": "admit"
   }
  ]
 }

@@ -125,7 +125,8 @@ def _legacy(monkeypatch, catalog, where, schema):
 
 
 @pytest.mark.parametrize("where", ["input_schema", "output_schema"])
-@pytest.mark.parametrize("name", ["outside-https-ref", "embedded-resource-draft-07", "root-draft-07"])
+@pytest.mark.parametrize("name", ["outside-https-ref", "embedded-resource-draft-07", "root-draft-07",
+                                  "ref-to-annotation-string", "ref-to-annotation-invalid-schema"])
 def test_legacy_operation_schema_is_refused_before_dispatch(monkeypatch, gateway, catalog, counted, where, name):
     v = next(x for x in REFUSE if x["name"] == name)
     _legacy(monkeypatch, catalog, where, v["schema"])
