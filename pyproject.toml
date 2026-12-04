@@ -28,7 +28,7 @@ custodium = "custodium.cli:main"
 include = ["custodium*"]
 
 [tool.setuptools.package-data]
-custodium = ["fixtures/**/*.json", "fixtures/**/*.js", "v1/*.json"]
+custodium = ["fixtures/**/*.json", "fixtures/**/*.js", "v1/*.json", "library/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

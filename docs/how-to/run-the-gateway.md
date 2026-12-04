@@ -19,6 +19,15 @@ This publishes two interfaces (`items.list/1`, `items.create/1`), two projects (
 
 Register your own projects the same way: put `interfaces/*.json`, `projects/*.json` and `programs/*.json` (with the program source next to its manifest) in a directory and run `custodium register --catalog ... <directory>`. Registration is an administrator command, not an agent tool. Use the fixture files under `custodium/fixtures/` as templates.
 
+To import one program revision from the [program library](https://github.com/Arcanada-one/custodium-programs), name the exact commit, the package directory and the deployment owner the import is bound to:
+
+```sh
+.venv/bin/custodium import-library --catalog ./runtime-data/catalog.db --library <custodium-programs checkout> \
+  --commit <40-hex commit> --package programs/items/items.titles/revisions/1 --owner <owner id>
+```
+
+Every byte is read from that commit's Git objects, not from the working tree. The command checks the package record against the library package schema, the source closure (each file listed once with its size and SHA-256, no unlisted file, no symbolic link) and the schema policy, then publishes the projected program and its import provenance in one transaction. This slice admits read-only packages whose dependencies are interfaces; an operation or program dependency or any write or message effect is refused. Importing the same package again by the same owner changes nothing. A program revision that already exists from another source, owner or package record is refused and left as it is: publish a new revision instead. Nothing imports a package automatically, and importing does not yet apply the library's lifecycle events.
+
 ## 3. Create a development identity and grant
 
 Tokens are never stored; the token file holds their sha256 digests.

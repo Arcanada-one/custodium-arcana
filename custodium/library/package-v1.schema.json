@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Arcanada-one/custodium-programs/schemas/library-package/v1.schema.json",
+  "title": "custodium.library-package/1",
+  "description": "Source packaging record for one immutable program revision. It is not a runtime grant, not an invocation request and not the served program manifest; an importer maps it explicitly to a supported runtime profile and rejects what it cannot enforce.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "program_id", "revision", "title", "purpose", "runtime", "entrypoint", "source_closure",
+               "input_schema", "output_schema", "dependencies", "effects", "budgets", "provenance"],
+  "properties": {
+    "schema": {"const": "custodium.library-package/1"},
+    "program_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$", "maxLength": 128,
+                   "description": "Stable semantic family, for example mail.unread.collect."},
+    "revision": {"type": "string", "pattern": "^[1-9][0-9]{0,8}$",
+                 "description": "Immutable numeric revision; ordering is numeric, never lexicographic."},
+    "semver": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+               "description": "Optional human compatibility intention; exact revision and digests decide reuse."},
+    "title": {"type": "string", "minLength": 1, "maxLength": 120},
+    "purpose": {"type": "string", "minLength": 1, "maxLength": 500},
+    "tags": {"type": "array", "maxItems": 16, "uniqueItems": true,
+             "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"}},
+    "use_cases": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+    "runtime": {
+      "type": "object", "additionalProperties": false, "required": ["profile", "abi"],
+      "properties": {
+        "profile": {"const": "pure-step/1",
+                    "description": "step(input, state) returns a finite call plan with memo, or a final result. Only the host dispatches calls."},
+        "abi": {"const": "step(input,state)"}
+      }
+    },
+    "entrypoint": {"$ref": "#/$defs/relpath"},
+    "source_closure": {
+      "type": "array", "minItems": 1, "maxItems": 32,
+      "description": "Every file of the immutable package with its byte digest. The record does not hash itself; the package digest and build commit live in an external release envelope.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["path", "sha256", "media_type", "bytes"],
+        "properties": {
+          "path": {"$ref": "#/$defs/relpath"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "media_type": {"enum": ["text/javascript", "application/schema+json", "text/markdown"]},
+          "bytes": {"type": "integer", "minimum": 1, "maximum": 262144}
+        }
+      }
+    },
+    "input_schema": {"$ref": "#/$defs/relpath"},
+    "output_schema": {"$ref": "#/$defs/relpath"},
+    "dependencies": {
+      "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+      "description": "Finite tagged dependencies. A planned call may name only these.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["kind", "ref"],
+        "properties": {
+          "kind": {"enum": ["interface", "operation", "program"]},
+          "ref": {"type": "string", "pattern": "^[a-z][a-z0-9_.]*/[1-9][0-9]*$", "maxLength": 160}
+        }
+      }
+    },
+    "effects": {
+      "type": "object", "additionalProperties": false, "required": ["max_risk_class", "kinds"],
+      "properties": {
+        "max_risk_class": {"enum": ["read", "write_reversible", "write_irreversible", "external_message"]},
+        "kinds": {"type": "array", "minItems": 1, "uniqueItems": true,
+                  "items": {"enum": ["read", "write", "message", "subscription"]}}
+      }
+    },
+    "budgets": {
+      "type": "object", "additionalProperties": false,
+      "required": ["max_calls", "wall_time_ms", "memory_mib", "max_output_bytes"],
+      "properties": {
+        "max_calls": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "wall_time_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+        "memory_mib": {"type": "integer", "minimum": 1, "maximum": 1024},
+        "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216}
+      }
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false, "required": ["authoring_basis", "license"],
+      "properties": {
+        "authoring_basis": {"enum": ["human", "generated-reviewed", "imported"]},
+        "license": {"const": "MIT"},
+        "derived_from": {"type": "string", "format": "uri", "maxLength": 300}
+      }
+    }
+  },
+  "$defs": {
+    "relpath": {"type": "string", "pattern": "^(?!/)(?!.*\\.\\.)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "maxLength": 200}
+  }
+}

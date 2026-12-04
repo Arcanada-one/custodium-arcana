@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS programs (
   program_id TEXT NOT NULL, revision TEXT NOT NULL, manifest TEXT NOT NULL, source TEXT NOT NULL,
   code_digest TEXT NOT NULL, contract_digest TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL,
   PRIMARY KEY (program_id, revision));
+CREATE TABLE IF NOT EXISTS program_imports (
+  program_id TEXT NOT NULL, revision TEXT NOT NULL, owner TEXT NOT NULL, source_commit TEXT NOT NULL,
+  package_path TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, package_record TEXT NOT NULL,
+  contract_digest TEXT NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY (program_id, revision));
 CREATE TABLE IF NOT EXISTS outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS invocations (
@@ -318,6 +322,50 @@ class Catalog:
 
     # ---------------------------------------------------------------- programs
     def register_program(self, manifest: dict, source: str) -> dict:
+        fam, rev, body, code_digest, contract = self._program_contract(manifest, source)
+        with self._tx() as db:
+            row = db.execute("SELECT contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+            if row is not None:
+                if row["contract_digest"] != contract:
+                    raise CustodiumError(INVALID_REQUEST, f"program {fam} revision {rev} is immutable; publish a new revision")
+                return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": False}
+            self._insert_program(db, fam, rev, body, source, code_digest, contract)
+        return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": True}
+
+    def import_program(self, manifest: dict, source: str, provenance: dict) -> dict:
+        """Publish a projected library package and its import provenance in one transaction.
+
+        An identity that already exists is a no-op only when it came from an import by the same owner with the same
+        package record and contract; anything else, including a row registered outside the import, is a conflict and
+        changes nothing."""
+        fam, rev, body, code_digest, contract = self._program_contract(manifest, source)
+        keep = ("owner", "package_path", "manifest_sha256")
+        with self._tx() as db:
+            row = db.execute("SELECT contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+            prior = db.execute("SELECT * FROM program_imports WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+            if row is not None or prior is not None:
+                if row is None or prior is None:
+                    raise CustodiumError(INVALID_REQUEST, f"program {fam} revision {rev} exists outside the library import; "
+                                         "it is immutable and is not adopted")
+                same = row["contract_digest"] == contract == prior["contract_digest"] and all(
+                    prior[k] == provenance[k] for k in keep)
+                if not same:
+                    raise CustodiumError(INVALID_REQUEST, f"program {fam} revision {rev} is immutable and was imported "
+                                         "with a different owner, package record or contract; publish a new revision")
+                return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": False,
+                        "source_commit": prior["source_commit"]}
+            self._insert_program(db, fam, rev, body, source, code_digest, contract)
+            db.execute("INSERT INTO program_imports VALUES (?,?,?,?,?,?,?,?,?)",
+                       (fam, rev, provenance["owner"], provenance["source_commit"], provenance["package_path"],
+                        provenance["manifest_sha256"], provenance["package_record"], contract, now()))
+        return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": True,
+                "source_commit": provenance["source_commit"]}
+
+    def program_import(self, fam: str, rev: str) -> dict | None:
+        r = self._q("SELECT * FROM program_imports WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+        return None if r is None else dict(r)
+
+    def _program_contract(self, manifest: dict, source: str):
         fam = _check_id(manifest.get("program_id"), "program_id")
         rev = str(manifest.get("revision", ""))
         if not rev:
@@ -345,17 +393,12 @@ class Catalog:
         body = {k: v for k, v in manifest.items() if k not in ("source_file",)}
         body["code_digest"] = code_digest
         body["interface_signatures"] = sigs
-        contract = digest(body)
-        with self._tx() as db:
-            row = db.execute("SELECT contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
-            if row is not None:
-                if row["contract_digest"] != contract:
-                    raise CustodiumError(INVALID_REQUEST, f"program {fam} revision {rev} is immutable; publish a new revision")
-                return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": False}
-            db.execute("INSERT INTO programs VALUES (?,?,?,?,?,?,?,?)",
-                       (fam, rev, json.dumps(body, sort_keys=True), source, code_digest, contract, "approved", now()))
-            self._emit(db, {"kind": "program_published", "program_id": fam, "revision": rev, "contract_digest": contract})
-        return {"program_id": fam, "revision": rev, "contract_digest": contract, "changed": True}
+        return fam, rev, body, code_digest, digest(body)
+
+    def _insert_program(self, db, fam, rev, body, source, code_digest, contract) -> None:
+        db.execute("INSERT INTO programs VALUES (?,?,?,?,?,?,?,?)",
+                   (fam, rev, json.dumps(body, sort_keys=True), source, code_digest, contract, "approved", now()))
+        self._emit(db, {"kind": "program_published", "program_id": fam, "revision": rev, "contract_digest": contract})
 
     def programs(self) -> list[dict]:
         rows = self._q("SELECT * FROM programs WHERE state='approved' ORDER BY program_id, revision").fetchall()

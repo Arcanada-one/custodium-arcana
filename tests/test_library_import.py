@@ -1,0 +1,320 @@
+"""LIB-02 import slice (C68 items 1-2): a custodium.library-package/1 revision read from a pinned Git commit,
+projected by one fixed mapping, published atomically with its provenance, and refused for anything it cannot enforce.
+
+Each refusal case starts from a fresh valid package and changes exactly one thing, so only one check can fire.
+"""
+
+import copy
+import hashlib
+import json
+import os
+import subprocess
+from importlib import resources
+
+import pytest
+
+from custodium import library_import
+from custodium.bootstrap import fixtures_dir, load_tree
+from custodium.catalog import Catalog
+from custodium.errors import CustodiumError
+from custodium.gateway import Gateway
+from custodium.library_import import import_package
+from custodium.ports import FilePolicy, MemorySecrets
+from conftest import ALICE, POLICY
+
+PKG = "programs/items/items.titles/revisions/1"
+OWNER = "arcanada-custodium-fixture"
+PROJECTED_CONTRACT = "sha256:794fe0dba05d95caa95256e1e7d454c491f2a4687f9e4f647274ddca66911b8c"
+SEEDED_CONTRACT = "sha256:6d5cbe21712d58cdbcb5270e9d36647b5ce80b0163c8e69faa8896d538720e0a"
+CODE_DIGEST = "sha256:f9bd1abd4e633eeb16cec82d14e8ce5a0e9a6df2c9e800e6de41130c7f759a21"
+
+
+def _git(repo, *args):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull}
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env).stdout.decode().strip()
+
+
+def _record(files):
+    seeded = json.loads((fixtures_dir() / "programs" / "items.titles.json").read_text())
+    return {
+        "schema": "custodium.library-package/1", "program_id": "items.titles", "revision": "1", "semver": "1.0.0",
+        "title": seeded["title"], "purpose": seeded["purpose"] + ".", "tags": seeded["tags"],
+        "use_cases": seeded["use_cases"], "runtime": {"profile": "pure-step/1", "abi": "step(input,state)"},
+        "entrypoint": "program.js",
+        "source_closure": [{"path": p, "sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b),
+                            "media_type": "text/javascript" if p.endswith(".js") else "application/schema+json"}
+                           for p, b in files.items()],
+        "input_schema": "input.schema.json", "output_schema": "output.schema.json",
+        "dependencies": [{"kind": "interface", "ref": "items.list/1"}],
+        "effects": {"max_risk_class": "read", "kinds": ["read"]},
+        "budgets": dict(seeded["limits"]),
+        "provenance": {"authoring_basis": "human", "license": "MIT"},
+    }
+
+
+def _files():
+    seeded = json.loads((fixtures_dir() / "programs" / "items.titles.json").read_text())
+    return {"program.js": (fixtures_dir() / "programs" / "items.titles.js").read_bytes(),
+            "input.schema.json": (json.dumps(seeded["input_schema"], indent=2) + "\n").encode(),
+            "output.schema.json": (json.dumps(seeded["output_schema"], indent=2) + "\n").encode()}
+
+
+class Library:
+    """A throwaway library repository; write() commits a new state and returns its commit id."""
+
+    def __init__(self, root):
+        self.root = root
+        root.mkdir()
+        _git(root, "init", "-q")
+        schema = resources.files("custodium").joinpath("library/package-v1.schema.json").read_bytes()
+        (root / "schemas/library-package").mkdir(parents=True)
+        (root / library_import.PACKAGE_SCHEMA_PATH).write_bytes(schema)
+
+    def write(self, record=None, files=None, extra=None, symlink=None, raw_record=None):
+        files = _files() if files is None else files
+        record = _record(files) if record is None else record
+        pkg = self.root / PKG
+        if pkg.exists():
+            _git(self.root, "rm", "-r", "-q", PKG)
+        pkg.mkdir(parents=True, exist_ok=True)
+        for p, b in {**files, **(extra or {})}.items():
+            (pkg / p).parent.mkdir(parents=True, exist_ok=True)
+            (pkg / p).write_bytes(b)
+        if symlink:
+            os.symlink(symlink[1], pkg / symlink[0])
+        (pkg / "manifest.json").write_bytes(raw_record if raw_record is not None else
+                                            (json.dumps(record, indent=2) + "\n").encode())
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "--allow-empty", "-m", "state")
+        return _git(self.root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def lib(tmp_path):
+    return Library(tmp_path / "library")
+
+
+@pytest.fixture
+def iso(tmp_path):
+    """Interfaces and the two synthetic projects, no programs: the isolated first-import catalog."""
+    c = Catalog(tmp_path / "iso.db")
+    for f in sorted((fixtures_dir() / "interfaces").glob("*.json")):
+        c.register_interface(json.loads(f.read_text()))
+    for f in sorted((fixtures_dir() / "projects").glob("*.json")):
+        c.register_project(json.loads(f.read_text()))
+    return c
+
+
+def state(c):
+    return (c.catalog_revision(), len(c.events_since(0)),
+            [(p["program_id"], p["revision"], p["contract_digest"]) for p in c.programs()],
+            c._q("SELECT COUNT(*) AS n FROM program_imports").fetchone()["n"])
+
+
+def refused(c, lib, commit, match, package=PKG, owner=OWNER):
+    before = state(c)
+    with pytest.raises(CustodiumError) as ei:
+        import_package(c, str(lib.root), commit, package, owner)
+    assert ei.value.code == "INVALID_REQUEST" and match in ei.value.message, ei.value.message
+    assert state(c) == before
+    return ei.value
+
+
+# ---------------------------------------------------------------- positive path
+def test_first_import_publishes_projected_contract_with_provenance(iso, lib):
+    commit = lib.write()
+    events = len(iso.events_since(0))
+    out = import_package(iso, str(lib.root), commit, PKG, OWNER)
+    assert out["changed"] is True and out["contract_digest"] == PROJECTED_CONTRACT and out["code_digest"] == CODE_DIGEST
+    prog = iso.program("items.titles", "1")
+    assert prog["contract_digest"] == PROJECTED_CONTRACT and prog["code_digest"] == CODE_DIGEST
+    assert prog["manifest"]["purpose"].endswith(".") and "description" not in prog["manifest"]
+    assert "max_rounds" not in prog["manifest"]["limits"]
+    prov = iso.program_import("items.titles", "1")
+    assert prov["owner"] == OWNER and prov["source_commit"] == commit and prov["package_path"] == PKG
+    raw = _git(lib.root, "cat-file", "blob", f"{commit}:{PKG}/manifest.json").encode() + b"\n"
+    assert prov["manifest_sha256"] == hashlib.sha256(raw).hexdigest() and prov["package_record"].encode() == raw
+    new = iso.events_since(0)[events:]
+    assert [e["kind"] for e in new] == ["program_published"] and new[0]["contract_digest"] == PROJECTED_CONTRACT
+
+
+def test_repeat_import_is_a_no_op_even_from_a_later_commit(iso, lib):
+    first = lib.write()
+    import_package(iso, str(lib.root), first, PKG, OWNER)
+    before = state(iso)
+    assert import_package(iso, str(lib.root), first, PKG, OWNER)["changed"] is False
+    (lib.root / "README.md").write_text("unrelated\n")
+    _git(lib.root, "add", "README.md")
+    _git(lib.root, "commit", "-q", "-m", "readme")
+    later = _git(lib.root, "rev-parse", "HEAD")
+    out = import_package(iso, str(lib.root), later, PKG, OWNER)
+    assert out["changed"] is False and out["source_commit"] == first
+    assert state(iso) == before
+
+
+def test_same_identity_with_another_owner_or_record_is_refused(iso, lib):
+    import_package(iso, str(lib.root), lib.write(), PKG, OWNER)
+    refused(iso, lib, lib.write(), "different owner", owner="someone-else")
+    record = _record(_files())
+    record["semver"] = "1.0.1"  # outside the runtime contract, inside the package record
+    refused(iso, lib, lib.write(record=record), "different owner, package record or contract")
+
+
+def test_imported_program_runs_with_parameters_and_refuses_bad_arguments(iso, lib):
+    import_package(iso, str(lib.root), lib.write(), PKG, OWNER)
+    from custodium.adapters import FixtureAdapter
+    from test_schema_policy import CountingAdapter
+    counter = CountingAdapter(FixtureAdapter.from_dir(fixtures_dir() / "datasets"))
+    gw = Gateway(iso, FilePolicy(copy.deepcopy(POLICY)), MemorySecrets({}), {"fixture": counter})
+    a = gw.execute(ALICE, {"program_id": "items.titles",
+                           "arguments": {"project_id": "demo-work", "state": "open", "limit": 2, "page_size": 1}})
+    b = gw.execute(ALICE, {"program_id": "items.titles",
+                           "arguments": {"project_id": "demo-notes", "state": "closed", "limit": 1}})
+    assert a["state"] == b["state"] == "succeeded"
+    assert a["result"]["titles"] == ["Synthetic task 1", "Synthetic task 2"] and a["result"]["complete"] is False
+    assert b["result"]["titles"] == ["Synthetic note 2"] and b["result"]["project_id"] == "demo-notes"
+    assert a["request"] == {**b["request"]} and a["request"]["contract_digest"] == PROJECTED_CONTRACT
+    assert a["arguments_digest"] != b["arguments_digest"] and a["invocation_id"] != b["invocation_id"]
+    assert {s["operation_id"] for s in a["evidence"]} == {"tasks.list"} and len(a["evidence"]) == 2
+    assert {s["operation_id"] for s in b["evidence"]} == {"notes.list"}
+    calls = counter.calls
+    for bad in ({"project_id": "demo-work", "state": "open", "limit": 2, "extra": 1},
+                {"project_id": "demo-work", "state": "open", "limit": 201}):
+        with pytest.raises(CustodiumError) as ei:
+            gw.execute(ALICE, {"program_id": "items.titles", "arguments": bad})
+        assert ei.value.code == "INVALID_ARGUMENTS"
+    assert counter.calls == calls
+
+
+# ---------------------------------------------------------------- collision with the seeded catalog
+def test_seeded_legacy_row_is_an_immutable_conflict(tmp_path, lib):
+    seeded = Catalog(tmp_path / "seeded.db")
+    load_tree(seeded, fixtures_dir())
+    assert seeded.catalog_revision() == "7"
+    assert seeded.program("items.titles", "1")["contract_digest"] == SEEDED_CONTRACT
+    refused(seeded, lib, lib.write(), "exists outside the library import")
+    assert seeded.program("items.titles", "1")["contract_digest"] == SEEDED_CONTRACT
+    assert seeded.program_import("items.titles", "1") is None
+
+
+def test_provenance_failure_rolls_back_the_program_row(iso, lib, monkeypatch):
+    commit = lib.write()
+    real = iso.import_program
+    monkeypatch.setattr(iso, "import_program", lambda m, s, p: real(m, s, {k: v for k, v in p.items() if k != "package_record"}))
+    before = state(iso)
+    with pytest.raises(KeyError):
+        import_package(iso, str(lib.root), commit, PKG, OWNER)
+    assert state(iso) == before
+
+
+# ---------------------------------------------------------------- closure and record refusals
+def test_mutated_byte_with_stale_digest_is_refused(iso, lib):
+    files = _files()
+    record = _record(files)
+    files["program.js"] = files["program.js"].replace(b"titles", b"titleZ", 1)
+    refused(iso, lib, lib.write(record=record, files=files), "program.js does not match its declared size or sha256")
+
+
+def test_size_mismatch_is_refused(iso, lib):
+    record = _record(_files())
+    record["source_closure"][1]["bytes"] += 1
+    refused(iso, lib, lib.write(record=record), "input.schema.json does not match")
+
+
+def test_unlisted_file_is_refused(iso, lib):
+    refused(iso, lib, lib.write(extra={"notes/extra.md": b"x\n"}), "unlisted ['notes/extra.md']")
+
+
+def test_listed_missing_file_is_refused(iso, lib):
+    files = _files()
+    record = _record(files)
+    del files["output.schema.json"]
+    refused(iso, lib, lib.write(record=record, files=files), "missing ['output.schema.json']")
+
+
+def test_duplicate_closure_path_is_refused(iso, lib):
+    record = _record(_files())
+    record["source_closure"].append(copy.deepcopy(record["source_closure"][0]))
+    refused(iso, lib, lib.write(record=record), "more than once")
+
+
+def test_symlink_is_refused(iso, lib):
+    refused(iso, lib, lib.write(symlink=("link.js", "program.js")), "link.js is not a regular file (mode 120000)")
+
+
+def test_entrypoint_media_type_is_enforced(iso, lib):
+    record = _record(_files())
+    record["entrypoint"] = "input.schema.json"
+    refused(iso, lib, lib.write(record=record), "entrypoint must be a text/javascript closure member")
+
+
+def test_package_path_must_match_identity(iso, lib):
+    record = _record(_files())
+    record["revision"] = "2"
+    refused(iso, lib, lib.write(record=record), "!= package path items.titles/1")
+
+
+def test_record_outside_the_package_schema_is_refused(iso, lib):
+    record = _record(_files())
+    record["namespace"] = "anyone"
+    refused(iso, lib, lib.write(record=record), "Additional properties are not allowed")
+
+
+def test_record_that_is_not_json_is_refused(iso, lib):
+    refused(iso, lib, lib.write(raw_record=b"{not json"), "manifest.json is not JSON")
+
+
+def test_drifted_package_schema_is_refused(iso, lib):
+    lib.write()
+    (lib.root / library_import.PACKAGE_SCHEMA_PATH).write_bytes(b"{}\n")
+    _git(lib.root, "commit", "-q", "-am", "drift")
+    refused(iso, lib, _git(lib.root, "rev-parse", "HEAD"), "is not the package schema this importer supports")
+
+
+@pytest.mark.parametrize("package", ["programs/items/items.titles/revisions/01", "programs/items/items.titles/revisions/1a",
+                                     "programs/items/items.titles/1", "../x/items.titles/revisions/1", ""])
+def test_package_path_and_revision_format(iso, lib, package):
+    refused(iso, lib, lib.write(), "package path must be", package=package)
+
+
+@pytest.mark.parametrize("commit", ["HEAD", "main", "0" * 39, "0" * 40])
+def test_commit_must_be_a_full_existing_id(iso, lib, commit):
+    lib.write()
+    refused(iso, lib, commit, "commit")
+
+
+def test_missing_package_is_refused(iso, lib):
+    commit = lib.write()
+    refused(iso, lib, commit, "does not exist", package="programs/items/items.other/revisions/1")
+
+
+# ---------------------------------------------------------------- semantics this slice cannot enforce
+@pytest.mark.parametrize("change, match", [
+    ({"dependencies": [{"kind": "interface", "ref": "items.list/1"}, {"kind": "operation", "ref": "items.list/1"}]},
+     "dependency kind ['operation']"),
+    ({"dependencies": [{"kind": "program", "ref": "items.titles/1"}]}, "dependency kind ['program']"),
+    ({"effects": {"max_risk_class": "write_reversible", "kinds": ["read"]}}, "admits read-only packages"),
+    ({"effects": {"max_risk_class": "read", "kinds": ["read", "write"]}}, "admits read-only packages"),
+    ({"effects": {"max_risk_class": "external_message", "kinds": ["message"]}}, "admits read-only packages"),
+    ({"budgets": {"max_calls": 1001, "wall_time_ms": 5000, "memory_mib": 32, "max_output_bytes": 65536}},
+     "budgets/max_calls"),
+])
+def test_unsupported_semantics_are_refused_not_dropped(iso, lib, change, match):
+    record = {**_record(_files()), **change}
+    refused(iso, lib, lib.write(record=record), match)
+
+
+def test_schema_outside_the_policy_is_refused(iso, lib):
+    files = _files()
+    files["output.schema.json"] = json.dumps({"$ref": "https://example.invalid/s.json"}).encode()
+    refused(iso, lib, lib.write(files=files), "does not resolve inside the schema")
+
+
+def test_annotated_tag_id_is_not_accepted_as_the_commit(iso, lib):
+    """A 40-hex tag object id peels to a commit with another id; the recorded commit must be the commit itself."""
+    lib.write()
+    _git(lib.root, "tag", "-a", "-m", "t", "v1")
+    tag = _git(lib.root, "rev-parse", "v1")
+    assert tag != _git(lib.root, "rev-parse", "v1^{commit}")
+    refused(iso, lib, tag, "is not a commit in the library repository")

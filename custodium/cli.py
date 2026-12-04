@@ -38,6 +38,13 @@ def main(argv: list[str] | None = None) -> int:
     tomb.add_argument("--catalog", required=True)
     tomb.add_argument("project_id")
 
+    imp = sub.add_parser("import-library", help="import one library package revision from a pinned Git commit (explicit)")
+    imp.add_argument("--catalog", required=True)
+    imp.add_argument("--library", required=True, help="custodium-programs Git repository; bytes come from --commit")
+    imp.add_argument("--commit", required=True, help="full 40-hex commit id")
+    imp.add_argument("--package", required=True, help="e.g. programs/items/items.titles/revisions/1")
+    imp.add_argument("--owner", required=True, help="deployment owner bound to this import")
+
     ev = sub.add_parser("events", help="print outbox events after a sequence number")
     ev.add_argument("--catalog", required=True)
     ev.add_argument("--since", type=int, default=0)
@@ -64,6 +71,13 @@ def main(argv: list[str] | None = None) -> int:
                               "snapshot_digest": cat.snapshot_digest()}, indent=2))
         elif args.cmd == "tombstone":
             print(json.dumps(Catalog(args.catalog).tombstone_project(args.project_id)))
+        elif args.cmd == "import-library":
+            from .library_import import import_package
+
+            cat = Catalog(args.catalog)
+            out = import_package(cat, args.library, args.commit, args.package, args.owner)
+            print(json.dumps({"imported": out, "catalog_revision": cat.catalog_revision(),
+                              "snapshot_digest": cat.snapshot_digest()}, indent=2))
         elif args.cmd == "events":
             for e in Catalog(args.catalog).events_since(args.since):
                 print(json.dumps(e, sort_keys=True))
