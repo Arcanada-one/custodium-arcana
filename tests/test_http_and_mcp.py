@@ -189,3 +189,46 @@ def test_unauthenticated_requests_are_refused_and_health_is_open(served):
     assert httpx.post(base + "/mcp", json={}, headers={"Authorization": "Bearer wrong"}).status_code == 401
     h = httpx.get(base + "/health").json()
     assert h["tools"] == list(TOOL_NAMES) and h["profile"] == "custodium.mcp/2"
+
+
+BAD_BASES = [
+    "https://user:pw@example.test", "https://example.test?x=1", "https://example.test#frag",
+    "https://example.test/api?x=1", "http://example.test", "ftp://example.test", "https://", "https:///path",
+    "http://10.0.0.5:8080",
+]
+
+
+@pytest.mark.parametrize("base", BAD_BASES)
+def test_registration_refuses_a_base_that_could_misdirect_a_credential(catalog, base):
+    """Agent-SWE target probe at 74aea662: userinfo, query, fragment, non-https remote or empty host is refused."""
+    with pytest.raises(CustodiumError) as ei:
+        catalog.register_project(http_card(base))
+    assert ei.value.code == "INVALID_REQUEST"
+    assert "base_url" in ei.value.message
+
+
+@pytest.mark.parametrize("base", ["https://example.test", "https://example.test:8443/api/", "http://127.0.0.1:9",
+                                  "http://localhost:9", "http://[::1]:9"])
+def test_registration_accepts_https_and_loopback_http(catalog, base):
+    catalog.register_project(http_card(base))
+
+
+@pytest.mark.parametrize("base", BAD_BASES)
+def test_invoke_refuses_a_stored_bad_base_before_resolving_a_secret(base):
+    """Defence in depth for rows registered before the registration check: no secret is resolved, nothing is sent."""
+    import httpx
+    from custodium.adapters import HttpReadAdapter
+    from custodium.ports import CallContext
+    sent, resolved = [], []
+
+    class Secrets:
+        def resolve(self, ref):
+            resolved.append(ref)
+            return "synthetic-secret-value"
+
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200, json={})))
+    op = http_card(base)["operations"][0]
+    with pytest.raises(CustodiumError) as ei:
+        HttpReadAdapter(client).invoke(op, {}, CallContext(ALICE, "inv", "key", Secrets()))
+    assert "base_url" in ei.value.message
+    assert resolved == [] and sent == []

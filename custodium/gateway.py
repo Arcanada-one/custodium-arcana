@@ -126,6 +126,8 @@ class Gateway:
             ranked = sorted((c for c in pool if c["_score"] > 0),
                             key=lambda c: (not c["allowed_for_caller"], -c["_score"], c["kind"] != "program", c["id"]))
             route = "retrieval" if ranked else "none"
+        # C354/C184: a tie is decided over the full permitted set before the limit cuts presentation
+        eligible_programs = [c for c in ranked if c["kind"] == "program" and c["allowed_for_caller"]]
         ranked = ranked[:limit]
         programs = [c for c in ranked if c["kind"] == "program" and c["allowed_for_caller"]]
         # a ranked program with a visible compatible project the caller may not use is a denial signal, not a match
@@ -134,7 +136,7 @@ class Gateway:
         reasons: list[str] = []
         if programs:
             top = programs[0].get("_score")
-            tied = [c for c in programs if c.get("_score") == top]
+            tied = [c for c in eligible_programs if c.get("_score") == top]
             status = "program_match" if len(tied) == 1 or route == "exact" else "ambiguous"
             if denied_programs:
                 reasons.append(AUTHZ_DENIED)

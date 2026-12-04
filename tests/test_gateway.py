@@ -446,3 +446,32 @@ def test_generic_query_limit_does_not_hide_eligible_reuse_behind_a_denied_top_hi
     exact = gateway.search(BOB, "items.add", kinds=["program"], limit=1)
     assert [c["id"] for c in exact["discovery"]["candidates"]] == ["items.add"]
     assert exact["discovery"]["status"] == "denied"
+
+
+def test_search_limit_does_not_hide_a_permitted_program_tie(gateway, catalog):
+    """Talomnia-Brain C354 / Bot-Brain C184: ties are decided over the full authorized set, then the limit applies."""
+    original = catalog.program(TITLES)
+    alternative = copy.deepcopy(original["manifest"])
+    alternative["program_id"] = "items.titles.alternative"
+    catalog.register_program(alternative, original["source"])
+
+    for limit in (1, 2):
+        out = gateway.search(ALICE, "titles", kinds=["program"], limit=limit)
+        assert out["discovery"]["route"] == "retrieval"
+        assert out["discovery"]["status"] == "ambiguous"
+        assert len(out["discovery"]["candidates"]) == len(out["items"]) == limit
+        assert all(item["allowed_for_caller"] for item in out["items"])
+
+    exact = gateway.search(ALICE, TITLES, kinds=["program"], limit=1)
+    assert exact["discovery"]["route"] == "exact"
+    assert exact["discovery"]["status"] == "program_match"
+    assert [item["id"] for item in exact["items"]] == [TITLES]
+    assert len(exact["discovery"]["candidates"]) == 1
+
+
+def test_search_limit_preserves_method_only_when_an_operation_ranks_first(gateway):
+    out = gateway.search(ALICE, "work tasks", project_ids=["demo-work"], limit=1)
+    assert out["discovery"]["route"] == "retrieval"
+    assert out["discovery"]["status"] == "method_only"
+    assert [(item["kind"], item["id"]) for item in out["items"]] == [("operation", "demo-work:tasks.list")]
+    assert len(out["discovery"]["candidates"]) == 1

@@ -31,6 +31,26 @@ from .ports import Actor, CallContext
 
 MAX_IDENTITY = 256
 
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def check_base_url(base: object, where: str, code: str = INVALID_REQUEST) -> str:
+    """A registered HTTP base is the only target its credential is meant for (Agent-SWE target probe, 2026-12-03).
+
+    Refused: a non-string, a scheme other than https (http only for a loopback host), an empty host, userinfo,
+    a query or a fragment. Called at registration and again before any secret is resolved."""
+    try:
+        u = urlsplit(base) if isinstance(base, str) else None
+        port_ok = u is not None and (u.port is None or u.port > 0)
+    except ValueError:
+        u, port_ok = None, False
+    if (u is None or not port_ok or not u.hostname or u.username is not None or u.password is not None
+            or "@" in u.netloc or u.query or u.fragment or "?" in base or "#" in base
+            or not (u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK_HOSTS))):
+        raise CustodiumError(code, f"{where}: base_url must be https (http only on loopback) with a host "
+                                              "and no userinfo, query or fragment")
+    return base.rstrip("/")
+
 
 def check_personal_auth(auth: dict, where: str) -> None:
     """Registration-time shape check of an auth block that binds credentials per caller (auth.callers)."""
@@ -168,9 +188,7 @@ class HttpReadAdapter:
         if ex["risk_class"] != "read":
             raise CustodiumError(UPSTREAM_ERROR, "the HTTP adapter performs reads only")
         cfg = ex["adapter"]["config"]
-        base = cfg["base_url"].rstrip("/")
-        if urlsplit(base).scheme not in ("http", "https"):
-            raise CustodiumError(UPSTREAM_ERROR, "registered base_url must be http or https")
+        base = check_base_url(cfg.get("base_url"), "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
         path = cfg.get("path", "")
         for name in list(args):
             token = "{" + name + "}"

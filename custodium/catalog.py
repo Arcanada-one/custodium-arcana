@@ -177,6 +177,10 @@ class Catalog:
             adapter = ex.get("adapter")
             if not isinstance(adapter, dict) or not isinstance(adapter.get("kind"), str):
                 raise CustodiumError(INVALID_REQUEST, f"{oid}: exec.adapter.kind is required")
+            if adapter["kind"] == "http":
+                from .adapters import check_base_url  # local: adapters -> ports -> catalog at import time
+                check_base_url((adapter.get("config") or {}).get("base_url") if isinstance(adapter.get("config"), dict)
+                               else None, f"{oid}: exec.adapter.config")
             auth = (adapter.get("config") or {}).get("auth") if isinstance(adapter.get("config"), dict) else None
             if isinstance(auth, dict):
                 from .adapters import check_personal_auth  # local: adapters -> ports -> catalog at import time
