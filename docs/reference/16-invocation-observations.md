@@ -13,7 +13,7 @@ Schema id: `custodium.invocation-observation/2`.
 | `seq`, `observed_at` | Position in the observation sequence and the time of the transition. |
 | `kind` | `ledger_create`, `ledger_claim` (a takeover, resume or cancel) or `ledger_update` (a write by the current holder). |
 | `invocation_id`, `generation`, `state` | The invocation, its holder generation and its state after the transition. |
-| `request_digest`, `request` | On `ledger_create`: the digest of the request and what it was admitted against: kind, program or operation identity, revision and contract digest. Never the arguments. |
+| `request` | On `ledger_create`: what the request was admitted against: kind, program or operation identity, revision and contract digest. Never the arguments, and never a digest derived from them. |
 | `logical_steps` | Snapshot of the stored child steps: `count`, `by_state`, `by_operation` and one `items` entry per call key. |
 | `from_states`, `error_code` | For a claim: the states it could take over. The error code of a failed or unknown outcome, without its message. |
 | `result_present`, `result_declares_complete` | Whether a result was stored, and the result's own top-level boolean `complete`, or null when it declares none. |
@@ -27,7 +27,7 @@ An `items` entry holds `call` (round and index of the call key), `project_id`, `
 - **Snapshots are cumulative.** Each fact carries the whole step view at that moment. Adding the counts of several facts of one invocation counts the same step several times. Use the last fact of each invocation.
 - **Success, completeness and acceptance are separate.** Invocation success, result data-exhaustion complete, and independent goal acceptance are separate. A bounded first-N goal can be accepted with complete=false when its frozen rubric, correctness and freshness checks pass; an exhaustive goal cannot be accepted from that partial result. Without independent assessment, episode acceptance is unknown. `result_declares_complete` only copies the result's own boolean.
 - **Refusals before the ledger are absent.** A request refused before an invocation is created (an unknown program, invalid program arguments, a stale contract digest) writes no ledger row and no fact. A child call refused after the invocation exists is recorded as a `failed` transition with zero logical steps.
-- **Value-free.** Facts hold identities, digests of contracts, states and counts. Argument and result digests stay in the ledger, because a digest of a small argument set can be guessed.
+- **Value-free.** Facts hold identities, digests of contracts, states and counts. Argument and result digests stay in the ledger, because a digest of a small argument set can be guessed. The request digest is one of them: it covers the arguments, and a `ledger_create` fact shows every other field it hashes. New facts do not store it. Facts stored before this change keep it in the catalog file, and both readers leave it out of what they return; the file itself is as protected as the ledger beside it. This covers observation output only: the invocation response envelope still carries `arguments_digest` to its own caller.
 
 `custodium.invocation-observation/1` was written only by revision `1d5d880b`. It carried the same summary (without `items`) under the name `steps`. The reader returns such a fact with its original schema id and the summary under `logical_steps`.
 

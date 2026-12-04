@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .adapters import FixtureAdapter, HttpReadAdapter
 from .bootstrap import fixtures_dir, load_tree
-from .catalog import Catalog
+from .catalog import INT64_MAX, Catalog
 from .errors import CustodiumError
 from .gateway import Gateway
 from .ports import EnvSecrets, FilePolicy, TokenFileAuth
@@ -25,12 +25,17 @@ def _gateway(args) -> Gateway:
     return Gateway(catalog, policy, secrets, adapters)
 
 
-def _non_negative(text: str) -> int:
-    """A negative --limit read nothing and then reported an empty catalog as truncated (C219)."""
-    n = int(text)
-    if n < 0:
-        raise argparse.ArgumentTypeError(f"must be 0 or more: {text}")
-    return n
+def _bounded(most: int):
+    """A negative --limit read nothing and then reported an empty catalog as truncated (C219). A value past what
+    SQLite holds overflowed the binding; --limit ends one lower because one sentinel row is read past it (C89)."""
+    def parse(text: str) -> int:
+        n = int(text)
+        if n < 0:
+            raise argparse.ArgumentTypeError(f"must be 0 or more: {text}")
+        if n > most:
+            raise argparse.ArgumentTypeError(f"must be at most {most}: {text}")
+        return n
+    return parse
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,8 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     ob = sub.add_parser("observations", help="print value-free invocation observations after a sequence number; "
                         "opens the catalog read-only, so it is safe beside a serving process")
     ob.add_argument("--catalog", required=True)
-    ob.add_argument("--since", type=_non_negative, default=0)
-    ob.add_argument("--limit", type=_non_negative, default=500)
+    ob.add_argument("--since", type=_bounded(INT64_MAX), default=0)
+    ob.add_argument("--limit", type=_bounded(INT64_MAX - 1), default=500)
     ob.add_argument("--summary", action="store_true", help="one JSON object of counts instead of the facts")
 
     srv = sub.add_parser("serve", help="serve MCP over streamable HTTP")

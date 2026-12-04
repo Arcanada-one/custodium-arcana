@@ -52,7 +52,7 @@ def test_reference_workload_is_captured_without_moving_the_catalog(iso, lib):
     for inv, ops in ((a, {"demo-work/tasks.list": 2}), (b, {"demo-notes/notes.list": 1})):
         mine = [o for o in obs if o["invocation_id"] == inv["invocation_id"]]
         assert mine[0]["kind"] == "ledger_create" and mine[0]["state"] == "running"
-        assert mine[0]["request_digest"] == iso.ledger_get(inv["invocation_id"])["request_digest"]
+        assert "request_digest" not in mine[0] and iso.ledger_get(inv["invocation_id"])["request_digest"]
         last = mine[-1]
         assert last["kind"] == "ledger_update" and last["state"] == "succeeded" and last["result_present"] is True
         assert last["logical_steps"]["by_operation"] == ops
@@ -75,8 +75,7 @@ def test_reference_workload_is_captured_without_moving_the_catalog(iso, lib):
                         if o["kind"] == "ledger_update" and o["state"] == "succeeded")
     assert final_logical == counter.calls == 3
     # value-free: no arguments, results or titles in any fact
-    allowed = {"seq", "observed_at", "schema", "kind", "invocation_id", "generation", "state", "request_digest",
-               "request", "logical_steps", "from_states", "error_code", "result_present", "result_declares_complete",
+    allowed = {"seq", "observed_at", "schema", "kind", "invocation_id", "generation", "state", "request", "logical_steps", "from_states", "error_code", "result_present", "result_declares_complete",
                "not_observed"}
     assert all(set(o) <= allowed for o in obs) and "Synthetic" not in repr(obs)
 
@@ -365,3 +364,157 @@ def test_negative_bounds_are_refused_before_the_reader(tmp_path, capsys, flag):
     c.ledger_create({**_inv(), "invocation_id": "one"})
     assert cli.main(["observations", "--catalog", c.path, "--summary", "--limit", "0"]) == 0
     assert json.loads(capsys.readouterr().out)["truncated"] is True
+
+
+# ---------------------------------------------------------------- C89, C584, C548: bounds, digest, real insert refusal
+INT64_MAX = 2**63 - 1
+
+
+@pytest.mark.parametrize("flag,value,ok", [
+    ("--since", INT64_MAX, True), ("--since", INT64_MAX + 1, False),
+    ("--limit", INT64_MAX - 1, True), ("--limit", INT64_MAX, False), ("--limit", 2**64, False)])
+def test_unrepresentable_bounds_are_refused_before_the_database(tmp_path, capsys, flag, value, ok):
+    """C89: since=2^63 and limit=2^63-1 (whose sentinel row is limit+1) overflowed the SQLite binding."""
+    import json
+
+    from custodium import cli
+    from custodium.catalog import Catalog
+    c = Catalog(tmp_path / "c.db")
+    c.ledger_create({**_inv(), "invocation_id": "one"})
+    argv = ["observations", "--catalog", c.path, "--summary", flag, str(value)]
+    if ok:
+        assert cli.main(argv) == 0
+        s = json.loads(capsys.readouterr().out)
+        assert (s["count"], s["truncated"]) == ((0, False) if flag == "--since" else (1, False))
+    else:
+        with pytest.raises(SystemExit) as stop:
+            cli.main(argv)
+        assert stop.value.code == 2 and "must be at most" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("seq,limit", [(INT64_MAX + 1, 1), (0, INT64_MAX + 1), (-1, 1), (0, -1), (True, 1), (0, 1.0)])
+def test_both_readers_refuse_a_bound_sqlite_cannot_hold(tmp_path, seq, limit):
+    """The shared reader boundary, not only the CLI: no clamp, no OverflowError from the binding."""
+    from custodium.catalog import Catalog, read_observations
+    c = Catalog(tmp_path / "c.db")
+    c.ledger_create({**_inv(), "invocation_id": "one"})
+    for read in (lambda: read_observations(c.path, seq, limit), lambda: c.observations_since(seq, limit)):
+        with pytest.raises(ValueError, match="observation read bound"):
+            read()
+    assert len(read_observations(c.path, INT64_MAX, INT64_MAX)) == 0 and len(c.observations_since(0, INT64_MAX)) == 1
+
+
+def test_no_argument_derived_digest_leaves_through_either_reader(gateway, catalog, capsys):
+    """C584/C548: digest(request) covers the arguments, and the fact showed every other hashed field, so a reader
+    could test a small candidate domain. The ledger keeps the digest; no returned observation carries it, for new
+    facts and for facts already stored with it. Stored history is not rewritten."""
+    import json
+
+    from custodium import cli
+    from custodium.catalog import read_observations
+    from custodium.digest import digest
+    from test_gateway import TITLES
+
+    body = {"program_id": TITLES, "arguments": {"project_id": "demo-work", "state": "open", "limit": 2},
+            "idempotency_key": "k-1"}
+    first = gateway.execute(ALICE, body)
+    (row,) = _ledger(catalog)
+    ledger_digest = catalog.ledger_get(row["invocation_id"])["request_digest"]
+    program = catalog.program(TITLES)
+    assert ledger_digest == digest({"kind": "program", "program_id": TITLES, "revision": program["revision"],
+                                    "contract_digest": program["contract_digest"], "arguments": body["arguments"]})
+    # facts as 1d5d880b (/1) and 305b2c6a (/2) stored them on ledger_create
+    old1 = {"schema": "custodium.invocation-observation/1", "kind": "ledger_create", "invocation_id": "inv-old1",
+            "generation": 1, "state": "running", "request_digest": "sha256:" + "1" * 64,
+            "steps": {"count": 0, "by_state": {}, "by_operation": {}}}
+    old2 = {"schema": "custodium.invocation-observation/2", "kind": "ledger_create", "invocation_id": "inv-old2",
+            "generation": 1, "state": "running", "request_digest": "sha256:" + "2" * 64,
+            "request": {"kind": "program", "program_id": TITLES, "revision": 1, "contract_digest": "sha256:c"},
+            "logical_steps": {"count": 0, "by_state": {}, "by_operation": {}, "items": []}, "not_observed": []}
+    with catalog._tx() as db:
+        for f in (old1, old2):
+            db.execute("INSERT INTO invocation_observations (invocation_id, generation, kind, fact, created_at) "
+                       "VALUES (?, 1, 'ledger_create', ?, '2026-12-04T13:00:00Z')",
+                       (f["invocation_id"], json.dumps(f, sort_keys=True)))
+    stored = lambda: catalog._q("SELECT seq, fact FROM invocation_observations ORDER BY seq").fetchall()  # noqa: E731
+    before = [tuple(r) for r in stored()]
+
+    via_catalog, via_file = catalog.observations_since(0), read_observations(catalog.path)
+    assert cli.main(["observations", "--catalog", catalog.path]) == 0
+    via_cli = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert via_catalog == via_file == via_cli and len(via_catalog) == len(before)
+    for out in (via_catalog, via_file, via_cli):
+        text = json.dumps(out)
+        assert "request_digest" not in text and ledger_digest not in text
+        assert "1" * 64 not in text and "2" * 64 not in text
+    by_id = {o["invocation_id"]: o for o in via_catalog if o["kind"] == "ledger_create"}
+    # what a fact did say stays: schema id, state, the /1 summary under its /2 name, the /2 request binding
+    assert by_id["inv-old1"]["schema"].endswith("/1") and by_id["inv-old1"]["logical_steps"] == old1["steps"]
+    assert "request" not in by_id["inv-old1"]  # nothing is invented for an old fact
+    assert by_id["inv-old2"]["request"] == old2["request"] and by_id["inv-old2"]["schema"].endswith("/2")
+    new = by_id[row["invocation_id"]]
+    assert new["request"] == {"kind": "program", "program_id": TITLES, "revision": program["revision"],
+                              "contract_digest": program["contract_digest"]}
+    assert [tuple(r) for r in stored()] == before  # reading rewrote nothing
+    assert json.loads(before[-2][1])["request_digest"] == old1["request_digest"]  # history still holds it
+    assert "request_digest" not in json.loads(before[0][1])  # a fact created now is stored without it
+
+    # idempotency still rests on the ledger digest: same key replays, a changed request conflicts
+    again = gateway.execute(ALICE, body)
+    assert again["invocation_id"] == first["invocation_id"] and len(_ledger(catalog)) == 1
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, {**body, "arguments": {**body["arguments"], "limit": 1}})
+    assert ei.value.code == "IDEMPOTENCY_CONFLICT"
+
+
+def test_a_real_insert_refusal_after_the_effect_is_recovered_like_the_injected_one(gateway, catalog, fixture_adapter,
+                                                                                  monkeypatch):
+    """KC C582 / Agent-Brain C545: the injected fault above raises before the INSERT statement runs. Here SQLite
+    itself refuses the actual observation INSERT of the success, after the unrepeatable write was applied."""
+    import custodium.gateway as gw_mod
+    from test_effects import direct_write_project
+    from test_gateway import v1_request
+
+    direct_write_project(catalog, idempotency="unsupported", fault=False)
+    counter = CountingAdapter(gateway.adapters["fixture"])
+    gateway.adapters["fixture"] = counter
+    stored = lambda: len(fixture_adapter._data.get("demo-raw", []))  # noqa: E731
+    records = stored()
+    op = catalog.operation("demo-raw", "tasks.create")
+    catalog.db.execute(
+        "CREATE TEMP TRIGGER refuse_success BEFORE INSERT ON main.invocation_observations "
+        "WHEN json_extract(NEW.fact, '$.state') = 'succeeded' "
+        "BEGIN SELECT RAISE(ABORT, 'observation insert refused by trigger'); END")
+    attempts, real_observe = [], catalog._observe
+
+    def spy(db, kind, invocation_id, generation, **fact):
+        changes = db.total_changes
+        try:
+            return real_observe(db, kind, invocation_id, generation, **fact)
+        except sqlite3.Error as exc:
+            attempts.append((fact.get("state"), type(exc).__name__, db.total_changes - changes))
+            raise
+    monkeypatch.setattr(catalog, "_observe", spy)
+    with pytest.raises(sqlite3.IntegrityError, match="observation insert refused by trigger"):
+        gateway.execute(ALICE, {"capability_request": v1_request(op, input={"title": "once"})})
+    # the INSERT statement itself ran and was refused by the database, once, for the success fact
+    assert attempts == [("succeeded", "IntegrityError", 0)]
+    assert counter.calls == 1 and stored() == records + 1
+    assert not catalog.db.in_transaction and catalog._quarantined is None
+    (row,) = _ledger(catalog)
+    inv_id = row["invocation_id"]
+    inv = catalog.ledger_get(inv_id)
+    assert inv["state"] == "running" and [s["state"] for s in inv["steps"]] == ["dispatched"] and inv["result"] is None
+    assert [(o["kind"], o["state"]) for o in _obs(catalog, inv_id)] == [
+        ("ledger_create", "running"), ("ledger_update", "running")]
+    monkeypatch.setattr(gw_mod, "STALE_RUNNING_S", 0)
+    with pytest.raises(CustodiumError) as ei:
+        gateway.execute(ALICE, {"mode": "resume", "invocation_id": inv_id})
+    assert ei.value.code == "OUTCOME_UNKNOWN" and counter.calls == 1 and stored() == records + 1
+    assert _obs(catalog, inv_id)[-1]["state"] == "outcome_unknown"
+    # control: without the trigger the same kind of write is recorded and observed as succeeded
+    catalog.db.execute("DROP TRIGGER refuse_success")
+    done = gateway.execute(ALICE, {"capability_request": v1_request(op, input={"title": "control"},
+                                                                    request_id="r-2", trace_id="t-2")})
+    assert done["state"] == "succeeded" and counter.calls == 2 and stored() == records + 2
+    assert _obs(catalog, done["invocation_id"])[-1]["state"] == "succeeded" and attempts == attempts[:1]

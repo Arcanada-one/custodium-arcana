@@ -500,6 +500,7 @@ class Catalog:
                    "VALUES (?,?,?,?,?)", (invocation_id, generation, kind, json.dumps(fact, sort_keys=True), now()))
 
     def observations_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
+        _read_bounds(seq, limit)
         rows = self._q("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
                        (seq, limit)).fetchall()
         return [{"seq": r["seq"], "observed_at": r["created_at"], **_read_fact(json.loads(r["fact"]))} for r in rows]
@@ -522,9 +523,10 @@ class Catalog:
                  json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
+            # The request digest stays in the ledger row only. It covers the arguments, and the fact shows every
+            # other hashed field, so a reader could test a small candidate argument domain against it (C584).
             self._observe(db, "ledger_create", inv["invocation_id"], 1, state=inv["state"],
-                          request_digest=inv["request_digest"], request=_request_binding(inv["request"]),
-                          logical_steps=_step_summary(inv["steps"]))
+                          request=_request_binding(inv["request"]), logical_steps=_step_summary(inv["steps"]))
         inv["generation"] = 1
 
     def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
@@ -618,10 +620,26 @@ def _declared_complete(result: Any) -> bool | None:
     return None
 
 
+INT64_MAX = 2**63 - 1
+
+
+def _read_bounds(seq: int, limit: int) -> None:
+    """Refuse a bound SQLite cannot hold before the database is touched; nothing is clamped (C89). A caller that
+    reads one sentinel row past its own limit passes limit+1 here, so its displayed limit ends at INT64_MAX-1.
+    These are representability bounds only, not an operational row, byte or time budget."""
+    for name, value in (("seq", seq), ("limit", limit)):
+        if type(value) is not int or not 0 <= value <= INT64_MAX:
+            raise ValueError(f"observation read bound {name} must be an integer from 0 to {INT64_MAX}: {value!r}")
+
+
 def _read_fact(fact: dict) -> dict:
-    """/1 facts keep their schema id; their "steps" summary is the same logical view and is returned under its /2 name."""
+    """The returned view of a stored fact; the stored row is never rewritten.
+
+    /1 facts keep their schema id; their "steps" summary is the same logical view and is returned under its /2 name.
+    Facts stored before C584 carry request_digest on ledger_create. It is argument-derived, so no reader returns it."""
+    fact = dict(fact)
+    fact.pop("request_digest", None)
     if fact.get("schema") == OBSERVATION_SCHEMA_1 and "steps" in fact and "logical_steps" not in fact:
-        fact = dict(fact)
         fact["logical_steps"] = fact.pop("steps")
     return fact
 
@@ -631,6 +649,7 @@ def read_observations(path: str | Path, seq: int = 0, limit: int = 500) -> list[
     This is the reader for a catalog that another process is serving."""
     # as_uri() percent-encodes the path. Interpolating it raw let a literal %, ? or # in a file name select another
     # file, and a # moved mode=ro into the fragment, so a missing path was created (C87).
+    _read_bounds(seq, limit)
     con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
     try:
         rows = con.execute("SELECT seq, fact, created_at FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
