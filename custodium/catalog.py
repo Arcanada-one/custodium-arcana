@@ -503,9 +503,24 @@ class Catalog:
     def observations_since(self, seq: int = 0, limit: int = 500) -> list[dict]:
         _read_bounds(seq, limit)
         started = time.monotonic()
-        with self._lock:
+        # The wait for a writer in this process is inside the budget (C91): an untimed acquire would let a long
+        # write transaction stretch the read past its deadline.
+        if not self._lock.acquire(timeout=max(OBSERVATION_READ_SECONDS, 0.0)):
+            raise ObservationReadAborted(
+                "locked", f"the catalog stayed in use by this process for {OBSERVATION_READ_SECONDS} seconds")
+        try:
             self._usable()
-            return _read_page(self.db, seq, limit, started)[0]
+            # The shared connection waits five seconds on a busy file by default; for this read it may wait only for
+            # what is left of the budget. The connection's own value is put back afterwards.
+            wait = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+            left = OBSERVATION_READ_SECONDS - (time.monotonic() - started)
+            self.db.execute(f"PRAGMA busy_timeout={max(int(left * 1000) - 200, 0)}")
+            try:
+                return _read_page(self.db, seq, limit, started)[0]
+            finally:
+                self.db.execute(f"PRAGMA busy_timeout={int(wait)}")
+        finally:
+            self._lock.release()
 
     # ---------------------------------------------------------------- ledger
     def ledger_get(self, invocation_id: str) -> dict | None:

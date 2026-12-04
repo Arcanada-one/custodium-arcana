@@ -174,6 +174,38 @@ def test_a_locked_catalog_aborts_inside_the_deadline_measured_by_elapsed_time(tm
     assert len(read_observations(path)) == 1                        # control: readable again
 
 
+def test_a_writer_in_this_process_cannot_stretch_the_shared_reader_past_its_deadline(tmp_path):
+    """Another thread holds the catalog lock, as a long write transaction does. The shared reader gives up by its
+    deadline; measured from outside the reader. The connection's own busy wait is unchanged afterwards."""
+    import threading
+
+    from custodium.catalog import OBSERVATION_READ_SECONDS, ObservationReadAborted
+    c = _catalog(tmp_path)
+    _put(c, _fact(64), 2)
+    wait_before = c.db.execute("PRAGMA busy_timeout").fetchone()[0]
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with c._lock:
+            held.set()
+            release.wait(OBSERVATION_READ_SECONDS + 3)
+    t = threading.Thread(target=hold)
+    t.start()
+    try:
+        assert held.wait(2)
+        started = time.monotonic()
+        with pytest.raises(ObservationReadAborted) as stop:
+            c.observations_since()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        t.join()
+    assert stop.value.reason == "locked"
+    assert 0.9 * OBSERVATION_READ_SECONDS <= elapsed <= OBSERVATION_READ_SECONDS + 0.5, elapsed
+    assert len(c.observations_since()) == 2                         # control: readable once the writer is gone
+    assert c.db.execute("PRAGMA busy_timeout").fetchone()[0] == wait_before
+
+
 @pytest.mark.parametrize("which", ["file", "catalog"])
 def test_an_exhausted_deadline_returns_no_partial_page(tmp_path, which, monkeypatch):
     """Not an elapsed-time measurement: the budget is set to zero to show that exhaustion aborts and returns nothing."""

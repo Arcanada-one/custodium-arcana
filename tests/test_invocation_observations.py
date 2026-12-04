@@ -315,8 +315,10 @@ def test_reader_opens_the_literal_path_and_never_creates_a_file(tmp_path, name):
     from custodium.catalog import Catalog, read_observations
 
     decoys = {"cA.db": "decoy-a", "c": "decoy-c", "c%41.db": "decoy-p"} if name != "c%41.db" else {"cA.db": "decoy-a", "c": "decoy-c"}
+    kept = []  # held to the end: a decoy collected mid-test closes its connection and removes its -wal and -shm files
     for decoy, inv_id in decoys.items():
-        Catalog(tmp_path / decoy).ledger_create({**_inv(), "invocation_id": inv_id})
+        kept.append(Catalog(tmp_path / decoy))
+        kept[-1].ledger_create({**_inv(), "invocation_id": inv_id})
     real = Catalog(tmp_path / name)
     real.ledger_create({**_inv(), "invocation_id": "the-real-one"})
     assert [o["invocation_id"] for o in read_observations(tmp_path / name)] == ["the-real-one"]
@@ -327,6 +329,7 @@ def test_reader_opens_the_literal_path_and_never_creates_a_file(tmp_path, name):
         with pytest.raises(sqlite3.OperationalError):
             read_observations(tmp_path / missing)
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert len(kept) == len(decoys)
 
 
 def test_summary_says_when_it_did_not_see_every_fact(tmp_path, capsys):
