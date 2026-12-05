@@ -676,8 +676,9 @@ def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
     """One page under the C91 budgets and whether more facts exist, or ObservationReadAborted. Sizes are read first,
     so a fact over the input budget is refused before its text is fetched. Facts are append-only, and the second
     statement is bounded by the last seq the first one saw, so both describe the same rows; the bytes are checked
-    again on the fetched text. With sentinel, one row past the limit is looked at for existence only: its text is
-    never fetched and its size is not charged, so an oversized next fact does not make the page before it unreadable."""
+    again on the fetched text. With sentinel, a full page asks one more statement whether a row exists after it. That
+    statement selects seq only, so SQLite answers it from the rowid and never evaluates the next fact's payload: an
+    oversized next fact neither makes the page before it unreadable nor is measured (Custodium-Brain C93)."""
     deadline = started + OBSERVATION_READ_SECONDS
 
     def late() -> bool:
@@ -700,14 +701,16 @@ def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
         total, last, seen, more = 0, None, 0, False
         for row_seq, size in con.execute(
                 "SELECT seq, length(CAST(fact AS BLOB)) FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
-                (seq, limit + 1 if sentinel else limit)):
+                (seq, limit)):
             seen += 1
-            if seen > limit:
-                more = True
-                break
             total, last = add_input(total, size, row_seq), row_seq
             check_time()
+        if sentinel and seen == limit:             # a full page (zero included): does any row follow it?
+            more = con.execute("SELECT seq FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT 1",
+                               (seq if last is None else last,)).fetchone() is not None
+            check_time()
         if last is None:
+            check_time()
             return [], more
         out, total, written = [], 0, 0
         for row_seq, text, created_at in con.execute(

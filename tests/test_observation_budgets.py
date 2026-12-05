@@ -239,3 +239,50 @@ def test_cli_reports_an_abort_and_prints_no_partial_output(tmp_path, capsys):
     assert cli.main(["observations", "--catalog", c.path, "--summary", "--limit", "1"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert (summary["count"], summary["truncated"]) == (1, True)
+
+
+# ---------------------------------------------------------------- C93 sentinel: existence only, payload never evaluated
+def _limited_connect(monkeypatch, length):
+    """Every read-only connection the reader opens gets SQLITE_LIMIT_LENGTH lowered: any statement that evaluates a
+    payload longer than `length` fails with SQLITE_TOOBIG, so a passing read proves the payload was not evaluated."""
+    import custodium.catalog as cat
+    real = sqlite3.connect
+
+    def connect(*a, **k):
+        con = real(*a, **k)
+        con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, length)
+        return con
+    monkeypatch.setattr(cat.sqlite3, "connect", connect)
+
+
+def test_the_sentinel_never_evaluates_the_next_payload(tmp_path, monkeypatch):
+    from custodium.catalog import read_observations_page
+    c = _catalog(tmp_path)
+    _put(c, "{}")
+    _put(c, _fact(1_000_000))                                       # seq 2: over the lowered length limit
+    _put(c, "{}")
+    _limited_connect(monkeypatch, 10_000)
+    page, more = read_observations_page(c.path, 0, 1)               # one-page plus sentinel on seq 2
+    assert ([o["seq"] for o in page], more) == ([1], True)
+    assert read_observations_page(c.path, 2, 0) == ([], True)       # zero limit: sentinel only, on seq 3
+    assert read_observations_page(c.path, 1, 0) == ([], True)       # zero limit: sentinel only, on seq 2 itself
+    assert read_observations_page(c.path, 2, 1) == ([{"seq": 3, "observed_at": "2026-12-04T00:00:00Z"}], False)
+    with pytest.raises(sqlite3.DataError):                          # control: the page itself still measures seq 2
+        read_observations_page(c.path, 1, 1)
+
+
+@pytest.mark.parametrize("seq,limit,want", [(0, 3, ([1, 2, 3], False)), (0, 2, ([1, 2], True)), (3, 0, ([], False)),
+                                            (2, 0, ([], True)), (0, 0, ([], True)), (9, 5, ([], False))])
+def test_the_sentinel_flag_at_the_edges(tmp_path, seq, limit, want):
+    from custodium.catalog import read_observations_page
+    c = _catalog(tmp_path)
+    _put(c, _fact(64), 3)
+    page, more = read_observations_page(c.path, seq, limit)
+    assert ([o["seq"] for o in page], more) == want
+
+
+def test_the_sentinel_statement_reads_the_rowid_only(tmp_path):
+    c = _catalog(tmp_path)
+    ops = [r[1] for r in c.db.execute("EXPLAIN SELECT seq FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT 1",
+                                      (0,))]
+    assert "Rowid" in ops and "Column" not in ops and "Function" not in ops
