@@ -17,8 +17,13 @@ The receipt holds no token, path or host detail.
 Host extension mode: python fixture-smoke.py --extension <release config dir> <base url> <public out> <private out>
 
 Runs the checks a host-local extension declares (config/extension/extension.json), each as the actor it names with
-that actor's own token, as a direct operation call. The public block holds positions, verdicts and integers only; the
-private file also names actors and operations and stays on the host. Never part of the delivery verdict.
+that actor's own token, as a direct operation call. The public block holds positions and predicate outcomes only:
+no value read from the target, no name. The private file also holds values, actors and operations and stays on the
+host. Never part of the delivery verdict. The whole run shares one time budget (CUSTODIUM_EXTENSION_BUDGET_S,
+default 30): a check that passes it is "timed_out", the ones after it are "not_run", and the block says "partial".
+An integer check is ok from integer_min alone; "stable" is reported beside it and is required only when the check
+declares "stable": true. A stable count is evidence of an unchanged count, not by itself of a read that consumed
+nothing: new items can arrive between two calls.
 """
 
 import asyncio
@@ -81,6 +86,9 @@ async def run(token: str, base: str) -> dict:
     return out
 
 
+MAX_EXTENSION_CHECKS = 16
+
+
 async def extension_check(base: str, token: str, check: dict) -> dict:
     """One declared check. outcome: equals_expected | differs | integer | not_integer | error | capture_failed."""
     ref = f"{check['project_id']}:{check['operation_id']}"
@@ -111,28 +119,48 @@ async def extension_check(base: str, token: str, check: dict) -> dict:
     ints = all(isinstance(v, int) and not isinstance(v, bool) for v in values)
     if not ints:
         return {"ok": False, "outcome": "not_integer", "calls": len(values)}
-    return {"ok": all(v >= int(expect.get("integer_min", 0)) for v in values), "outcome": "integer",
-            "calls": len(values), "values": values, "stable": len(set(values)) == 1}
+    stable = len(set(values)) == 1
+    floor = all(v >= int(expect.get("integer_min", 0)) for v in values)
+    return {"ok": floor and (stable or expect.get("stable") is not True), "outcome": "integer", "calls": len(values),
+            "stable": stable, "stable_required": expect.get("stable") is True, "_values": values}
 
 
 def extension_main(cfg: str, base: str, public_out: str, private_out: str) -> int:
     import os
+    import time
     ext = json.load(open(os.path.join(cfg, "extension", "extension.json")))
-    public, private = [], []
-    for n, check in enumerate(ext.get("checks") or []):
-        try:
-            token = open(os.path.join(cfg, "token." + check["actor"])).read().strip()
-            got = asyncio.run(extension_check(base, token, check))
-        except Exception as exc:  # noqa: BLE001 - a check that could not be captured is its own outcome
-            got = {"ok": False, "outcome": "capture_failed", "error_type": type(exc).__name__, "_private": str(exc)[:300]}
-        detail = got.pop("_private", None)   # free text stays on the host
+    try:
+        budget = min(max(float(os.environ.get("CUSTODIUM_EXTENSION_BUDGET_S", "30")), 1.0), 120.0)
+    except ValueError:
+        budget = 30.0
+    deadline, public, private, spent = time.monotonic() + budget, [], [], False
+    for n, check in enumerate((ext.get("checks") or [])[:MAX_EXTENSION_CHECKS]):
+        left = deadline - time.monotonic()
+        if spent or left <= 0:
+            spent, got = True, {"ok": False, "outcome": "not_run"}
+        else:
+            try:
+                token = open(os.path.join(cfg, "token." + check["actor"])).read().strip()
+                got = asyncio.run(asyncio.wait_for(extension_check(base, token, check), left))
+            except (asyncio.TimeoutError, TimeoutError):
+                spent, got = True, {"ok": False, "outcome": "timed_out"}
+            except BaseException as exc:  # noqa: BLE001 - a check that could not be captured is its own outcome
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                # a cancelled transport can surface the budget as another error: the clock decides which it was
+                if time.monotonic() >= deadline:
+                    spent, got = True, {"ok": False, "outcome": "timed_out"}
+                else:
+                    got = {"ok": False, "outcome": "capture_failed", "error_type": type(exc).__name__, "_private": str(exc)[:300]}
+        detail, values = got.pop("_private", None), got.pop("_values", None)   # text and target values stay on the host
         public.append({"n": n, **got})
-        got = {**got, "detail": detail} if detail else got
+        got = {**got, **({"detail": detail} if detail else {}), **({"values": values} if values is not None else {})}
         private.append({"n": n, "actor": check.get("actor"), "operation": f"{check.get('project_id')}:{check.get('operation_id')}",
                         "expect": check.get("expect"), **got})
     for path, rows in ((public_out, public), (private_out, private)):
         with open(path, "w") as f:
-            json.dump({"checks": rows, "ok": bool(rows) and all(r["ok"] for r in rows)}, f, indent=1, sort_keys=True)
+            json.dump({"ran": True, "checks": rows, "ok": bool(rows) and all(r["ok"] for r in rows),
+                       "partial": spent, "budget_s": budget}, f, indent=1, sort_keys=True)
     return 0
 
 

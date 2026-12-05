@@ -50,15 +50,21 @@
 # actor (read on the declared projects only, no program), writes the declared secrets map and lets the unit read the
 # declared environment file. This script never reads a value from that file. Whether a release has the extension is
 # fixed when the release is built, so a fallback release starts the way it was built. The extension's declared
-# checks run after the delivery checks passed; they are reported in their own receipt block (positions, verdicts and
-# integers only; names stay in an owner-only file next to the receipts) and never decide activation or recovery.
+# checks (at most 16) run only for the revision being delivered, never for a release that is restored, and only
+# while the host directory still passes the same trust checks and hashes to what that release was built with: a
+# retired or changed directory stops the calls without a new release. They run after the delivery checks passed,
+# under one time budget for the whole run (CUSTODIUM_EXTENSION_BUDGET_S, default 30 s, enforced inside the run and
+# by an outer kill), and are reported in their own receipt block: positions and predicate outcomes only. Values
+# read from the target and names stay in an owner-only file next to the receipts. The block says when it is partial
+# (budget spent) or did not run and why; it never decides activation or recovery. Each run is real traffic to the
+# declared target; the directory's owner decides how long it stays.
 # A refused or unregistrable extension is dropped whole and recorded; it never fails a delivery.
 #
 #   extension.json: {"schema": "custodium-fixture-extension/1", "environment_file": "/abs/path" | null,
 #                    "secrets_map": {"<secret ref>": "<ENV_NAME>"},
 #                    "actors": {"<actor id>": {"projects": {"<project id>": ["read"]}}},
 #                    "checks": [{"actor": "...", "project_id": "...", "operation_id": "...", "repeat": 1,
-#                                "expect": {"equals": <value>} | {"integer_min": 0}}]}
+#                                "expect": {"equals": <value>} | {"integer_min": 0, "stable": false}}]}
 set -euo pipefail
 umask 077
 
@@ -137,13 +143,35 @@ stop_unit() {  # report stopped only when the unit is inactive and nothing answe
   log "STOP_UNVERIFIED: unit ${st:-unknown}, TCP listener on port $PORT: $ls"; return 4
 }
 
-activate() {  # <release dir> <revision> <receipt out>; unit switch and checks, one failure path for both
-  write_unit "$1" "$2" || return 1
-  check "$1" "$2" "$3"
+extension_current() {  # <release dir>; 0 only when the host directory is trusted now and is what the release was built with
+  python3 -I - "$EXT" "$1/config/extension.state" <<'PY'
+import hashlib, json, os, stat, sys
+ext, state = sys.argv[1:3]
+try:
+    want = json.load(open(state)).get("sha256")
+    files = []
+    for base, dirs, names in os.walk(ext):
+        for p in [base] + [os.path.join(base, n) for n in names]:
+            st = os.lstat(p)
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                sys.exit(1)
+        files += [os.path.join(base, n) for n in names]
+    h = hashlib.sha256()
+    for r in sorted(os.path.relpath(p, ext) for p in files):
+        h.update(r.encode() + b"\0" + hashlib.sha256(open(os.path.join(ext, r), "rb").read()).digest())
+    sys.exit(0 if files and want and h.hexdigest() == want else 1)
+except Exception:  # noqa: BLE001 - anything unreadable means "not current"
+    sys.exit(1)
+PY
 }
 
-check() {  # <release dir> <revision> <receipt out>; exit 0 only when every check holds
-  local rel=$1 rev=$2 out=$3 pid
+activate() {  # <release dir> <revision> <receipt out> [probe]; unit switch and checks, one failure path for both
+  write_unit "$1" "$2" || return 1
+  check "$1" "$2" "$3" "${4:-}"
+}
+
+check() {  # <release dir> <revision> <receipt out> [probe]; exit 0 only when every check holds
+  local rel=$1 rev=$2 out=$3 probe=${4:-} pid budget why
   [ -n "${CUSTODIUM_FIXTURE_FAULT:-}" ] && [ "$CUSTODIUM_FIXTURE_FAULT" = "$rev" ] && { log "injected check fault for $rev"; return 1; }
   for _ in $(seq 1 40); do [ "$(served_revision)" = "$rev" ] && break; sleep 0.5; done
   [ "$(served_revision)" = "$rev" ] || { log "health revision is not $rev"; return 1; }
@@ -158,8 +186,22 @@ check() {  # <release dir> <revision> <receipt out>; exit 0 only when every chec
   # host extension checks: after the verdict above, in their own files, and never part of it
   rm -f "$out.ext"
   if [ -f "$rel/config/extension/extension.json" ] && grep -q -- '--extension' "$smoke" 2>/dev/null; then
-    "$rel/venv/bin/python" -I "$smoke" --extension "$rel/config" "$URL" "$out.ext" "$ROOT/receipts/$rev.extension.json" \
-      || { rm -f "$out.ext"; log "host extension checks could not run; the delivery verdict is not affected"; }
+    why=""
+    if [ "$probe" != probe ]; then why=restore        # a restored release never calls its old bindings
+    elif ! extension_current "$rel"; then why=not_current   # retired or changed on the host since the build
+    fi
+    if [ -z "$why" ]; then
+      budget=${CUSTODIUM_EXTENSION_BUDGET_S:-30}
+      case "$budget" in ''|*[!0-9]*) budget=30 ;; esac
+      [ "$budget" -ge 1 ] && [ "$budget" -le 120 ] || budget=30
+      # one budget for the whole run, kept inside it; the outer kill is the backstop for a run that ignores it
+      if ! CUSTODIUM_EXTENSION_BUDGET_S=$budget timeout -k 5 $((budget + 15)) \
+           "$rel/venv/bin/python" -I "$smoke" --extension "$rel/config" "$URL" "$out.ext" "$ROOT/receipts/$rev.extension.json"; then
+        why=killed_or_failed
+        log "host extension checks did not finish; the delivery verdict is not affected"
+      fi
+    fi
+    [ -z "$why" ] || printf '{"ran": false, "reason": "%s"}\n' "$why" > "$out.ext"
   fi
   return 0
 }
@@ -338,7 +380,7 @@ def admit(ext):
           and all(isinstance(k, str) and 0 < len(k) <= 128 and isinstance(v, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", v)
                   for k, v in smap.items())
           and (env is None or (isinstance(env, str) and re.fullmatch(r"/[A-Za-z0-9_./-]{1,200}", env) and ".." not in env))
-          and isinstance(doc.get("checks") or [], list)
+          and isinstance(doc.get("checks") or [], list) and len(doc.get("checks") or []) <= 16
           and all(isinstance(c, dict) and c.get("actor") in extra and ident.fullmatch(str(c.get("project_id")))
                   and isinstance(c.get("operation_id"), str) for c in doc.get("checks") or []))
     if not ok:
@@ -401,7 +443,7 @@ PY
   fi
   # the smoke receipt of this run goes to its own file; the last published receipt stays intact until replaced
   smoke=$(mktemp "$ROOT/receipts/.smoke-$rev.XXXXXX")
-  if activate "$rel" "$rev" "$smoke"; then
+  if activate "$rel" "$rev" "$smoke" probe; then
     # pointers: the fallback first, then current; each is an atomic rename and a failure is classified, never ignored
     if ! { if [ -n "$fb" ]; then set_pointer previous "$ROOT/releases/$fb"
            elif [ -L "$ROOT/previous" ] && [ "$(basename "$(readlink "$ROOT/previous")")" = "$rev" ]; then rm -f "$ROOT/previous"
