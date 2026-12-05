@@ -21,6 +21,7 @@
 #   CUSTODIUM_FIXTURE_EXTENSION optional host extension directory      (default: $HOME/.config/custodium-fixture/extension)
 #   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
 #                           or "preflight-stall": the host extension re-check never returns (budget drills)
+#                           or "preflight-slow:<seconds>": the re-check answers after that long (budget drills)
 #   CUSTODIUM_FIXTURE_RECEIPT_FAULT test only: any value makes the final receipt publication fail
 #   CUSTODIUM_FIXTURE_POINTER_FAULT test only: "previous" or "current" makes publishing that pointer fail
 #   CUSTODIUM_ARTIFACT_STORE optional: the trusted publication store; a fallback whose publication is present there must
@@ -213,6 +214,8 @@ ext, state, tree_py, fault = sys.argv[1:5]
 exec(tree_py)
 if fault == "preflight-stall":   # drill only: a preflight that never returns
     time.sleep(3600)
+if fault.startswith("preflight-slow:"):   # drill only: a preflight that takes this many seconds and then answers
+    time.sleep(float(fault.split(":", 1)[1]))
 try:
     want = json.load(open(state)).get("sha256")
     rel = tree_files(ext)
@@ -230,7 +233,7 @@ activate() {  # <release dir> <revision> <receipt out> [probe]; unit switch and 
 }
 
 check() {  # <release dir> <revision> <receipt out> [probe]; exit 0 only when every check holds
-  local rel=$1 rev=$2 out=$3 probe=${4:-} pid budget why t0 rc
+  local rel=$1 rev=$2 out=$3 probe=${4:-} pid budget why deadline left rc
   [ -n "${CUSTODIUM_FIXTURE_FAULT:-}" ] && [ "$CUSTODIUM_FIXTURE_FAULT" = "$rev" ] && { log "injected check fault for $rev"; return 1; }
   for _ in $(seq 1 40); do [ "$(served_revision)" = "$rev" ] && break; sleep 0.5; done
   [ "$(served_revision)" = "$rev" ] || { log "health revision is not $rev"; return 1; }
@@ -246,24 +249,30 @@ check() {  # <release dir> <revision> <receipt out> [probe]; exit 0 only when ev
   rm -f "$out.ext"
   if [ -f "$rel/config/extension/extension.json" ] && grep -q -- '--extension' "$smoke" 2>/dev/null; then
     why=""
-    # one budget for the preflight and the probe together
+    # One budget for the preflight and the probe together, kept as ONE absolute deadline on the monotonic clock
+    # (CLOCK_MONOTONIC, the same clock for every process of this boot). The wall clock is not used: it can step
+    # backwards and hand time back, and whole seconds undercharge a preflight that ends inside one.
     budget=${CUSTODIUM_EXTENSION_BUDGET_S:-30}
     case "$budget" in ''|*[!0-9]*) budget=30 ;; esac
     [ "$budget" -ge 1 ] && [ "$budget" -le 120 ] || budget=30
     if [ "$probe" != probe ]; then why=restore        # a restored release never calls its old bindings
     else
-      t0=$(date +%s); rc=0
+      deadline=$(python3 -I -c 'import sys, time; print(repr(time.monotonic() + int(sys.argv[1])))' "$budget") || deadline=""
+      rc=0
       extension_current "$rel" "$budget" || rc=$?
-      budget=$((budget - ($(date +%s) - t0)))
+      # whole seconds left, rounded down; under one second there is no room for a call, so none is made
+      left=$(python3 -I -c 'import sys, time; print(max(0, int(float(sys.argv[1]) - time.monotonic())))' "$deadline" 2>/dev/null) || left=0
+      case "$left" in ''|*[!0-9]*) left=0 ;; esac
       case "$rc" in
-        0) [ "$budget" -ge 1 ] || why=preflight_exhausted ;;
+        0) [ "$left" -ge 1 ] || why=preflight_exhausted ;;
         1) why=not_current ;;                # retired or changed on the host since the build
         *) why=preflight_exhausted ;;        # over a size limit, out of time or killed: no call to any target
       esac
     fi
     if [ -z "$why" ]; then
-      # what is left of the budget, kept inside the run; the outer kill is the backstop for a run that ignores it
-      if ! CUSTODIUM_EXTENSION_BUDGET_S=$budget timeout -k 5 $((budget + 15)) \
+      # The run gets the deadline itself and starts no call after it. The outer kill is cleanup grace for a run that
+      # ignores the deadline; it is not time in which a call may start.
+      if ! CUSTODIUM_EXTENSION_BUDGET_S=$budget CUSTODIUM_EXTENSION_DEADLINE_MONO=$deadline timeout -k 5 $((left + 15)) \
            "$rel/venv/bin/python" -I "$smoke" --extension "$rel/config" "$URL" "$out.ext" "$ROOT/receipts/$rev.extension.json"; then
         why=killed_or_failed
         log "host extension checks did not finish; the delivery verdict is not affected"

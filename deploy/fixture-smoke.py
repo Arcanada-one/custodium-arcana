@@ -136,7 +136,15 @@ def extension_main(cfg: str, base: str, public_out: str, private_out: str) -> in
         budget = 30.0
     # not a number passes every comparison as false, so it would pass the clamp and end as invalid JSON in the receipt
     budget = min(max(budget, 1.0), 120.0) if math.isfinite(budget) else 30.0
+    # A caller that already spent part of the budget passes the absolute deadline (CLOCK_MONOTONIC seconds). It can
+    # only shorten the run: a later, missing or non-finite value leaves the deadline of the budget alone.
     deadline, public, private, spent = time.monotonic() + budget, [], [], False
+    try:
+        given = float(os.environ.get("CUSTODIUM_EXTENSION_DEADLINE_MONO", "nan"))
+    except ValueError:
+        given = math.nan
+    if math.isfinite(given):
+        deadline = min(deadline, given)
     for n, check in enumerate((ext.get("checks") or [])[:MAX_EXTENSION_CHECKS]):
         left = deadline - time.monotonic()
         if spent or left <= 0:
