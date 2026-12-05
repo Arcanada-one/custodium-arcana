@@ -520,6 +520,8 @@ class Catalog:
             try:
                 return _read_page(self.db, seq, limit, started)[0]
             finally:
+                if self.db.in_transaction:       # the read transaction did not end: never leave it on the shared connection
+                    self._resolve_owned_tx()
                 self.db.execute(f"PRAGMA busy_timeout={int(wait)}")
         finally:
             self._lock.release()
@@ -678,7 +680,11 @@ def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
     statement is bounded by the last seq the first one saw, so both describe the same rows; the bytes are checked
     again on the fetched text. With sentinel, a full page asks one more statement whether a row exists after it. That
     statement selects seq only, so SQLite answers it from the rowid and never evaluates the next fact's payload: an
-    oversized next fact neither makes the page before it unreadable nor is measured (Custodium-Brain C93)."""
+    oversized next fact neither makes the page before it unreadable nor is measured (Custodium-Brain C93).
+
+    Fixed H (C117, C219/C225): every statement runs in one read transaction, and its first read fixes H, the highest
+    seq. Sizes, sentinel and payloads are all bounded by H, so a fact appended, or a row deleted, by a writer during
+    the read is not seen: the page and the "more" flag describe the snapshot at H. The transaction is ended here."""
     deadline = started + OBSERVATION_READ_SECONDS
 
     def late() -> bool:
@@ -696,18 +702,24 @@ def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
         return total
 
     con.set_progress_handler(lambda: 1 if late() else 0, 1000)
+    owned = False
     try:
+        check_time()
+        # A deferred BEGIN takes no snapshot by itself; the max(seq) read below does, and fixes H inside it.
+        con.execute("BEGIN")
+        owned = True
+        high = con.execute("SELECT coalesce(max(seq), 0) FROM invocation_observations").fetchone()[0]
         check_time()
         total, last, seen, more = 0, None, 0, False
         for row_seq, size in con.execute(
-                "SELECT seq, length(CAST(fact AS BLOB)) FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT ?",
-                (seq, limit)):
+                "SELECT seq, length(CAST(fact AS BLOB)) FROM invocation_observations WHERE seq>? AND seq<=? "
+                "ORDER BY seq LIMIT ?", (seq, high, limit)):
             seen += 1
             total, last = add_input(total, size, row_seq), row_seq
             check_time()
         if sentinel and seen == limit:             # a full page (zero included): does any row follow it?
-            more = con.execute("SELECT seq FROM invocation_observations WHERE seq>? ORDER BY seq LIMIT 1",
-                               (seq if last is None else last,)).fetchone() is not None
+            more = con.execute("SELECT seq FROM invocation_observations WHERE seq>? AND seq<=? ORDER BY seq LIMIT 1",
+                               (seq if last is None else last, high)).fetchone() is not None
             check_time()
         if last is None:
             check_time()
@@ -734,6 +746,11 @@ def _read_page(con: sqlite3.Connection, seq: int, limit: int, started: float,
         raise
     finally:
         con.set_progress_handler(None, 0)
+        if owned and con.in_transaction:
+            try:
+                con.execute("ROLLBACK")             # read only: nothing to keep; the caller checks the connection
+            except BaseException:                   # noqa: BLE001 - the original error stays the one reported
+                pass
 
 
 def _read_fact(fact: dict) -> dict:

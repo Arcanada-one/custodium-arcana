@@ -130,7 +130,7 @@ def test_one_oversized_fact_aborts_before_its_text_is_fetched(tmp_path, which, m
         _readers(c)[which]()
     assert stop.value.reason == "input_bytes"
     selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
-    assert selects and all("length(" in s for s in selects), selects   # sizes were read; the fact column never was
+    assert selects and all("length(" in s or "max(seq)" in s for s in selects), selects  # sizes and H only; never the fact
     assert len(_readers(c)[which](0, 1)) == 1                          # the row before it is still readable
 
 
