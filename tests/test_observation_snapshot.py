@@ -136,3 +136,50 @@ def test_the_shared_connection_leaves_no_read_transaction(tmp_path, monkeypatch,
     monkeypatch.undo()
     _put(c, _fact(64))                                              # a write transaction can still begin
     assert len(c.observations_since()) == 4 and c._quarantined is None
+
+
+@pytest.mark.parametrize("version", ["fixed_h", "before_fix"])
+def test_a_writer_lock_after_the_first_read_cannot_make_the_page_wait(tmp_path, monkeypatch, version):
+    """C118, on the product reader: a rollback-journal catalog; just after the reader's first statement a writer asks
+    for an exclusive lock. With one read transaction the reader holds its shared lock, so the writer is refused at once
+    and the page completes without a busy wait. Before the fix the writer got the lock and the next statement waited
+    out the budget. Elapsed time is measured from outside the reader; the abort is typed, not matched on wording."""
+    import time
+    from custodium import catalog as current
+    module = current if version == "fixed_h" else _old_catalog_module(tmp_path)
+    path = tmp_path / "journal.db"
+    w = sqlite3.connect(path, isolation_level=None, timeout=0)
+    assert w.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    w.execute("CREATE TABLE invocation_observations (seq INTEGER PRIMARY KEY AUTOINCREMENT, invocation_id TEXT NOT NULL,"
+              " generation INTEGER NOT NULL, kind TEXT NOT NULL, fact TEXT NOT NULL, created_at TEXT NOT NULL)")
+    for _ in range(3):
+        w.execute("INSERT INTO invocation_observations (invocation_id, generation, kind, fact, created_at)"
+                  " VALUES ('inv', 1, 'k', '{}', 't')")
+    writer = []
+
+    def lock():
+        try:
+            w.execute("BEGIN EXCLUSIVE")
+            writer.append("locked")
+        except sqlite3.OperationalError:
+            writer.append("refused")
+    _reader(monkeypatch, module, "seq, fact, created_at", lock)       # after the sizes, before the payloads
+    started = time.monotonic()
+    try:
+        if version == "fixed_h":
+            page, more = module.read_observations_page(path, 0, 3)
+            outcome = ([o["seq"] for o in page], more)
+        else:
+            with pytest.raises(module.ObservationReadAborted) as stop:
+                module.read_observations_page(path, 0, 3)
+            outcome = stop.value.reason
+        elapsed = time.monotonic() - started
+    finally:
+        if w.in_transaction:
+            w.execute("ROLLBACK")
+        w.close()
+    if version == "fixed_h":
+        assert (writer, outcome) == (["refused"], ([1, 2, 3], False)) and elapsed < 0.5, elapsed
+    else:
+        assert writer == ["locked"] and outcome in ("locked", "deadline")
+        assert 0.5 * module.OBSERVATION_READ_SECONDS <= elapsed <= module.OBSERVATION_READ_SECONDS + 0.5, elapsed
