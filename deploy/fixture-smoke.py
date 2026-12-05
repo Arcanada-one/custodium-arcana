@@ -126,13 +126,16 @@ async def extension_check(base: str, token: str, check: dict) -> dict:
 
 
 def extension_main(cfg: str, base: str, public_out: str, private_out: str) -> int:
+    import math
     import os
     import time
     ext = json.load(open(os.path.join(cfg, "extension", "extension.json")))
     try:
-        budget = min(max(float(os.environ.get("CUSTODIUM_EXTENSION_BUDGET_S", "30")), 1.0), 120.0)
+        budget = float(os.environ.get("CUSTODIUM_EXTENSION_BUDGET_S", "30"))
     except ValueError:
         budget = 30.0
+    # not a number passes every comparison as false, so it would pass the clamp and end as invalid JSON in the receipt
+    budget = min(max(budget, 1.0), 120.0) if math.isfinite(budget) else 30.0
     deadline, public, private, spent = time.monotonic() + budget, [], [], False
     for n, check in enumerate((ext.get("checks") or [])[:MAX_EXTENSION_CHECKS]):
         left = deadline - time.monotonic()

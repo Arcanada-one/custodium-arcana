@@ -20,6 +20,7 @@
 #   CUSTODIUM_FIXTURE_PORT  loopback port                              (default: 8795)
 #   CUSTODIUM_FIXTURE_EXTENSION optional host extension directory      (default: $HOME/.config/custodium-fixture/extension)
 #   CUSTODIUM_FIXTURE_FAULT test only: a revision whose checks are forced to fail (recovery drills)
+#                           or "preflight-stall": the host extension re-check never returns (budget drills)
 #   CUSTODIUM_FIXTURE_RECEIPT_FAULT test only: any value makes the final receipt publication fail
 #   CUSTODIUM_FIXTURE_POINTER_FAULT test only: "previous" or "current" makes publishing that pointer fail
 #   CUSTODIUM_ARTIFACT_STORE optional: the trusted publication store; a fallback whose publication is present there must
@@ -143,23 +144,81 @@ stop_unit() {  # report stopped only when the unit is inactive and nothing answe
   log "STOP_UNVERIFIED: unit ${st:-unknown}, TCP listener on port $PORT: $ls"; return 4
 }
 
-extension_current() {  # <release dir>; 0 only when the host directory is trusted now and is what the release was built with
-  python3 -I - "$EXT" "$1/config/extension.state" <<'PY'
-import hashlib, json, os, stat, sys
-ext, state = sys.argv[1:3]
+# One bounded reader of the host extension directory, used at admission and again before a probe, so the digest and
+# the limits cannot drift apart. At most 128 entries and 4 MiB in all; a directory is listed entry by entry and left
+# at the first entry over the limit; a file is opened without following links and without blocking, checked again
+# through the open descriptor, and read in chunks up to what is left of the byte limit.
+EXT_TREE_PY=$(cat <<'PY'
+import hashlib, os, stat
+EXT_MAX_ENTRIES, EXT_MAX_BYTES = 128, 4 * 1024 * 1024
+class TreeRefused(Exception):
+    """args[0] is one of: 'ownership or mode', 'too large'."""
+def _trusted(st, want_file=False):
+    kind_ok = stat.S_ISREG(st.st_mode) if want_file else (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))
+    if not kind_ok or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise TreeRefused("ownership or mode")
+def tree_files(ext):
+    """Sorted relative paths of the regular files under ext; every entry owned by the caller and not writable by others."""
+    _trusted(os.lstat(ext))
+    rel, seen, total, stack = [], 0, 0, [ext]
+    while stack:
+        base = stack.pop()
+        with os.scandir(base) as it:
+            for e in it:
+                seen += 1
+                if seen > EXT_MAX_ENTRIES:
+                    raise TreeRefused("too large")
+                st = e.stat(follow_symlinks=False)
+                _trusted(st)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+                else:
+                    total += st.st_size
+                    if total > EXT_MAX_BYTES:
+                        raise TreeRefused("too large")
+                    rel.append(os.path.relpath(e.path, ext))
+    return sorted(rel)
+def tree_digest(ext, rel, sink=None):
+    """sha256 over (relative path, NUL, sha256 of the bytes) in sorted order; sink(path, bytes) sees what was hashed."""
+    h, left = hashlib.sha256(), EXT_MAX_BYTES
+    for r in rel:
+        fd = os.open(os.path.join(ext, r), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            _trusted(os.fstat(fd), want_file=True)
+            chunks = []
+            while True:
+                block = os.read(fd, 65536)
+                if not block:
+                    break
+                left -= len(block)
+                if left < 0:
+                    raise TreeRefused("too large")
+                chunks.append(block)
+        finally:
+            os.close(fd)
+        data = b"".join(chunks)
+        h.update(r.encode() + b"\0" + hashlib.sha256(data).digest())
+        if sink:
+            sink(r, data)
+    return h.hexdigest()
+PY
+)
+
+extension_current() {  # <release dir> <seconds>; 0 current, 1 not current, 3 over a size limit, 124/137 out of time
+  # trusted now and equal to what the release was built with. Runs under its own kill: its time is taken from the
+  # probe's budget by the caller, and it makes no call to any target.
+  timeout -k 2 "$2" python3 -I - "$EXT" "$1/config/extension.state" "$EXT_TREE_PY" "${CUSTODIUM_FIXTURE_FAULT:-}" <<'PY'
+import json, sys, time
+ext, state, tree_py, fault = sys.argv[1:5]
+exec(tree_py)
+if fault == "preflight-stall":   # drill only: a preflight that never returns
+    time.sleep(3600)
 try:
     want = json.load(open(state)).get("sha256")
-    files = []
-    for base, dirs, names in os.walk(ext):
-        for p in [base] + [os.path.join(base, n) for n in names]:
-            st = os.lstat(p)
-            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-                sys.exit(1)
-        files += [os.path.join(base, n) for n in names]
-    h = hashlib.sha256()
-    for r in sorted(os.path.relpath(p, ext) for p in files):
-        h.update(r.encode() + b"\0" + hashlib.sha256(open(os.path.join(ext, r), "rb").read()).digest())
-    sys.exit(0 if files and want and h.hexdigest() == want else 1)
+    rel = tree_files(ext)
+    sys.exit(0 if rel and want and tree_digest(ext, rel) == want else 1)
+except TreeRefused as exc:
+    sys.exit(3 if exc.args[0] == "too large" else 1)
 except Exception:  # noqa: BLE001 - anything unreadable means "not current"
     sys.exit(1)
 PY
@@ -171,7 +230,7 @@ activate() {  # <release dir> <revision> <receipt out> [probe]; unit switch and 
 }
 
 check() {  # <release dir> <revision> <receipt out> [probe]; exit 0 only when every check holds
-  local rel=$1 rev=$2 out=$3 probe=${4:-} pid budget why
+  local rel=$1 rev=$2 out=$3 probe=${4:-} pid budget why t0 rc
   [ -n "${CUSTODIUM_FIXTURE_FAULT:-}" ] && [ "$CUSTODIUM_FIXTURE_FAULT" = "$rev" ] && { log "injected check fault for $rev"; return 1; }
   for _ in $(seq 1 40); do [ "$(served_revision)" = "$rev" ] && break; sleep 0.5; done
   [ "$(served_revision)" = "$rev" ] || { log "health revision is not $rev"; return 1; }
@@ -187,14 +246,23 @@ check() {  # <release dir> <revision> <receipt out> [probe]; exit 0 only when ev
   rm -f "$out.ext"
   if [ -f "$rel/config/extension/extension.json" ] && grep -q -- '--extension' "$smoke" 2>/dev/null; then
     why=""
+    # one budget for the preflight and the probe together
+    budget=${CUSTODIUM_EXTENSION_BUDGET_S:-30}
+    case "$budget" in ''|*[!0-9]*) budget=30 ;; esac
+    [ "$budget" -ge 1 ] && [ "$budget" -le 120 ] || budget=30
     if [ "$probe" != probe ]; then why=restore        # a restored release never calls its old bindings
-    elif ! extension_current "$rel"; then why=not_current   # retired or changed on the host since the build
+    else
+      t0=$(date +%s); rc=0
+      extension_current "$rel" "$budget" || rc=$?
+      budget=$((budget - ($(date +%s) - t0)))
+      case "$rc" in
+        0) [ "$budget" -ge 1 ] || why=preflight_exhausted ;;
+        1) why=not_current ;;                # retired or changed on the host since the build
+        *) why=preflight_exhausted ;;        # over a size limit, out of time or killed: no call to any target
+      esac
     fi
     if [ -z "$why" ]; then
-      budget=${CUSTODIUM_EXTENSION_BUDGET_S:-30}
-      case "$budget" in ''|*[!0-9]*) budget=30 ;; esac
-      [ "$budget" -ge 1 ] && [ "$budget" -le 120 ] || budget=30
-      # one budget for the whole run, kept inside it; the outer kill is the backstop for a run that ignores it
+      # what is left of the budget, kept inside the run; the outer kill is the backstop for a run that ignores it
       if ! CUSTODIUM_EXTENSION_BUDGET_S=$budget timeout -k 5 $((budget + 15)) \
            "$rel/venv/bin/python" -I "$smoke" --extension "$rel/config" "$URL" "$out.ext" "$ROOT/receipts/$rev.extension.json"; then
         why=killed_or_failed
@@ -343,9 +411,10 @@ deliver() {
     (cd "$rel/artifact" && sha256sum -- *.whl > SHA256SUMS)
     python3 -m venv "$rel/venv"
     "$rel/venv/bin/pip" install -q --disable-pip-version-check "$rel/artifact/"*.whl
-    "$rel/venv/bin/python" -I - "$rel/config" "$EXT" <<'PY'
+    "$rel/venv/bin/python" -I - "$rel/config" "$EXT" "$EXT_TREE_PY" <<'PY'
 import hashlib, json, os, re, secrets, shutil, stat, sys
 cfg, ext = sys.argv[1:3]
+exec(sys.argv[3])
 tokens, actors = {}, {"fixture/reader": {"projects": {"demo-work": ["read"], "demo-notes": ["read"]}, "programs": ["*"]}}
 def issue(actor, file):
     tok = secrets.token_urlsafe(32)
@@ -359,17 +428,18 @@ class Refused(Exception):
 
 def admit(ext):
     """Copy a trusted, well-formed host extension into the release; return its digest. Raises Refused."""
-    files = []
-    for base, dirs, names in os.walk(ext):
-        for p in [base] + [os.path.join(base, n) for n in names]:
-            st = os.lstat(p)
-            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-                raise Refused("ownership or mode")
-        files += [os.path.join(base, n) for n in names]
-    rel = sorted(os.path.relpath(p, ext) for p in files)
+    try:
+        rel = tree_files(ext)
+    except TreeRefused as exc:
+        raise Refused(exc.args[0]) from None
     if "extension.json" not in rel or not all(r == "extension.json" or re.fullmatch(r"tree/(interfaces|projects)/[A-Za-z0-9_.-]+\.json", r) for r in rel):
         raise Refused("unexpected files")
-    doc = json.load(open(os.path.join(ext, "extension.json")))
+    data = {}
+    try:   # one bounded read of every file; what is validated and copied below is exactly what was hashed
+        digest = tree_digest(ext, rel, data.__setitem__)
+    except TreeRefused as exc:
+        raise Refused(exc.args[0]) from None
+    doc = json.loads(data["extension.json"])
     ident = re.compile(r"[a-z][a-z0-9-]{0,62}")
     extra, smap, env = doc.get("actors") or {}, doc.get("secrets_map") or {}, doc.get("environment_file")
     ok = (doc.get("schema") == "custodium-fixture-extension/1" and isinstance(extra, dict) and isinstance(smap, dict)
@@ -385,14 +455,11 @@ def admit(ext):
                   and isinstance(c.get("operation_id"), str) for c in doc.get("checks") or []))
     if not ok:
         raise Refused("extension.json shape")
-    h = hashlib.sha256()
     for r in rel:
-        data = open(os.path.join(ext, r), "rb").read()
-        h.update(r.encode() + b"\0" + hashlib.sha256(data).digest())
         dst = os.path.join(cfg, "extension", r)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         with open(dst, "wb") as f:
-            f.write(data)
+            f.write(data[r])
     # the release as it is without the extension, kept until the tree has registered
     json.dump({"tokens": dict(tokens)}, open(os.path.join(cfg, "tokens.base.json"), "w"))
     json.dump({"actors": dict(actors)}, open(os.path.join(cfg, "policy.base.json"), "w"))
@@ -400,7 +467,7 @@ def admit(ext):
         issue(a, "token." + a)
         actors["fixture/" + a] = {"projects": g["projects"], "programs": []}
     json.dump(smap, open(os.path.join(cfg, "secrets-map.json"), "w"))
-    return h.hexdigest(), len(extra), len(doc.get("checks") or [])
+    return digest, len(extra), len(doc.get("checks") or [])
 
 state = {"present": os.path.isdir(ext), "admitted": False}
 if state["present"]:
