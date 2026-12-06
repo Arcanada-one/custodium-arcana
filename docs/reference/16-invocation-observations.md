@@ -50,11 +50,13 @@ Both library readers (`read_observations`, `Catalog.observations_since`) and the
 | Page | 500 facts | `--limit` ends at 500. A library caller may ask for 501: the page plus one sentinel row. A larger request is refused before the database is opened; nothing is clamped. |
 | Input | 8 MiB | Cumulative UTF-8 bytes of the stored facts of one page, counted from their sizes before any fact text is fetched or decoded. One fact over the budget is refused without reading its text. |
 | Output | 8 MiB | Cumulative bytes of the projected facts as the command prints them (sorted keys, one line each). Counted independently of the input. |
-| Time | 2 seconds | Monotonic, end to end: lock wait, both statements, fetch, projection and sizing. A statement still running at the deadline is interrupted. For `Catalog.observations_since` the lock wait is the wait for a write transaction of the same process; for the read-only file reader it is the wait on a locked file. |
+| Time | 2 seconds | Monotonic, end to end: lock wait, every SQL statement of the page, fetch, projection and sizing. A statement still running at the deadline is interrupted. For `Catalog.observations_since` the lock wait is the wait for a write transaction of the same process; for the read-only file reader it is the wait on a locked file. |
 
 When a budget runs out the read stops with `ObservationReadAborted` (`reason` is `input_bytes`, `output_bytes`, `deadline` or `locked`). Nothing is returned: there is no partial page, and the command prints nothing to standard output, writes `{"error": "OBSERVATION_READ_ABORTED", "reason": ..., "message": ...}` to standard error and exits 2. The reader keeps no cursor, so nothing advances. Ask for a smaller page.
 
 The command learns `truncated` by looking one row past the limit for existence only; that row's text is not fetched and its size is not charged, so an oversized fact does not make the page before it unreadable. Zero keeps its meaning: `--limit 0` returns no facts and reports `truncated` when any exist.
+
+Each page uses one read transaction; its first read fixes the high-water mark H. The returned facts and the `truncated` flag describe that snapshot. Separate calls may see different H values; no snapshot across pages is promised.
 
 The budgets cover one page of one reader. A reconciliation that reads the ledger and the facts in one transaction under one shared budget does not exist yet.
 
