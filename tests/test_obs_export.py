@@ -532,4 +532,260 @@ def test_c622_c273_c250_parent_dir_fsync_retry_concurrent_and_nested_refusal(
     assert race_log.count(race_spool) >= 2
 
 
+def _seal_envelope(base: dict) -> dict:
+    """Recompute manifest_digest, content_digest, and export_id so digest checks alone would pass."""
+    from custodium.obs_export import compute_content_digest, compute_export_id, compute_manifest_digest
+
+    env = dict(base)
+    env["manifest_digest"] = compute_manifest_digest(env["facts"])
+    if (
+        type(env.get("producer_id")) is str
+        and type(env.get("incarnation")) is str
+        and type(env.get("reader_revision")) is str
+        and type(env.get("since")) is int
+        and type(env.get("cutoff_h")) is int
+    ):
+        env["export_id"] = compute_export_id(
+            env["producer_id"], env["incarnation"], env["reader_revision"], env["since"], env["cutoff_h"]
+        )
+    env["content_digest"] = compute_content_digest(env)
+    return env
+
+
+def test_c625_c127_strict_cardinality_and_semantic_validation_refuse_before_mutation(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+    from custodium.obs_export import OBS_EXPORT_SCHEMA, verify_spool_file
+
+    central_db = tmp_path / "central.db"
+    store = CentralIngestStore(central_db)
+
+    def make_valid(since: int = 0, cutoff_h: int = 2, facts: list[dict] | None = None, **overrides) -> dict:
+        if facts is None:
+            facts = [{"seq": 1, "invocation_id": "inv-1", "kind": "invocation", "state": "running"}]
+        base = {
+            "schema": OBS_EXPORT_SCHEMA,
+            "producer_id": "p1",
+            "incarnation": "inc1",
+            "reader_revision": "rev1",
+            "since": since,
+            "cutoff_h": cutoff_h,
+            "count": len(facts),
+            "prefix_status": "COMPLETE",
+            "facts": facts,
+            "totals": {"rows": len(facts)},
+        }
+        base.update(overrides)
+        return _seal_envelope(base)
+
+    # Malformed self-sealed envelopes: over/under count, bool/float/str count, wrong totals.rows,
+    # inverted range, out-of-range seq, duplicate/out-of-order seq, bad schema, digest mismatch
+    bad_cases = [
+        make_valid(count=2),  # over-count (1 fact, count=2)
+        make_valid(count=0),  # under-count (1 fact, count=0)
+        make_valid(count=True),  # bool count (True == 1)
+        make_valid(count=1.0),  # float count
+        make_valid(count="1"),  # string count
+        make_valid(totals={"rows": 99}),  # totals.rows mismatch
+        make_valid(since=3, cutoff_h=2, facts=[]),  # inverted range
+        make_valid(since=1, cutoff_h=2, facts=[{"seq": 1, "invocation_id": "i", "kind": "k", "state": "s"}]),  # seq == since
+        make_valid(since=0, cutoff_h=2, facts=[{"seq": 3, "invocation_id": "i", "kind": "k", "state": "s"}]),  # seq > cutoff_h
+        make_valid(
+            since=0,
+            cutoff_h=3,
+            facts=[
+                {"seq": 2, "invocation_id": "i2", "kind": "k", "state": "s"},
+                {"seq": 1, "invocation_id": "i1", "kind": "k", "state": "s"},
+            ],
+        ),  # out-of-order seq
+        make_valid(
+            since=0,
+            cutoff_h=3,
+            facts=[
+                {"seq": 2, "invocation_id": "i2", "kind": "k", "state": "s"},
+                {"seq": 2, "invocation_id": "i2", "kind": "k", "state": "s"},
+            ],
+        ),  # duplicate seq
+        dict(make_valid(), schema="wrong-schema/1"),  # wrong schema
+        dict(make_valid(), content_digest="0" * 64),  # digest mismatch
+    ]
+
+    for idx, bad in enumerate(bad_cases):
+        with pytest.raises(IngestConflictError):
+            store.ingest(bad)
+        spool_file = tmp_path / f"bad-{idx}.spool.json"
+        spool_file.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ExportAborted):
+            verify_spool_file(spool_file)
+
+    # Zero receipts/facts committed after all refusals
+    con = sqlite3.connect(str(central_db))
+    assert con.execute("SELECT COUNT(*) FROM obs_exports").fetchone()[0] == 0
+    con.close()
+
+    # Valid count=0 (empty) and count=1 (sparse) accepted and idempotently replayed with exact cardinality
+    empty_env = make_valid(since=2, cutoff_h=2, facts=[])
+    ack0 = store.ingest(empty_env)
+    assert ack0["status"] == "accepted" and type(ack0["count"]) is int and ack0["count"] == 0
+    assert store.ingest(empty_env)["status"] == "duplicate_converged"
+
+    one_env = make_valid(since=0, cutoff_h=2, facts=[{"seq": 2, "invocation_id": "inv-2", "kind": "invocation", "state": "succeeded"}])
+    ack1 = store.ingest(one_env)
+    assert ack1["status"] == "accepted" and type(ack1["count"]) is int and ack1["count"] == 1
+    assert store.ingest(one_env)["status"] == "duplicate_converged"
+
+
+def test_c276_c127_overlapping_fact_identity_projections_and_legacy_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from custodium.obs_export import OBS_EXPORT_SCHEMA
+
+    central_db = tmp_path / "overlap.db"
+    store = CentralIngestStore(central_db)
+
+    def make_batch(
+        since: int,
+        cutoff_h: int,
+        facts: list[dict],
+        *,
+        producer_id: str = "p1",
+        incarnation: str = "inc1",
+        reader_revision: str = "proj/1",
+        stream: str = "invocations",
+    ) -> dict:
+        return _seal_envelope(
+            {
+                "schema": OBS_EXPORT_SCHEMA,
+                "producer_id": producer_id,
+                "stream": stream,
+                "incarnation": incarnation,
+                "reader_revision": reader_revision,
+                "since": since,
+                "cutoff_h": cutoff_h,
+                "count": len(facts),
+                "prefix_status": "COMPLETE",
+                "facts": facts,
+                "totals": {"rows": len(facts)},
+            }
+        )
+
+    batch_a = make_batch(
+        0,
+        3,
+        [
+            {"seq": 2, "invocation_id": "A", "kind": "invocation", "state": "running"},
+            {"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "succeeded"},
+        ],
+    )
+    batch_b = make_batch(
+        2,
+        4,
+        [
+            {"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "succeeded"},
+            {"seq": 4, "invocation_id": "B", "kind": "invocation", "state": "running"},
+        ],
+    )
+    ack_a = store.ingest(batch_a)
+    ack_b = store.ingest(batch_b)
+    assert ack_a["count"] == 2
+    # ACK count is batch membership count (2), NOT new unique insertion count (1)
+    assert ack_b["count"] == 2
+    assert store.representation_count() == 3
+    assert store.physical_occurrence_count() == 3
+    assert store.membership_count() == 4
+
+    # Unequal overlap (new seq 1 + conflicting seq 3) MUST refuse and roll back ENTIRE batch (no seq 1 leaked)
+    batch_c_conflict = make_batch(
+        0,
+        4,
+        [
+            {"seq": 1, "invocation_id": "X", "kind": "invocation", "state": "running"},
+            {"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "failed"},
+            {"seq": 4, "invocation_id": "B", "kind": "invocation", "state": "running"},
+        ],
+    )
+    with pytest.raises(IngestConflictError):
+        store.ingest(batch_c_conflict)
+    assert store.representation_count() == 3
+    assert store.membership_count() == 4
+
+    # Distinct projection version for same physical occurrence stores separate representation
+    # WITHOUT inflating physical occurrence count
+    batch_proj2 = make_batch(
+        2,
+        3,
+        [{"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "succeeded", "extra": "v2"}],
+        reader_revision="proj/2",
+    )
+    assert store.ingest(batch_proj2)["status"] == "accepted"
+    assert store.representation_count() == 4
+    assert store.physical_occurrence_count() == 3
+
+    # Distinct producer/incarnation with same seq remains independent
+    batch_other_p = make_batch(
+        2,
+        3,
+        [{"seq": 3, "invocation_id": "OTHER", "kind": "invocation", "state": "failed"}],
+        producer_id="p2",
+    )
+    assert store.ingest(batch_other_p)["status"] == "accepted"
+    assert store.physical_occurrence_count() == 4
+
+    # Legacy DB migration (C276): populated legacy obs_facts with equal overlap migrates cleanly while retaining
+    # original obs_facts rows; populated legacy obs_facts with unequal same-projection conflict refuses migration!
+    legacy_ok_db = tmp_path / "legacy_ok.db"
+    con = sqlite3.connect(str(legacy_ok_db))
+    con.executescript(
+        """
+        CREATE TABLE obs_exports (
+          export_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL, incarnation TEXT NOT NULL,
+          reader_revision TEXT NOT NULL, since_seq INTEGER NOT NULL, cutoff_h INTEGER NOT NULL,
+          fact_count INTEGER NOT NULL, manifest_digest TEXT NOT NULL, content_digest TEXT NOT NULL,
+          prefix_status TEXT NOT NULL, receipt_json TEXT NOT NULL
+        );
+        CREATE TABLE obs_facts (
+          export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+          kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
+        );
+        INSERT INTO obs_exports VALUES ('e1','p1','inc1','rev1',0,3,2,'m1','c1','COMPLETE','{}');
+        INSERT INTO obs_exports VALUES ('e2','p1','inc1','rev1',2,4,2,'m2','c2','COMPLETE','{}');
+        INSERT INTO obs_facts VALUES ('e1',2,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":2,"state":"running"}');
+        INSERT INTO obs_facts VALUES ('e1',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
+        INSERT INTO obs_facts VALUES ('e2',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
+        INSERT INTO obs_facts VALUES ('e2',4,'B','invocation','{"invocation_id":"B","kind":"invocation","seq":4,"state":"running"}');
+        """
+    )
+    con.close()
+    migrated = CentralIngestStore(legacy_ok_db)
+    assert migrated.representation_count() == 3
+    assert migrated.membership_count() == 4
+    con = sqlite3.connect(str(legacy_ok_db))
+    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == 4  # original rows retained
+    con.close()
+
+    legacy_bad_db = tmp_path / "legacy_conflict.db"
+    con = sqlite3.connect(str(legacy_bad_db))
+    con.executescript(
+        """
+        CREATE TABLE obs_exports (
+          export_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL, incarnation TEXT NOT NULL,
+          reader_revision TEXT NOT NULL, since_seq INTEGER NOT NULL, cutoff_h INTEGER NOT NULL,
+          fact_count INTEGER NOT NULL, manifest_digest TEXT NOT NULL, content_digest TEXT NOT NULL,
+          prefix_status TEXT NOT NULL, receipt_json TEXT NOT NULL
+        );
+        CREATE TABLE obs_facts (
+          export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+          kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
+        );
+        INSERT INTO obs_exports VALUES ('e1','p1','inc1','rev1',0,3,1,'m1','c1','COMPLETE','{}');
+        INSERT INTO obs_exports VALUES ('e2','p1','inc1','rev1',2,4,1,'m2','c2','COMPLETE','{}');
+        INSERT INTO obs_facts VALUES ('e1',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
+        INSERT INTO obs_facts VALUES ('e2',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"failed"}');
+        """
+    )
+    con.close()
+    with pytest.raises(IngestConflictError):
+        CentralIngestStore(legacy_bad_db)
+
+
+
 
