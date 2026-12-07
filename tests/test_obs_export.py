@@ -1072,6 +1072,154 @@ def test_c130_c281_stream_refusal_mandatory_totals_legacy_reconciliation_and_v1_
     con.close()
 
 
+def test_c131_persisted_receipt_six_fields_retained_divergence_and_mixed_v2_reopen(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sqlite3
+    from custodium.obs_export import canonical_json
+
+    cat_path = tmp_path / "cat.db"
+    _seed_catalog(cat_path)
+    _, legacy_a = capture_export_spool(
+        cat_path, tmp_path / "sp_a", producer_id="p1", incarnation="inc1", since=0, cutoff_h=3
+    )
+    _, v2_only_b = capture_export_spool(
+        cat_path, tmp_path / "sp_b", producer_id="p1", incarnation="inc1", since=2, cutoff_h=4
+    )
+    _, empty_c = capture_export_spool(
+        cat_path, tmp_path / "sp_c", producer_id="p1", incarnation="inc1", since=4, cutoff_h=4
+    )
+    assert empty_c["count"] == 0 and empty_c["facts"] == []
+
+    def _seed_v1_db(path: Path, env: dict, receipt_override: dict | None = None) -> None:
+        con = sqlite3.connect(str(path))
+        con.executescript(
+            """
+            CREATE TABLE obs_exports (
+              export_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL, incarnation TEXT NOT NULL,
+              reader_revision TEXT NOT NULL, since_seq INTEGER NOT NULL, cutoff_h INTEGER NOT NULL,
+              fact_count INTEGER NOT NULL, manifest_digest TEXT NOT NULL, content_digest TEXT NOT NULL,
+              prefix_status TEXT NOT NULL, receipt_json TEXT NOT NULL
+            );
+            CREATE TABLE obs_facts (
+              export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+              kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
+            );
+            """
+        )
+        rec = (
+            receipt_override
+            if receipt_override is not None
+            else {
+                "export_id": env["export_id"],
+                "content_digest": env["content_digest"],
+                "manifest_digest": env["manifest_digest"],
+                "cutoff_h": env["cutoff_h"],
+                "count": env["count"],
+                "incarnation": env["incarnation"],
+            }
+        )
+        con.execute(
+            "INSERT INTO obs_exports VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                env["export_id"],
+                env["producer_id"],
+                env["incarnation"],
+                env["reader_revision"],
+                env["since"],
+                env["cutoff_h"],
+                env["count"],
+                env["manifest_digest"],
+                env["content_digest"],
+                env["prefix_status"],
+                canonical_json(rec),
+            ),
+        )
+        for f in env["facts"]:
+            con.execute(
+                "INSERT INTO obs_facts VALUES (?, ?, ?, ?, ?)",
+                (env["export_id"], int(f["seq"]), str(f["invocation_id"]), str(f["kind"]), canonical_json(f)),
+            )
+        con.commit()
+        con.close()
+
+    # 1. Negative: missing receipt fields ({} and 5-of-6) MUST be refused on open
+    db_empty_rec = tmp_path / "missing_all_rec.db"
+    _seed_v1_db(db_empty_rec, legacy_a, receipt_override={})
+    with pytest.raises(IngestConflictError, match="legacy_migration_receipt_missing_field"):
+        CentralIngestStore(db_empty_rec)
+
+    db_partial_rec = tmp_path / "missing_one_rec.db"
+    _seed_v1_db(
+        db_partial_rec,
+        legacy_a,
+        receipt_override={
+            "export_id": legacy_a["export_id"],
+            "content_digest": legacy_a["content_digest"],
+            "manifest_digest": legacy_a["manifest_digest"],
+            "cutoff_h": legacy_a["cutoff_h"],
+            "count": legacy_a["count"],
+            # missing 'incarnation'
+        },
+    )
+    with pytest.raises(IngestConflictError, match="legacy_migration_receipt_missing_field"):
+        CentralIngestStore(db_partial_rec)
+
+    # 2. Positive: valid legacy A + v2-only B + valid empty export C all survive reopen & replay
+    db_mixed = tmp_path / "mixed_v2.db"
+    _seed_v1_db(db_mixed, legacy_a)
+    store = CentralIngestStore(db_mixed)
+    assert store.ingest(v2_only_b)["status"] == "accepted"
+    assert store.ingest(empty_c)["status"] == "accepted"
+
+    # Reopen mixed DB: legacy A (retained obs_facts), v2-only B (no obs_facts), empty C (0 facts)
+    reopened = CentralIngestStore(db_mixed)
+    assert reopened.representation_count() == 4
+    assert reopened.membership_count() == len(legacy_a["facts"]) + len(v2_only_b["facts"])
+    assert reopened.ingest(legacy_a)["status"] == "duplicate_converged"
+    assert reopened.ingest(v2_only_b)["status"] == "duplicate_converged"
+    assert reopened.ingest(empty_c)["status"] == "duplicate_converged"
+
+    # 3. Negative: already-migrated A with unchanged fact_count/v2_mem_count but altered retained
+    #    obs_facts row (non-manifest field so manifest_digest still matches) MUST refuse on reopen
+    db_retained_tamper = tmp_path / "retained_tamper.db"
+    _seed_v1_db(db_retained_tamper, legacy_a)
+    CentralIngestStore(db_retained_tamper)  # initial migration succeeds
+    con = sqlite3.connect(str(db_retained_tamper))
+    orig_fact = json.loads(
+        con.execute("SELECT fact_json FROM obs_facts WHERE seq = 1").fetchone()[0]
+    )
+    orig_fact["created_at"] = "2099-01-01T00:00:00Z"
+    con.execute("UPDATE obs_facts SET fact_json = ? WHERE seq = 1", (canonical_json(orig_fact),))
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_retained_divergence"):
+        CentralIngestStore(db_retained_tamper)
+    # Original retained rows preserved on refusal
+    con = sqlite3.connect(str(db_retained_tamper))
+    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == len(legacy_a["facts"])
+    con.close()
+
+    # 4. Negative: already-migrated A with unchanged count but altered persisted receipt_json MUST
+    #    refuse on BOTH reopen AND live duplicate replay
+    db_rec_tamper = tmp_path / "rec_tamper.db"
+    _seed_v1_db(db_rec_tamper, legacy_a)
+    live_store = CentralIngestStore(db_rec_tamper)
+    con = sqlite3.connect(str(db_rec_tamper))
+    con.execute(
+        "UPDATE obs_exports SET receipt_json = ? WHERE export_id = ?",
+        (canonical_json({"export_id": legacy_a["export_id"]}), legacy_a["export_id"]),
+    )
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_receipt_missing_field"):
+        live_store.ingest(legacy_a)
+    with pytest.raises(IngestConflictError, match="legacy_migration_receipt_missing_field"):
+        CentralIngestStore(db_rec_tamper)
+
+
+
 
 
 
