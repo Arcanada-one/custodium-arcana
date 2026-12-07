@@ -117,17 +117,25 @@ def _fsync_dir(directory: Path) -> None:
 def write_spool_atomic(spool_dir: Path, payload: dict) -> Path:
     """No-clobber durable publication: O_EXCL temp -> fsync -> os.link -> unlink tmp -> dir fsync.
 
-    If final_path already exists with byte-identical content, converges cleanly.
+    If final_path already exists with byte-identical content, still executes directory fsync before
+    returning so a retry after dir_fsync_uncertain (or concurrent writer) proves durability.
     If final_path already exists with different bytes, retains original bytes and raises spool_conflict.
     """
+    created_dir = not spool_dir.exists()
     spool_dir.mkdir(parents=True, exist_ok=True)
+    if created_dir and spool_dir.parent.exists():
+        try:
+            _fsync_dir(spool_dir.parent)
+        except OSError as exc:
+            raise ExportAborted("dir_fsync_uncertain", f"parent directory fsync failed: {exc}") from exc
+
     export_id = str(payload["export_id"])
     final_path = spool_dir / f"{export_id}.spool.json"
     tmp_path = spool_dir / f".tmp-{export_id}-{os.getpid()}-{secrets.token_hex(8)}.json"
     raw = (canonical_json(payload) + "\n").encode("utf-8")
 
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    linked = False
+    linked_or_converged = False
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
@@ -135,22 +143,23 @@ def write_spool_atomic(spool_dir: Path, payload: dict) -> Path:
             os.fsync(f.fileno())
         try:
             os.link(tmp_path, final_path)
-            linked = True
+            linked_or_converged = True
         except FileExistsError:
             existing_raw = final_path.read_bytes()
             if existing_raw == raw:
-                return final_path
-            raise ExportAborted(
-                "spool_conflict",
-                f"existing pending spool for export_id {export_id} has different bytes; original retained",
-            ) from None
+                linked_or_converged = True
+            else:
+                raise ExportAborted(
+                    "spool_conflict",
+                    f"existing pending spool for export_id {export_id} has different bytes; original retained",
+                ) from None
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
 
-    if linked:
+    if linked_or_converged:
         try:
             _fsync_dir(spool_dir)
         except OSError as exc:

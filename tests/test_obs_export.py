@@ -303,3 +303,130 @@ def test_c271_historical_cutoff_below_max_marks_ledger_unknown_and_final_envelop
         )
     assert exc.value.reason == "max_output_bytes"
 
+
+def test_c621_c272_dir_fsync_uncertain_retry_must_sync_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    from custodium import obs_export as mod
+
+    cat_path = tmp_path / "catalog.db"
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    _seed_catalog(cat_path)
+
+    calls: list[Path] = []
+    outcomes = [
+        OSError(errno.EIO, "simulated dir fsync failure #1"),
+        OSError(errno.EIO, "simulated dir fsync failure #2"),
+        None,
+    ]
+    real_fsync_dir = mod._fsync_dir
+
+    def flaky_fsync_dir(directory: Path) -> None:
+        calls.append(directory)
+        outcome = outcomes.pop(0) if outcomes else None
+        if outcome is not None:
+            raise outcome
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(mod, "_fsync_dir", flaky_fsync_dir)
+
+    # 1. Initial post-link dir fsync fails -> dir_fsync_uncertain; visible bytes remain intact
+    with pytest.raises(ExportAborted) as exc1:
+        capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert exc1.value.reason == "dir_fsync_uncertain"
+    spools = list(spool_dir.glob("*.spool.json"))
+    assert len(spools) == 1
+    orig_bytes = spools[0].read_bytes()
+
+    # 2. Identical retry while dir fsync still fails -> MUST NOT return success; retains bytes and uncertainty
+    with pytest.raises(ExportAborted) as exc2:
+        capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert exc2.value.reason == "dir_fsync_uncertain"
+    assert spools[0].read_bytes() == orig_bytes
+
+    # 3. Conflict bytes after dir_fsync_uncertain MUST still raise spool_conflict and preserve original bytes
+    cp = PriorCheckpoint(
+        producer_id="p1",
+        incarnation="inc1",
+        cutoff_h=3,
+        manifest_digest="d-prior",
+        invocation_states={"inv-A": "succeeded", "inv-B": "running"},
+    )
+    with pytest.raises(ExportAborted) as exc_conflict:
+        capture_export_spool(
+            cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4, prior_checkpoint=cp
+        )
+    assert exc_conflict.value.reason == "spool_conflict"
+    assert spools[0].read_bytes() == orig_bytes
+
+    # 4. Identical retry once dir fsync succeeds -> returns final_path only after durability barrier
+    spool_ok, payload_ok = capture_export_spool(
+        cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4
+    )
+    assert spool_ok == spools[0]
+    assert spool_ok.read_bytes() == orig_bytes
+    assert payload_ok["count"] == 1
+    assert calls == [spool_dir, spool_dir, spool_dir]
+
+
+def test_c621_concurrent_identical_writers_and_restart_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from custodium import obs_export as mod
+
+    cat_path = tmp_path / "catalog.db"
+    spool_dir = tmp_path / "spool"
+    _seed_catalog(cat_path)
+
+    fsync_calls: list[Path] = []
+    real_fsync_dir = mod._fsync_dir
+    lock = threading.Lock()
+
+    def tracking_fsync_dir(directory: Path) -> None:
+        with lock:
+            fsync_calls.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(mod, "_fsync_dir", tracking_fsync_dir)
+
+    barrier = threading.Barrier(2)
+    results: list[Path] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            path, _ = capture_export_spool(
+                cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4
+            )
+            with lock:
+                results.append(path)
+        except BaseException as exc:  # pragma: no cover - asserted empty
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert not list(spool_dir.glob(".tmp-*"))
+    # Both writers (winner + identical-bytes converger) executed the directory fsync barrier on spool_dir
+    assert fsync_calls.count(spool_dir) >= 2
+
+    # Separate restart scan verifies the pending spool cleanly
+    scanned = mod.scan_spool_dir(spool_dir)
+    assert scanned["valid"] == [results[0]]
+    assert scanned["cleaned_tmp"] == []
+    assert scanned["corrupt"] == []
+    assert mod.verify_spool_file(results[0])["count"] == 1
+
+
