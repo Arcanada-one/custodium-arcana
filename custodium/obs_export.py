@@ -115,19 +115,24 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def write_spool_atomic(spool_dir: Path, payload: dict) -> Path:
-    """No-clobber durable publication: O_EXCL temp -> fsync -> os.link -> unlink tmp -> dir fsync.
+    """No-clobber durable publication: parent barrier -> O_EXCL temp -> fsync -> os.link -> unlink tmp -> dir fsync.
 
-    If final_path already exists with byte-identical content, still executes directory fsync before
-    returning so a retry after dir_fsync_uncertain (or concurrent writer) proves durability.
-    If final_path already exists with different bytes, retains original bytes and raises spool_conflict.
+    Requires spool_dir.parent to already exist (refuses unqualified nested ancestor creation with
+    spool_parent_missing) and unconditionally executes _fsync_dir(spool_dir.parent) on every call
+    so a retry or concurrent first writer cannot bypass parent-entry durability after an earlier
+    parent dir_fsync_uncertain failure.
+    If final_path already exists with byte-identical content, still executes _fsync_dir(spool_dir)
+    before returning. If final_path has different bytes, retains original bytes and raises spool_conflict.
     """
-    created_dir = not spool_dir.exists()
-    spool_dir.mkdir(parents=True, exist_ok=True)
-    if created_dir and spool_dir.parent.exists():
-        try:
-            _fsync_dir(spool_dir.parent)
-        except OSError as exc:
-            raise ExportAborted("dir_fsync_uncertain", f"parent directory fsync failed: {exc}") from exc
+    spool_dir = Path(spool_dir)
+    parent_dir = spool_dir.parent
+    if not parent_dir.is_dir():
+        raise ExportAborted("spool_parent_missing", f"spool parent directory does not exist: {parent_dir}")
+    spool_dir.mkdir(parents=False, exist_ok=True)
+    try:
+        _fsync_dir(parent_dir)
+    except OSError as exc:
+        raise ExportAborted("dir_fsync_uncertain", f"parent directory fsync failed: {exc}") from exc
 
     export_id = str(payload["export_id"])
     final_path = spool_dir / f"{export_id}.spool.json"

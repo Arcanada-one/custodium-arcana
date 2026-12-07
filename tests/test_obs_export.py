@@ -324,10 +324,11 @@ def test_c621_c272_dir_fsync_uncertain_retry_must_sync_before_success(
     real_fsync_dir = mod._fsync_dir
 
     def flaky_fsync_dir(directory: Path) -> None:
-        calls.append(directory)
-        outcome = outcomes.pop(0) if outcomes else None
-        if outcome is not None:
-            raise outcome
+        if directory == spool_dir:
+            calls.append(directory)
+            outcome = outcomes.pop(0) if outcomes else None
+            if outcome is not None:
+                raise outcome
         real_fsync_dir(directory)
 
     monkeypatch.setattr(mod, "_fsync_dir", flaky_fsync_dir)
@@ -428,5 +429,107 @@ def test_c621_concurrent_identical_writers_and_restart_scan(
     assert scanned["cleaned_tmp"] == []
     assert scanned["corrupt"] == []
     assert mod.verify_spool_file(results[0])["count"] == 1
+
+
+def test_c622_c273_c250_parent_dir_fsync_retry_concurrent_and_nested_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import threading
+    from custodium import obs_export as mod
+
+    cat_path = tmp_path / "catalog.db"
+    _seed_catalog(cat_path)
+
+    # 1. Nested missing ancestors (2 missing levels) MUST be refused cleanly without creating directories
+    nested_spool = tmp_path / "missing_l1" / "missing_l2" / "spool"
+    with pytest.raises(ExportAborted) as exc_nested:
+        capture_export_spool(cat_path, nested_spool, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert exc_nested.value.reason == "spool_parent_missing"
+    assert not (tmp_path / "missing_l1").exists()
+
+    # 2. First mkdir succeeds, parent fsync fails (EIO) -> dir_fsync_uncertain; retry while EIO persists
+    #    MUST STILL refuse with dir_fsync_uncertain (must not bypass parent barrier because spool_dir exists);
+    #    only after parent barrier succeeds does capture succeed with both parent and child barriers passed.
+    spool_dir = tmp_path / "fresh_spool"
+    parent_dir = tmp_path
+    fsync_log: list[Path] = []
+    parent_outcomes = [
+        OSError(errno.EIO, "simulated parent dir fsync failure #1"),
+        OSError(errno.EIO, "simulated parent dir fsync failure #2"),
+        None,
+    ]
+    real_fsync_dir = mod._fsync_dir
+
+    def flaky_parent_fsync(directory: Path) -> None:
+        fsync_log.append(directory)
+        if directory == parent_dir:
+            outcome = parent_outcomes.pop(0) if parent_outcomes else None
+            if outcome is not None:
+                raise outcome
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(mod, "_fsync_dir", flaky_parent_fsync)
+
+    with pytest.raises(ExportAborted) as exc1:
+        capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert exc1.value.reason == "dir_fsync_uncertain"
+    assert spool_dir.is_dir()
+
+    # Retry while parent EIO persists MUST still fail with dir_fsync_uncertain
+    with pytest.raises(ExportAborted) as exc2:
+        capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert exc2.value.reason == "dir_fsync_uncertain"
+    assert spool_dir.is_dir()
+
+    # Third attempt once parent fsync succeeds -> completes both parent_dir and spool_dir barriers
+    spool_path, payload = capture_export_spool(
+        cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4
+    )
+    assert spool_path.exists()
+    assert payload["count"] == 1
+    assert fsync_log == [parent_dir, parent_dir, parent_dir, spool_dir]
+
+    # 3. Simultaneous first writers on a fresh spool_dir: BOTH execute parent_dir and spool_dir barriers
+    race_spool = tmp_path / "race_spool"
+    race_log: list[Path] = []
+    lock = threading.Lock()
+
+    def tracking_fsync(directory: Path) -> None:
+        with lock:
+            race_log.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(mod, "_fsync_dir", tracking_fsync)
+
+    barrier = threading.Barrier(2)
+    results: list[Path] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            path, _ = capture_export_spool(
+                cat_path, race_spool, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4
+            )
+            with lock:
+                results.append(path)
+        except BaseException as exc:  # pragma: no cover - asserted empty
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert race_log.count(parent_dir) >= 2
+    assert race_log.count(race_spool) >= 2
+
 
 
