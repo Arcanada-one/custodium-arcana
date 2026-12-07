@@ -211,6 +211,95 @@ def test_atomic_ingest_replay_conflict_lost_response_exact_ack_and_restart_scan(
     assert scan["valid"] == [spool_path]
     assert scan["corrupt"] == [corrupt_spool]
 
-    # Exact ACK releases spool
-    release_spool_on_ack(spool_path, ack2)
+    # Exact ACK without recovery qualification retains spool (C239/C240/C271)
+    with pytest.raises(AckMismatchError):
+        release_spool_on_ack(spool_path, ack2)
+    assert spool_path.exists()
+
+    # Exact ACK with wrong status or bool/float type confusion retains spool (C620)
+    bad_status = dict(ack2, status="pending")
+    with pytest.raises(AckMismatchError):
+        release_spool_on_ack(spool_path, bad_status, recovery_qualified=True)
+    assert spool_path.exists()
+
+    float_cutoff = dict(ack2, cutoff_h=float(ack2["cutoff_h"]))
+    with pytest.raises(AckMismatchError):
+        release_spool_on_ack(spool_path, float_cutoff, recovery_qualified=True)
+    assert spool_path.exists()
+
+    # Exact ACK with explicit recovery_qualified=True releases spool
+    release_spool_on_ack(spool_path, ack2, recovery_qualified=True)
     assert not spool_path.exists()
+
+
+def test_c620_c271_no_clobber_spool_converges_identical_and_refuses_different_bytes(tmp_path: Path) -> None:
+    cat_path = tmp_path / "catalog.db"
+    spool_dir = tmp_path / "spool"
+    _seed_catalog(cat_path)
+
+    # First capture with no checkpoint
+    spool1, payload1 = capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    orig_bytes = spool1.read_bytes()
+
+    # Identical re-capture converges cleanly and keeps exact bytes
+    spool1_again, _ = capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert spool1_again == spool1
+    assert spool1.read_bytes() == orig_bytes
+
+    # Same export_id (same producer/incarnation/since/H) with different content (e.g. checkpoint binding)
+    # MUST refuse with spool_conflict and retain original bytes untouched!
+    cp = PriorCheckpoint(
+        producer_id="p1",
+        incarnation="inc1",
+        cutoff_h=3,
+        manifest_digest="d-prior",
+        invocation_states={"inv-A": "succeeded", "inv-B": "running"},
+    )
+    with pytest.raises(ExportAborted) as exc:
+        capture_export_spool(
+            cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4, prior_checkpoint=cp
+        )
+    assert exc.value.reason == "spool_conflict"
+    assert spool1.read_bytes() == orig_bytes
+
+
+def test_c620_bool_count_type_confusion_rejected(tmp_path: Path) -> None:
+    cat_path = tmp_path / "catalog.db"
+    spool_dir = tmp_path / "spool"
+    central_db = tmp_path / "central.db"
+    _seed_catalog(cat_path)
+
+    # Capture 1 fact (seq 4) so count == 1, then pass count=True (Python True == 1)
+    spool_path, payload = capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=3, cutoff_h=4)
+    assert payload["count"] == 1
+    ack = CentralIngestStore(central_db).ingest(payload)
+    bool_count_ack = dict(ack, count=True)
+    with pytest.raises(AckMismatchError):
+        release_spool_on_ack(spool_path, bool_count_ack, recovery_qualified=True)
+    assert spool_path.exists()
+
+
+def test_c271_historical_cutoff_below_max_marks_ledger_unknown_and_final_envelope_budgeted(tmp_path: Path) -> None:
+    cat_path = tmp_path / "catalog.db"
+    spool_dir = tmp_path / "spool"
+    _seed_catalog(cat_path)
+
+    # Historical cutoff H=2 < max_seq=4 must NOT compare against live ledger at seq=4
+    _, hist = capture_export_spool(cat_path, spool_dir, producer_id="p1", incarnation="inc1", since=0, cutoff_h=2)
+    assert hist["cutoff_h"] == 2
+    assert hist["ledger_comparison"] == "UNKNOWN_HISTORICAL_CUTOFF"
+    assert hist["coverage_gaps"] == [{"kind": "historical_ledger_unqualified", "invocation_id": "*"}]
+
+    # Empty delta since==H still charges final envelope bytes against max_output_bytes
+    with pytest.raises(ExportAborted) as exc:
+        capture_export_spool(
+            cat_path,
+            spool_dir,
+            producer_id="p1",
+            incarnation="inc1",
+            since=4,
+            cutoff_h=4,
+            budgets=ExportBudgets(max_output_bytes=50),
+        )
+    assert exc.value.reason == "max_output_bytes"
+

@@ -1,22 +1,25 @@
-"""OBS-01 bounded fixed-H export, durable immutable spool, and exact central ACK (C122/C266).
+"""OBS-01 bounded fixed-H export, durable no-clobber spool, and strict typed ACK (C122/C266/C620/C271).
 
 Three distinct stages:
-1. Capture: open catalog read-only in one deferred snapshot pinned at fixed H, enforce cumulative
-   rows/input_bytes/output_bytes/pages/seconds budgets across all pages, reconcile ledger state at H
-   (with qualified prior checkpoint support and explicit UNKNOWN prefix status when prior history is
-   unqualified), and close the source snapshot before any remote delivery or retry.
-2. Spool: atomically write one bounded immutable JSON replay object with file + directory fsync,
-   binding producer_id, incarnation, reader_revision, since, cutoff_h, manifest_digest, and
-   content_digest. Restart scan cleans orphan .tmp files and rejects corrupted spools.
-3. Ingest & ACK: commit batch receipt and facts in one atomic SQLite transaction; identical replay
-   converges, different content for the same export_id conflicts; release spool only after an exact
-   ACK matching export_id, content_digest, manifest_digest, cutoff_h, count, and incarnation.
+1. Capture: open catalog read-only in one deferred snapshot pinned at fixed H, stream rows without
+   preallocating full pages, enforce cumulative rows/input_bytes/output_bytes/pages/seconds budgets
+   (including ledger, checkpoint, and final serialized envelope bytes), mark historical H < max_seq
+   ledger comparison UNKNOWN_HISTORICAL_CUTOFF, and close the source snapshot before spool write or
+   any remote I/O.
+2. Spool: create exclusive temp file (O_CREAT|O_EXCL, 0600), flush + file fsync, publish with
+   atomic no-clobber os.link (identical existing bytes converge; different bytes raise spool_conflict
+   and retain original bytes), unlink temp, and fsync parent directory.
+3. Ingest & ACK: commit batch receipt and facts atomically; identical replay converges, different
+   content conflicts; verify_exact_ack checks status in {accepted, duplicate_converged} plus exact
+   typed equality across all six bound fields (rejecting bool/float confusion); release_spool_on_ack
+   retains the spool unless recovery_qualified=True is explicitly asserted.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -112,30 +115,47 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def write_spool_atomic(spool_dir: Path, payload: dict) -> Path:
+    """No-clobber durable publication: O_EXCL temp -> fsync -> os.link -> unlink tmp -> dir fsync.
+
+    If final_path already exists with byte-identical content, converges cleanly.
+    If final_path already exists with different bytes, retains original bytes and raises spool_conflict.
+    """
     spool_dir.mkdir(parents=True, exist_ok=True)
     export_id = str(payload["export_id"])
     final_path = spool_dir / f"{export_id}.spool.json"
-    tmp_path = spool_dir / f".tmp-{export_id}-{os.getpid()}.json"
+    tmp_path = spool_dir / f".tmp-{export_id}-{os.getpid()}-{secrets.token_hex(8)}.json"
     raw = (canonical_json(payload) + "\n").encode("utf-8")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    linked = False
     try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-        except BaseException:
-            # fdopen owns fd once created; ensure tmp cleanup on failure
-            raise
-        os.replace(tmp_path, final_path)
-        _fsync_dir(spool_dir)
-        return final_path
-    except BaseException:
+            os.link(tmp_path, final_path)
+            linked = True
+        except FileExistsError:
+            existing_raw = final_path.read_bytes()
+            if existing_raw == raw:
+                return final_path
+            raise ExportAborted(
+                "spool_conflict",
+                f"existing pending spool for export_id {export_id} has different bytes; original retained",
+            ) from None
+    finally:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise
+
+    if linked:
+        try:
+            _fsync_dir(spool_dir)
+        except OSError as exc:
+            raise ExportAborted("dir_fsync_uncertain", f"post-link directory fsync failed: {exc}") from exc
+    return final_path
 
 
 def verify_spool_file(path: Path) -> dict:
@@ -205,7 +225,13 @@ def capture_export_spool(
         raise ExportAborted("invalid_cutoff", "cutoff_h must be a non-negative integer")
     if budgets.page_size < 1 or budgets.page_size > OBSERVATION_PAGE_MAX:
         raise ExportAborted("invalid_budget", f"page_size must be 1..{OBSERVATION_PAGE_MAX}")
-    if budgets.max_pages < 1 or budgets.max_rows < 0 or budgets.max_input_bytes < 0 or budgets.max_output_bytes < 0 or budgets.max_seconds <= 0:
+    if (
+        budgets.max_pages < 1
+        or budgets.max_rows < 0
+        or budgets.max_input_bytes < 0
+        or budgets.max_output_bytes < 0
+        or budgets.max_seconds <= 0
+    ):
         raise ExportAborted("invalid_budget", "budgets must be positive")
 
     if prior_checkpoint is not None:
@@ -236,7 +262,6 @@ def capture_export_spool(
     con.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0, 1000)
     try:
         con.execute("BEGIN DEFERRED")
-        # First read establishes the fixed SQLite WAL snapshot.
         max_row = con.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM invocation_observations").fetchone()
         max_seq = int(max_row["m"])
         h = max_seq if cutoff_h is None else cutoff_h
@@ -257,17 +282,16 @@ def capture_export_spool(
             if pages_read > budgets.max_pages:
                 raise ExportAborted("max_pages", f"exceeded max_pages={budgets.max_pages}")
 
-            rows = con.execute(
+            cur = con.execute(
                 "SELECT seq, invocation_id, generation, kind, fact, created_at "
                 "FROM invocation_observations "
                 "WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
                 (cursor, h, budgets.page_size),
-            ).fetchall()
-            if not rows:
-                break
-
-            for row in rows:
+            )
+            page_rows = 0
+            for row in cur:
                 check_time()
+                page_rows += 1
                 raw_fact = row["fact"]
                 total_input_bytes += len(raw_fact.encode("utf-8"))
                 if total_input_bytes > budgets.max_input_bytes:
@@ -291,12 +315,10 @@ def capture_export_spool(
                     raise ExportAborted("max_rows", f"exceeded max_rows={budgets.max_rows}")
                 cursor = int(row["seq"])
 
+            if page_rows == 0:
+                break
             if after_page_hook is not None:
                 after_page_hook(pages_read, cursor)
-
-        # Ledger reconciliation inside the SAME fixed snapshot
-        ledger_rows = con.execute("SELECT invocation_id, state FROM invocations ORDER BY invocation_id ASC").fetchall()
-        ledger_ids = [str(r["invocation_id"]) for r in ledger_rows]
 
         # Reconstruct state_at_h from qualified prefix (if available) + delta facts in (since, H]
         if since == 0:
@@ -304,6 +326,8 @@ def capture_export_spool(
             state_at_h: dict[str, Any] = {}
         elif prior_checkpoint is not None:
             prefix_status = "QUALIFIED_CHECKPOINT"
+            if len(prior_checkpoint.invocation_states) > budgets.max_rows:
+                raise ExportAborted("max_rows", "prior_checkpoint states exceed max_rows")
             state_at_h = dict(prior_checkpoint.invocation_states)
         else:
             prefix_status = "UNKNOWN"
@@ -315,12 +339,26 @@ def capture_export_spool(
                 state_at_h[inv_id] = f["state"]
 
         coverage_gaps: list[dict[str, str]] = []
-        if prefix_status in ("COMPLETE_FROM_ORIGIN", "QUALIFIED_CHECKPOINT"):
+        if h < max_seq:
+            # Explicit historical cutoff below snapshot maximum cannot safely compare against
+            # live ledger rows created after H (C271/C266).
+            ledger_comparison = "UNKNOWN_HISTORICAL_CUTOFF"
+            coverage_gaps.append({"kind": "historical_ledger_unqualified", "invocation_id": "*"})
+        elif prefix_status in ("COMPLETE_FROM_ORIGIN", "QUALIFIED_CHECKPOINT"):
+            ledger_comparison = "LIVE_SNAPSHOT_MAX"
             observed_set = set(state_at_h.keys())
-            for inv_id in ledger_ids:
+            ledger_seen = 0
+            ledger_cur = con.execute("SELECT invocation_id FROM invocations ORDER BY invocation_id ASC")
+            for lrow in ledger_cur:
+                check_time()
+                ledger_seen += 1
+                if ledger_seen > budgets.max_rows:
+                    raise ExportAborted("max_rows", f"ledger scan exceeded max_rows={budgets.max_rows}")
+                inv_id = str(lrow["invocation_id"])
                 if inv_id not in observed_set:
                     coverage_gaps.append({"kind": "ledger_without_observation", "invocation_id": inv_id})
         else:
+            ledger_comparison = "SKIPPED_PREFIX_UNKNOWN"
             coverage_gaps.append({"kind": "prior_prefix_unqualified", "invocation_id": "*"})
 
     except sqlite3.OperationalError as exc:
@@ -336,7 +374,7 @@ def capture_export_spool(
                 pass
         con.close()
 
-    # Source snapshot is now CLOSED before spool serialization/write or any remote I/O.
+    # Source snapshot is now CLOSED before envelope serialization, budget check, or spool write.
     export_id = compute_export_id(producer_id, incarnation, reader_revision, since, h)
     manifest_digest = compute_manifest_digest(facts)
     payload: dict[str, Any] = {
@@ -350,6 +388,7 @@ def capture_export_spool(
         "count": len(facts),
         "pages_read": pages_read,
         "prefix_status": prefix_status,
+        "ledger_comparison": ledger_comparison,
         "checkpoint_binding": (
             {
                 "cutoff_h": prior_checkpoint.cutoff_h,
@@ -369,6 +408,14 @@ def capture_export_spool(
         "facts": facts,
     }
     payload["content_digest"] = compute_content_digest(payload)
+
+    # Budget final serialized envelope size (including empty delta, C271/C219)
+    envelope_bytes = len((canonical_json(payload) + "\n").encode("utf-8"))
+    if envelope_bytes > budgets.max_output_bytes:
+        raise ExportAborted(
+            "max_output_bytes",
+            f"final envelope ({envelope_bytes} bytes) exceeds max_output_bytes={budgets.max_output_bytes}",
+        )
 
     spool_path = write_spool_atomic(Path(spool_dir), payload)
     return spool_path, payload
@@ -415,7 +462,6 @@ class CentralIngestStore:
         return con
 
     def ingest(self, payload: dict) -> dict[str, Any]:
-        # Validate self-consistency before touching DB
         export_id = str(payload["export_id"])
         manifest_digest = str(payload["manifest_digest"])
         content_digest = str(payload["content_digest"])
@@ -497,11 +543,16 @@ class CentralIngestStore:
             con.close()
 
 
-def release_spool_on_ack(spool_path: str | Path, ack: dict) -> None:
-    """Release the local immutable spool ONLY when ACK exactly binds all six required fields."""
+def verify_exact_ack(spool_path: str | Path, ack: dict) -> dict:
+    """Verify commit ACK status and exact typed binding across all six fields without deleting the spool."""
     path = Path(spool_path)
     payload = verify_spool_file(path)
-    required = {
+    if not isinstance(ack, dict):
+        raise AckMismatchError("ACK must be a mapping")
+    status = ack.get("status")
+    if type(status) is not str or status not in ("accepted", "duplicate_converged"):
+        raise AckMismatchError(f"ACK status must be 'accepted' or 'duplicate_converged', got {status!r}")
+    required: dict[str, Any] = {
         "export_id": str(payload["export_id"]),
         "content_digest": str(payload["content_digest"]),
         "manifest_digest": str(payload["manifest_digest"]),
@@ -509,10 +560,21 @@ def release_spool_on_ack(spool_path: str | Path, ack: dict) -> None:
         "count": int(payload["count"]),
         "incarnation": str(payload["incarnation"]),
     }
-    if not isinstance(ack, dict):
-        raise AckMismatchError("ACK must be a mapping")
     for key, expected in required.items():
-        if key not in ack or ack[key] != expected:
-            raise AckMismatchError(f"ACK mismatch on {key}")
+        if key not in ack:
+            raise AckMismatchError(f"ACK missing {key}")
+        actual = ack[key]
+        # Exact type check prevents Python True == 1 or 1.0 == 1 confusion (C620)
+        if type(actual) is not type(expected) or actual != expected:
+            raise AckMismatchError(f"ACK typed mismatch on {key}")
+    return payload
+
+
+def release_spool_on_ack(spool_path: str | Path, ack: dict, *, recovery_qualified: bool = False) -> None:
+    """Release the local spool ONLY on exact typed ACK AND explicit recovery_qualified=True (C239/C240/C271)."""
+    verify_exact_ack(spool_path, ack)
+    if recovery_qualified is not True:
+        raise AckMismatchError("recovery_not_qualified: commit ACK alone does not authorize deleting replay spool")
+    path = Path(spool_path)
     path.unlink()
     _fsync_dir(path.parent)
