@@ -730,8 +730,52 @@ def test_c276_c127_overlapping_fact_identity_projections_and_legacy_migration(tm
     assert store.ingest(batch_other_p)["status"] == "accepted"
     assert store.physical_occurrence_count() == 4
 
-    # Legacy DB migration (C276): populated legacy obs_facts with equal overlap migrates cleanly while retaining
-    # original obs_facts rows; populated legacy obs_facts with unequal same-projection conflict refuses migration!
+    # Legacy DB migration (C276/C130): actual old v1 receiver-generated valid exports with equal overlap
+    # migrate cleanly while retaining original obs_facts rows; unequal same-projection conflict refuses!
+    def _write_v1_receipt(con: sqlite3.Connection, env: dict) -> None:
+        from custodium.obs_export import canonical_json
+
+        receipt = {
+            "export_id": env["export_id"],
+            "content_digest": env["content_digest"],
+            "manifest_digest": env["manifest_digest"],
+            "cutoff_h": env["cutoff_h"],
+            "count": env["count"],
+            "incarnation": env["incarnation"],
+        }
+        con.execute(
+            "INSERT INTO obs_exports (export_id, producer_id, incarnation, reader_revision, "
+            "since_seq, cutoff_h, fact_count, manifest_digest, content_digest, prefix_status, receipt_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                env["export_id"],
+                env["producer_id"],
+                env["incarnation"],
+                env["reader_revision"],
+                env["since"],
+                env["cutoff_h"],
+                env["count"],
+                env["manifest_digest"],
+                env["content_digest"],
+                env["prefix_status"],
+                canonical_json(receipt),
+            ),
+        )
+        for f in env["facts"]:
+            con.execute(
+                "INSERT INTO obs_facts (export_id, seq, invocation_id, kind, fact_json) VALUES (?, ?, ?, ?, ?)",
+                (env["export_id"], int(f["seq"]), str(f["invocation_id"]), str(f["kind"]), canonical_json(f)),
+            )
+
+    cat_path = tmp_path / "v1_catalog.db"
+    _seed_catalog(cat_path)
+    _, real_env_a = capture_export_spool(
+        cat_path, tmp_path / "v1_spool_a", producer_id="p1", incarnation="inc1", since=0, cutoff_h=3
+    )
+    _, real_env_b = capture_export_spool(
+        cat_path, tmp_path / "v1_spool_b", producer_id="p1", incarnation="inc1", since=2, cutoff_h=4
+    )
+
     legacy_ok_db = tmp_path / "legacy_ok.db"
     con = sqlite3.connect(str(legacy_ok_db))
     con.executescript(
@@ -746,22 +790,31 @@ def test_c276_c127_overlapping_fact_identity_projections_and_legacy_migration(tm
           export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
           kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
         );
-        INSERT INTO obs_exports VALUES ('e1','p1','inc1','rev1',0,3,2,'m1','c1','COMPLETE','{}');
-        INSERT INTO obs_exports VALUES ('e2','p1','inc1','rev1',2,4,2,'m2','c2','COMPLETE','{}');
-        INSERT INTO obs_facts VALUES ('e1',2,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":2,"state":"running"}');
-        INSERT INTO obs_facts VALUES ('e1',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
-        INSERT INTO obs_facts VALUES ('e2',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
-        INSERT INTO obs_facts VALUES ('e2',4,'B','invocation','{"invocation_id":"B","kind":"invocation","seq":4,"state":"running"}');
         """
     )
-    con.close()
-    migrated = CentralIngestStore(legacy_ok_db)
-    assert migrated.representation_count() == 3
-    assert migrated.membership_count() == 4
-    con = sqlite3.connect(str(legacy_ok_db))
-    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == 4  # original rows retained
+    _write_v1_receipt(con, real_env_a)
+    _write_v1_receipt(con, real_env_b)
+    con.commit()
     con.close()
 
+    migrated = CentralIngestStore(legacy_ok_db)
+    assert migrated.representation_count() == 4
+    assert migrated.membership_count() == len(real_env_a["facts"]) + len(real_env_b["facts"])
+    assert migrated.ingest(real_env_a)["status"] == "duplicate_converged"
+    assert migrated.ingest(real_env_b)["status"] == "duplicate_converged"
+    con = sqlite3.connect(str(legacy_ok_db))
+    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == (
+        len(real_env_a["facts"]) + len(real_env_b["facts"])
+    )  # original rows retained
+    con.close()
+
+    # Unequal same-projection conflict between two otherwise valid legacy exports refuses migration
+    env_conflict_1 = make_batch(
+        0, 3, [{"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "succeeded"}]
+    )
+    env_conflict_2 = make_batch(
+        2, 4, [{"seq": 3, "invocation_id": "A", "kind": "invocation", "state": "failed"}]
+    )
     legacy_bad_db = tmp_path / "legacy_conflict.db"
     con = sqlite3.connect(str(legacy_bad_db))
     con.executescript(
@@ -776,15 +829,248 @@ def test_c276_c127_overlapping_fact_identity_projections_and_legacy_migration(tm
           export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
           kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
         );
-        INSERT INTO obs_exports VALUES ('e1','p1','inc1','rev1',0,3,1,'m1','c1','COMPLETE','{}');
-        INSERT INTO obs_exports VALUES ('e2','p1','inc1','rev1',2,4,1,'m2','c2','COMPLETE','{}');
-        INSERT INTO obs_facts VALUES ('e1',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"succeeded"}');
-        INSERT INTO obs_facts VALUES ('e2',3,'A','invocation','{"invocation_id":"A","kind":"invocation","seq":3,"state":"failed"}');
         """
     )
+    _write_v1_receipt(con, env_conflict_1)
+    _write_v1_receipt(con, env_conflict_2)
+    con.commit()
     con.close()
-    with pytest.raises(IngestConflictError):
+    with pytest.raises(IngestConflictError, match="legacy_migration_conflict"):
         CentralIngestStore(legacy_bad_db)
+
+
+def test_c130_c281_stream_refusal_mandatory_totals_legacy_reconciliation_and_v1_rollback_replay(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sqlite3
+    from custodium.obs_export import OBS_EXPORT_SCHEMA, canonical_json, verify_spool_file
+
+    # 1. C130 #1: under custodium.obs-export/1, same (producer, incarnation, projection, window)
+    #    accepts stream='invocations' (preserving historical /1 export_id) and refuses non-invocations stream.
+    store = CentralIngestStore(tmp_path / "stream.db")
+    base_fact = [{"seq": 1, "invocation_id": "inv-1", "kind": "invocation", "state": "running"}]
+    inv_env = _seal_envelope(
+        {
+            "schema": OBS_EXPORT_SCHEMA,
+            "producer_id": "p1",
+            "stream": "invocations",
+            "incarnation": "inc1",
+            "reader_revision": "obs-export/1",
+            "since": 0,
+            "cutoff_h": 1,
+            "count": 1,
+            "prefix_status": "COMPLETE",
+            "facts": base_fact,
+            "totals": {"rows": 1},
+        }
+    )
+    other_stream_env = _seal_envelope(
+        {
+            "schema": OBS_EXPORT_SCHEMA,
+            "producer_id": "p1",
+            "stream": "billing",
+            "incarnation": "inc1",
+            "reader_revision": "obs-export/1",
+            "since": 0,
+            "cutoff_h": 1,
+            "count": 1,
+            "prefix_status": "COMPLETE",
+            "facts": base_fact,
+            "totals": {"rows": 1},
+        }
+    )
+    # Non-invocations stream is refused before DB mutation and in spool verification
+    with pytest.raises(IngestConflictError, match="unsupported stream"):
+        store.ingest(other_stream_env)
+    bad_stream_spool = tmp_path / "bad_stream.spool.json"
+    bad_stream_spool.write_text(json.dumps(other_stream_env), encoding="utf-8")
+    with pytest.raises(ExportAborted) as exc_s:
+        verify_spool_file(bad_stream_spool)
+    assert exc_s.value.reason == "corrupt_spool"
+    assert store.representation_count() == 0
+
+    # Supported stream='invocations' succeeds cleanly
+    ack_inv = store.ingest(inv_env)
+    assert ack_inv["status"] == "accepted" and ack_inv["count"] == 1
+
+    # 2. C130 #2: mandatory totals and totals.rows (omitting either is refused before mutation)
+    no_totals = _seal_envelope(
+        {
+            "schema": OBS_EXPORT_SCHEMA,
+            "producer_id": "p1",
+            "incarnation": "inc1",
+            "reader_revision": "obs-export/1",
+            "since": 1,
+            "cutoff_h": 2,
+            "count": 0,
+            "prefix_status": "COMPLETE",
+            "facts": [],
+        }
+    )
+    no_rows = _seal_envelope(
+        {
+            "schema": OBS_EXPORT_SCHEMA,
+            "producer_id": "p1",
+            "incarnation": "inc1",
+            "reader_revision": "obs-export/1",
+            "since": 1,
+            "cutoff_h": 2,
+            "count": 0,
+            "prefix_status": "COMPLETE",
+            "facts": [],
+            "totals": {},
+        }
+    )
+    for idx, env in enumerate((no_totals, no_rows)):
+        with pytest.raises(IngestConflictError, match="totals"):
+            store.ingest(env)
+        sp = tmp_path / f"no_totals_{idx}.spool.json"
+        sp.write_text(json.dumps(env), encoding="utf-8")
+        with pytest.raises(ExportAborted):
+            verify_spool_file(sp)
+
+    # Helper to create a v1 DB and insert real capture_export_spool exports using v1 SQL
+    cat_path = tmp_path / "cat.db"
+    _seed_catalog(cat_path)
+    _, real_a = capture_export_spool(
+        cat_path, tmp_path / "sp_a", producer_id="p1", incarnation="inc1", since=0, cutoff_h=3
+    )
+    _, real_b = capture_export_spool(
+        cat_path, tmp_path / "sp_b", producer_id="p1", incarnation="inc1", since=2, cutoff_h=4
+    )
+
+    def _init_v1_db(path: Path) -> sqlite3.Connection:
+        con = sqlite3.connect(str(path))
+        con.executescript(
+            """
+            CREATE TABLE obs_exports (
+              export_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL, incarnation TEXT NOT NULL,
+              reader_revision TEXT NOT NULL, since_seq INTEGER NOT NULL, cutoff_h INTEGER NOT NULL,
+              fact_count INTEGER NOT NULL, manifest_digest TEXT NOT NULL, content_digest TEXT NOT NULL,
+              prefix_status TEXT NOT NULL, receipt_json TEXT NOT NULL
+            );
+            CREATE TABLE obs_facts (
+              export_id TEXT NOT NULL, seq INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+              kind TEXT NOT NULL, fact_json TEXT NOT NULL, PRIMARY KEY (export_id, seq)
+            );
+            """
+        )
+        return con
+
+    def _insert_v1(con: sqlite3.Connection, env: dict, *, fact_count_override: int | None = None) -> None:
+        fc = env["count"] if fact_count_override is None else fact_count_override
+        rec = {
+            "export_id": env["export_id"],
+            "content_digest": env["content_digest"],
+            "manifest_digest": env["manifest_digest"],
+            "cutoff_h": env["cutoff_h"],
+            "count": fc,
+            "incarnation": env["incarnation"],
+        }
+        con.execute(
+            "INSERT INTO obs_exports VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                env["export_id"],
+                env["producer_id"],
+                env["incarnation"],
+                env["reader_revision"],
+                env["since"],
+                env["cutoff_h"],
+                fc,
+                env["manifest_digest"],
+                env["content_digest"],
+                env["prefix_status"],
+                canonical_json(rec),
+            ),
+        )
+        for f in env["facts"]:
+            con.execute(
+                "INSERT INTO obs_facts VALUES (?, ?, ?, ?, ?)",
+                (env["export_id"], int(f["seq"]), str(f["invocation_id"]), str(f["kind"]), canonical_json(f)),
+            )
+
+    # 3. C130 #2 & C281: legacy migration counterexamples (orphan, missing member, extra member,
+    #    row-vs-JSON identity mismatch) MUST refuse and retain all original obs_facts bytes.
+    # 3a. Orphan obs_facts row
+    db_orphan = tmp_path / "legacy_orphan.db"
+    con = _init_v1_db(db_orphan)
+    _insert_v1(con, real_a)
+    con.execute("INSERT INTO obs_facts VALUES ('orphan_exp', 1, 'X', 'invocation', '{\"seq\":1}')")
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_orphan_fact"):
+        CentralIngestStore(db_orphan)
+    con = sqlite3.connect(str(db_orphan))
+    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == len(real_a["facts"]) + 1
+    con.close()
+
+    # 3b. Missing member / permissive count mismatch (obs_exports.fact_count > actual obs_facts rows)
+    db_missing = tmp_path / "legacy_missing.db"
+    con = _init_v1_db(db_missing)
+    _insert_v1(con, real_a, fact_count_override=len(real_a["facts"]) + 1)
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_cardinality_mismatch"):
+        CentralIngestStore(db_missing)
+
+    # 3c. Extra member (obs_exports.fact_count < actual obs_facts rows)
+    db_extra = tmp_path / "legacy_extra.db"
+    con = _init_v1_db(db_extra)
+    _insert_v1(con, real_a, fact_count_override=len(real_a["facts"]) - 1)
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_cardinality_mismatch"):
+        CentralIngestStore(db_extra)
+
+    # 3d. Row-vs-JSON identity mismatch (row invocation_id != fact_json.invocation_id)
+    db_rowjson = tmp_path / "legacy_rowjson.db"
+    con = _init_v1_db(db_rowjson)
+    _insert_v1(con, real_a)
+    con.execute("UPDATE obs_facts SET invocation_id = 'TAMPERED' WHERE seq = 1")
+    con.commit()
+    con.close()
+    with pytest.raises(IngestConflictError, match="legacy_migration_row_json_mismatch"):
+        CentralIngestStore(db_rowjson)
+
+    # 4. C281: v2 -> v1 rollback write -> v2 reopen reconciles legacy-only batch B cleanly,
+    #    and duplicate_converged binds committed v2 membership (refuses zero-membership receipt).
+    db_rollback = tmp_path / "v2_v1_rollback.db"
+    con = _init_v1_db(db_rollback)
+    _insert_v1(con, real_a)
+    con.commit()
+    con.close()
+
+    # Step 4a: initial v2 migration reconciles A
+    v2_first = CentralIngestStore(db_rollback)
+    assert v2_first.membership_count() == len(real_a["facts"])
+    assert v2_first.representation_count() == len(real_a["facts"])
+
+    # Step 4b: simulate compatible-artifact rollback to v1 writer adding export B (0 v2 memberships)
+    con = sqlite3.connect(str(db_rollback))
+    _insert_v1(con, real_b)
+    con.commit()
+    con.close()
+
+    # If v2_first (already open, without reopen) receives replay of B while B has 0 committed v2
+    # memberships, duplicate path MUST refuse rather than falsely returning duplicate_converged!
+    with pytest.raises(IngestConflictError, match="duplicate_membership_mismatch"):
+        v2_first.ingest(real_b)
+
+    # Step 4c: v2 reopen detects legacy-only batch B, reconciles it into v2 tables transactionally
+    # while retaining obs_facts, and replay now returns duplicate_converged bound to committed membership.
+    v2_reopen = CentralIngestStore(db_rollback)
+    assert v2_reopen.representation_count() == 4
+    assert v2_reopen.membership_count() == len(real_a["facts"]) + len(real_b["facts"])
+    ack_b_replay = v2_reopen.ingest(real_b)
+    assert ack_b_replay["status"] == "duplicate_converged"
+    assert ack_b_replay["count"] == len(real_b["facts"])
+    con = sqlite3.connect(str(db_rollback))
+    assert con.execute("SELECT COUNT(*) FROM obs_facts").fetchone()[0] == (
+        len(real_a["facts"]) + len(real_b["facts"])
+    )
+    con.close()
+
 
 
 

@@ -194,6 +194,10 @@ def validate_export_envelope(payload: Any) -> dict:
         stream_val = payload["stream"]
         if type(stream_val) is not str or not stream_val:
             raise ValueError("envelope stream must be a non-empty string")
+        if stream_val != "invocations":
+            raise ValueError(
+                f"unsupported stream {stream_val!r} for {OBS_EXPORT_SCHEMA}: only 'invocations' is supported"
+            )
     for int_key in ("since", "cutoff_h", "count"):
         val = payload.get(int_key)
         if type(val) is not int or val < 0:
@@ -208,14 +212,14 @@ def validate_export_envelope(payload: Any) -> dict:
         raise ValueError("envelope facts must be a list")
     if count != len(facts):
         raise ValueError(f"envelope count {count} != len(facts) {len(facts)}")
-    if "totals" in payload:
-        totals = payload["totals"]
-        if not isinstance(totals, dict):
-            raise ValueError("envelope totals must be a mapping")
-        if "rows" in totals:
-            rows_val = totals["rows"]
-            if type(rows_val) is not int or rows_val != len(facts):
-                raise ValueError("envelope totals.rows must equal len(facts) as strict int")
+    totals = payload.get("totals")
+    if not isinstance(totals, dict):
+        raise ValueError("envelope missing required totals mapping")
+    if "rows" not in totals:
+        raise ValueError("envelope missing required totals.rows")
+    rows_val = totals["rows"]
+    if type(rows_val) is not int or rows_val != len(facts):
+        raise ValueError("envelope totals.rows must equal len(facts) as strict int")
     prev_seq = since
     for idx, f in enumerate(facts):
         if not isinstance(f, dict):
@@ -567,6 +571,200 @@ class CentralIngestStore:
             """
         )
 
+    def _validate_legacy_receipt_json(self, export_row: sqlite3.Row) -> None:
+        raw_receipt = str(export_row["receipt_json"])
+        try:
+            rec = json.loads(raw_receipt)
+        except (ValueError, TypeError) as exc:
+            raise IngestConflictError(
+                f"legacy_migration_invalid_receipt_json: export_id={export_row['export_id']}: {exc}"
+            ) from None
+        if not isinstance(rec, dict):
+            raise IngestConflictError(
+                f"legacy_migration_invalid_receipt_json: export_id={export_row['export_id']} not a mapping"
+            )
+        checks: dict[str, Any] = {
+            "export_id": str(export_row["export_id"]),
+            "content_digest": str(export_row["content_digest"]),
+            "manifest_digest": str(export_row["manifest_digest"]),
+            "cutoff_h": int(export_row["cutoff_h"]),
+            "count": int(export_row["fact_count"]),
+            "incarnation": str(export_row["incarnation"]),
+        }
+        for key, expected in checks.items():
+            if key in rec:
+                actual = rec[key]
+                if type(actual) is not type(expected) or actual != expected:
+                    raise IngestConflictError(
+                        f"legacy_migration_receipt_mismatch: export_id={export_row['export_id']} "
+                        f"receipt_json.{key}={actual!r} != {expected!r}"
+                    )
+
+    def _reconcile_legacy_store(self, con: sqlite3.Connection) -> None:
+        """Reconcile any legacy-only obs_exports/obs_facts batches into v2 tables transactionally.
+
+        Runs whenever obs_facts exists (both initial v1->v2 migration and v2->v1 rollback->v2 reopen),
+        proving full orphan-freedom, receipt/export_id/range/order/cardinality/row-vs-JSON/manifest
+        consistency before promoting migrated evidence. Retains all original obs_facts bytes untouched;
+        any inconsistency rolls back the entire transaction.
+        """
+        orphans = con.execute(
+            "SELECT f.export_id, f.seq FROM obs_facts f "
+            "LEFT JOIN obs_exports e ON f.export_id = e.export_id "
+            "WHERE e.export_id IS NULL ORDER BY f.export_id ASC, f.seq ASC LIMIT 1"
+        ).fetchone()
+        if orphans is not None:
+            raise IngestConflictError(
+                f"legacy_migration_orphan_fact: obs_facts row ({orphans['export_id']}, seq={orphans['seq']}) "
+                f"has no matching obs_exports receipt"
+            )
+
+        export_rows = con.execute(
+            "SELECT export_id, producer_id, incarnation, reader_revision, since_seq, cutoff_h, "
+            "fact_count, manifest_digest, content_digest, prefix_status, receipt_json "
+            "FROM obs_exports ORDER BY export_id ASC"
+        ).fetchall()
+
+        for erow in export_rows:
+            export_id = str(erow["export_id"])
+            producer_id = str(erow["producer_id"])
+            incarnation = str(erow["incarnation"])
+            projection_version = str(erow["reader_revision"])
+            since_seq = int(erow["since_seq"])
+            cutoff_h = int(erow["cutoff_h"])
+            fact_count = int(erow["fact_count"])
+            manifest_digest = str(erow["manifest_digest"])
+            stream = "invocations"
+
+            v2_mem_count = int(
+                con.execute(
+                    "SELECT COUNT(*) AS n FROM obs_export_memberships WHERE export_id = ?",
+                    (export_id,),
+                ).fetchone()["n"]
+            )
+            if v2_mem_count > 0:
+                if v2_mem_count != fact_count:
+                    raise IngestConflictError(
+                        f"legacy_migration_v2_membership_mismatch: export_id={export_id} "
+                        f"v2 memberships={v2_mem_count} != fact_count={fact_count}"
+                    )
+                continue
+
+            legacy_rows = con.execute(
+                "SELECT seq, invocation_id, kind, fact_json "
+                "FROM obs_facts WHERE export_id = ? ORDER BY seq ASC",
+                (export_id,),
+            ).fetchall()
+
+            # Validate receipt structure, range, export_id, and cardinality for every unreconciled export
+            if since_seq < 0 or cutoff_h < since_seq or fact_count < 0:
+                raise IngestConflictError(
+                    f"legacy_migration_invalid_range: export_id={export_id} "
+                    f"since={since_seq} cutoff_h={cutoff_h} fact_count={fact_count}"
+                )
+            expected_export_id = compute_export_id(
+                producer_id, incarnation, projection_version, since_seq, cutoff_h
+            )
+            if export_id != expected_export_id:
+                raise IngestConflictError(
+                    f"legacy_migration_export_id_mismatch: export_id={export_id} != expected {expected_export_id}"
+                )
+            self._validate_legacy_receipt_json(erow)
+
+            if len(legacy_rows) != fact_count:
+                raise IngestConflictError(
+                    f"legacy_migration_cardinality_mismatch: export_id={export_id} "
+                    f"obs_exports.fact_count={fact_count} != obs_facts rows={len(legacy_rows)}"
+                )
+
+            parsed_facts: list[dict] = []
+            prev_seq = since_seq
+            for row in legacy_rows:
+                row_seq = int(row["seq"])
+                row_inv = str(row["invocation_id"])
+                row_kind = str(row["kind"])
+                try:
+                    fact_obj = json.loads(str(row["fact_json"]))
+                except (ValueError, TypeError) as exc:
+                    raise IngestConflictError(
+                        f"legacy_migration_invalid_fact_json: export_id={export_id} seq={row_seq}: {exc}"
+                    ) from None
+                if not isinstance(fact_obj, dict):
+                    raise IngestConflictError(
+                        f"legacy_migration_invalid_fact_json: export_id={export_id} seq={row_seq} not a mapping"
+                    )
+                json_seq = fact_obj.get("seq")
+                if type(json_seq) is not int or json_seq != row_seq:
+                    raise IngestConflictError(
+                        f"legacy_migration_row_json_mismatch: export_id={export_id} "
+                        f"row seq={row_seq} != fact_json.seq={json_seq!r}"
+                    )
+                if row_seq <= prev_seq or row_seq > cutoff_h:
+                    raise IngestConflictError(
+                        f"legacy_migration_seq_out_of_range: export_id={export_id} "
+                        f"seq={row_seq} outside ({prev_seq}, {cutoff_h}]"
+                    )
+                prev_seq = row_seq
+                json_inv = fact_obj.get("invocation_id")
+                if type(json_inv) is not str or json_inv != row_inv:
+                    raise IngestConflictError(
+                        f"legacy_migration_row_json_mismatch: export_id={export_id} seq={row_seq} "
+                        f"row invocation_id={row_inv!r} != fact_json.invocation_id={json_inv!r}"
+                    )
+                json_kind = fact_obj.get("kind")
+                if type(json_kind) is not str or json_kind != row_kind:
+                    raise IngestConflictError(
+                        f"legacy_migration_row_json_mismatch: export_id={export_id} seq={row_seq} "
+                        f"row kind={row_kind!r} != fact_json.kind={json_kind!r}"
+                    )
+                parsed_facts.append(fact_obj)
+
+            if compute_manifest_digest(parsed_facts) != manifest_digest:
+                raise IngestConflictError(
+                    f"legacy_migration_manifest_mismatch: export_id={export_id} "
+                    f"computed manifest_digest != obs_exports.manifest_digest"
+                )
+
+            for order_idx, fact_obj in enumerate(parsed_facts):
+                seq = fact_obj["seq"]
+                canon_fact = canonical_json(fact_obj)
+                fact_digest = sha256_text(canon_fact)
+                existing = con.execute(
+                    "SELECT fact_json FROM obs_canonical_facts "
+                    "WHERE producer_id=? AND stream=? AND incarnation=? AND projection_version=? AND seq=?",
+                    (producer_id, stream, incarnation, projection_version, seq),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["fact_json"]) != canon_fact:
+                        raise IngestConflictError(
+                            f"legacy_migration_conflict: unequal same-projection content at "
+                            f"({producer_id}, {stream}, {incarnation}, {projection_version}, seq={seq})"
+                        )
+                else:
+                    con.execute(
+                        "INSERT INTO obs_canonical_facts "
+                        "(producer_id, stream, incarnation, projection_version, seq, "
+                        "invocation_id, kind, fact_digest, fact_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            producer_id,
+                            stream,
+                            incarnation,
+                            projection_version,
+                            seq,
+                            fact_obj["invocation_id"],
+                            fact_obj["kind"],
+                            fact_digest,
+                            canon_fact,
+                        ),
+                    )
+                con.execute(
+                    "INSERT INTO obs_export_memberships "
+                    "(export_id, member_order, producer_id, stream, incarnation, projection_version, seq) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (export_id, order_idx, producer_id, stream, incarnation, projection_version, seq),
+                )
+
     def _init_or_migrate(self) -> None:
         con = self._connect()
         try:
@@ -576,67 +774,12 @@ class CentralIngestStore:
                 for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
             has_legacy = "obs_facts" in tables
-            has_v2 = "obs_canonical_facts" in tables and "obs_export_memberships" in tables
             self._create_v2_tables(con)
 
-            if has_legacy and not has_v2:
-                # C276: retain original legacy obs_facts rows untouched; reconcile into canonical facts + memberships
-                # and refuse unequal same-projection conflicts rather than first-wins / last-wins.
-                legacy_rows = con.execute(
-                    "SELECT f.export_id, f.seq, f.invocation_id, f.kind, f.fact_json, "
-                    "e.producer_id, e.incarnation, e.reader_revision "
-                    "FROM obs_facts f JOIN obs_exports e ON f.export_id = e.export_id "
-                    "ORDER BY f.export_id ASC, f.seq ASC"
-                ).fetchall()
-                per_export_order: dict[str, int] = {}
-                for row in legacy_rows:
-                    export_id = str(row["export_id"])
-                    producer_id = str(row["producer_id"])
-                    stream = "invocations"
-                    incarnation = str(row["incarnation"])
-                    projection_version = str(row["reader_revision"])
-                    seq = int(row["seq"])
-                    fact_obj = json.loads(str(row["fact_json"]))
-                    canon_fact = canonical_json(fact_obj)
-                    fact_digest = sha256_text(canon_fact)
-                    existing = con.execute(
-                        "SELECT fact_json FROM obs_canonical_facts "
-                        "WHERE producer_id=? AND stream=? AND incarnation=? AND projection_version=? AND seq=?",
-                        (producer_id, stream, incarnation, projection_version, seq),
-                    ).fetchone()
-                    if existing is not None:
-                        if str(existing["fact_json"]) != canon_fact:
-                            con.execute("ROLLBACK")
-                            raise IngestConflictError(
-                                f"legacy_migration_conflict: unequal same-projection content at "
-                                f"({producer_id}, {stream}, {incarnation}, {projection_version}, seq={seq})"
-                            )
-                    else:
-                        con.execute(
-                            "INSERT INTO obs_canonical_facts "
-                            "(producer_id, stream, incarnation, projection_version, seq, "
-                            "invocation_id, kind, fact_digest, fact_json) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                producer_id,
-                                stream,
-                                incarnation,
-                                projection_version,
-                                seq,
-                                str(row["invocation_id"]),
-                                str(row["kind"]),
-                                fact_digest,
-                                canon_fact,
-                            ),
-                        )
-                    order_idx = per_export_order.get(export_id, 0)
-                    per_export_order[export_id] = order_idx + 1
-                    con.execute(
-                        "INSERT INTO obs_export_memberships "
-                        "(export_id, member_order, producer_id, stream, incarnation, projection_version, seq) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (export_id, order_idx, producer_id, stream, incarnation, projection_version, seq),
-                    )
+            if has_legacy:
+                # C276/C130/C281: run reconciliation whenever obs_facts exists (initial migration OR
+                # v2->v1 rollback write->v2 reopen), retaining all original obs_facts bytes untouched.
+                self._reconcile_legacy_store(con)
             con.execute("INSERT OR REPLACE INTO obs_schema_meta (key, value) VALUES ('schema_version', '2')")
             con.execute("COMMIT")
         except BaseException:
@@ -685,32 +828,70 @@ class CentralIngestStore:
         try:
             con.execute("BEGIN IMMEDIATE")
             existing = con.execute(
-                "SELECT export_id, incarnation, cutoff_h, fact_count, manifest_digest, content_digest "
+                "SELECT export_id, producer_id, incarnation, reader_revision, since_seq, cutoff_h, "
+                "fact_count, manifest_digest, content_digest "
                 "FROM obs_exports WHERE export_id = ?",
                 (export_id,),
             ).fetchone()
             if existing is not None:
-                if (
-                    existing["content_digest"] == content_digest
+                if not (
+                    existing["producer_id"] == producer_id
+                    and existing["reader_revision"] == projection_version
+                    and int(existing["since_seq"]) == since
+                    and existing["content_digest"] == content_digest
                     and existing["manifest_digest"] == manifest_digest
                     and int(existing["cutoff_h"]) == cutoff_h
                     and int(existing["fact_count"]) == member_count
                     and existing["incarnation"] == incarnation
                 ):
-                    con.execute("COMMIT")
-                    return {
-                        "status": "duplicate_converged",
-                        "export_id": export_id,
-                        "content_digest": content_digest,
-                        "manifest_digest": manifest_digest,
-                        "cutoff_h": cutoff_h,
-                        "count": member_count,
-                        "incarnation": incarnation,
-                    }
-                con.execute("ROLLBACK")
-                raise IngestConflictError(
-                    f"export_id {export_id} already committed with different content or manifest digest"
-                )
+                    con.execute("ROLLBACK")
+                    raise IngestConflictError(
+                        f"export_id {export_id} already committed with different content or manifest digest"
+                    )
+                committed = con.execute(
+                    "SELECT m.member_order, m.producer_id, m.stream, m.incarnation, "
+                    "m.projection_version, m.seq, c.fact_json "
+                    "FROM obs_export_memberships m "
+                    "JOIN obs_canonical_facts c "
+                    "  ON c.producer_id = m.producer_id "
+                    " AND c.stream = m.stream "
+                    " AND c.incarnation = m.incarnation "
+                    " AND c.projection_version = m.projection_version "
+                    " AND c.seq = m.seq "
+                    "WHERE m.export_id = ? ORDER BY m.member_order ASC",
+                    (export_id,),
+                ).fetchall()
+                if len(committed) != member_count:
+                    con.execute("ROLLBACK")
+                    raise IngestConflictError(
+                        f"duplicate_membership_mismatch: export_id={export_id} has "
+                        f"{len(committed)} committed v2 memberships, expected {member_count}"
+                    )
+                for idx, (crow, f) in enumerate(zip(committed, facts)):
+                    if (
+                        int(crow["member_order"]) != idx
+                        or str(crow["producer_id"]) != producer_id
+                        or str(crow["stream"]) != stream
+                        or str(crow["incarnation"]) != incarnation
+                        or str(crow["projection_version"]) != projection_version
+                        or int(crow["seq"]) != f["seq"]
+                        or str(crow["fact_json"]) != canonical_json(f)
+                    ):
+                        con.execute("ROLLBACK")
+                        raise IngestConflictError(
+                            f"duplicate_membership_mismatch: export_id={export_id} member[{idx}] "
+                            f"committed representation diverges from incoming payload"
+                        )
+                con.execute("COMMIT")
+                return {
+                    "status": "duplicate_converged",
+                    "export_id": export_id,
+                    "content_digest": content_digest,
+                    "manifest_digest": manifest_digest,
+                    "cutoff_h": cutoff_h,
+                    "count": member_count,
+                    "incarnation": incarnation,
+                }
 
             receipt = {
                 "export_id": export_id,
