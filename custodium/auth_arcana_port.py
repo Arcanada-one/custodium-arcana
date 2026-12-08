@@ -16,7 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import httpx
@@ -42,9 +44,56 @@ def _validate_identity_part(value: str, name: str) -> str:
     return value
 
 
+def _normalize_scopes(scopes: Iterable[str] | None) -> tuple[str, ...]:
+    if scopes is None:
+        return ()
+    if isinstance(scopes, (str, bytes)):
+        raise ValueError("scopes must be an iterable of non-empty strings, not a bare string")
+    out: set[str] = set()
+    for s in scopes:
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError("each scope must be a non-empty string")
+        out.add(s.strip())
+    return tuple(sorted(out))
+
+
+def _normalize_attributes(attributes: Mapping[str, Any] | None) -> tuple[tuple[str, Any], ...]:
+    if attributes is None:
+        return ()
+    if not isinstance(attributes, Mapping):
+        raise ValueError("attributes must be a mapping")
+    cleaned: list[tuple[str, Any]] = []
+    for k, v in sorted(attributes.items()):
+        if not isinstance(k, str) or not k or k.startswith("_auth_"):
+            raise ValueError("attribute keys must be non-empty strings not starting with '_auth_'")
+        json.dumps(v, sort_keys=True)
+        cleaned.append((k, v))
+    return tuple(cleaned)
+
+
+def _attach_auth_attributes(
+    actor: Actor,
+    *,
+    binding_epoch: int,
+    token_fp: str,
+    binding_digest: str,
+    scopes: tuple[str, ...] = (),
+    binding_attrs: tuple[tuple[str, Any], ...] = (),
+) -> Actor:
+    """Attach immutable auth binding metadata onto an authenticated Actor instance."""
+    attrs: dict[str, Any] = dict(binding_attrs)
+    attrs["_auth_binding_epoch"] = binding_epoch
+    attrs["_auth_token_fp"] = token_fp
+    attrs["_auth_binding_digest"] = binding_digest
+    if scopes:
+        attrs["_auth_scopes"] = scopes
+    object.__setattr__(actor, "attributes", MappingProxyType(attrs))
+    return actor
+
+
 @dataclass(frozen=True)
 class PrincipalBinding:
-    """Immutable snapshot of a principal's bound token and expected target identity."""
+    """Immutable snapshot of a principal's bound token, epoch, scopes, attributes, and expected target identity."""
 
     actor_id: str
     namespace: str
@@ -54,10 +103,20 @@ class PrincipalBinding:
     epoch: int = 1
     expires_at: str | None = None
     active: bool = True
+    scopes: tuple[str, ...] = ()
+    attributes: tuple[tuple[str, Any], ...] = ()
 
     @property
     def principal(self) -> str:
         return f"{self.namespace}/{self.actor_id}"
+
+    @property
+    def binding_epoch(self) -> int:
+        return self.epoch
+
+    @property
+    def token_fingerprint(self) -> str:
+        return self.token_digest
 
     @property
     def fingerprint(self) -> str:
@@ -68,12 +127,29 @@ class PrincipalBinding:
             self.expected_identity or self.actor_id,
             self.epoch,
             self.token_digest,
+            list(self.scopes),
+            dict(self.attributes),
+            self.expires_at,
         ]
-        return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    @property
+    def binding_digest(self) -> str:
+        return self.fingerprint
+
+
+def _make_live_introspector(port: "AuthArcanaAuthPort", token: str) -> Callable[[], str | None]:
+    def _check() -> str | None:
+        return port._introspect(token)
+
+    return _check
 
 
 class AuthArcanaAuthPort:
-    """Dynamic ``AuthPort`` with revocable principal bindings and optional live whoami verification."""
+    """Dynamic ``AuthPort`` with revocable principal bindings, monotonic binding epochs,
+    and optional live whoami / external issuer verification."""
 
     def __init__(
         self,
@@ -87,6 +163,7 @@ class AuthArcanaAuthPort:
         default_namespace: str = "arcana",
         default_audience: str = "custodium",
         allow_unregistered_introspection: bool = False,
+        issuer_verifier: Callable[[Actor, PrincipalBinding | None], bool] | None = None,
     ) -> None:
         if introspection_url is not None:
             # Validate scheme/host safety up front (https, or http only on loopback; no userinfo/query/fragment).
@@ -104,10 +181,14 @@ class AuthArcanaAuthPort:
         self._default_namespace = _validate_identity_part(default_namespace, "default_namespace")
         self._default_audience = default_audience
         self._allow_unregistered_introspection = bool(allow_unregistered_introspection)
+        self._issuer_verifier = issuer_verifier
 
         self._lock = threading.RLock()
         self._bindings_by_digest: dict[str, PrincipalBinding] = {}
         self._current_by_principal: dict[str, PrincipalBinding] = {}
+        self._principal_epochs: dict[str, int] = {}
+        self._unregistered_by_principal: dict[str, tuple[int, str, str]] = {}
+        self._live_introspectors: dict[str, Callable[[], str | None]] = {}
         self._revoked_tokens: set[str] = set()
         self._revoked_principals: set[str] = set()
 
@@ -119,8 +200,10 @@ class AuthArcanaAuthPort:
         namespace: str | None = None,
         expected_identity: str | None = None,
         audience: str | None = None,
-        epoch: int = 1,
+        epoch: int | None = None,
         expires_at: str | None = None,
+        scopes: Iterable[str] | None = None,
+        attributes: Mapping[str, Any] | None = None,
     ) -> PrincipalBinding:
         """Bind a caller bearer token (stored only as sha256 digest) to a principal."""
         if not isinstance(bearer, str) or not bearer.strip():
@@ -129,30 +212,44 @@ class AuthArcanaAuthPort:
         aid = _validate_identity_part(actor_id, "actor_id")
         if expected_identity is not None:
             _validate_identity_part(expected_identity, "expected_identity")
-        if type(epoch) is not int or epoch < 0:
-            raise ValueError("epoch must be a non-negative integer")
+        norm_scopes = _normalize_scopes(scopes)
+        norm_attrs = _normalize_attributes(attributes)
         tdig = _token_digest(bearer.strip())
-        binding = PrincipalBinding(
-            actor_id=aid,
-            namespace=ns,
-            token_digest=tdig,
-            expected_identity=expected_identity or aid,
-            audience=audience or self._default_audience,
-            epoch=epoch,
-            expires_at=expires_at,
-            active=True,
-        )
+        principal = f"{ns}/{aid}"
         with self._lock:
             if tdig in self._revoked_tokens:
                 raise ValueError("cannot register a previously revoked token")
-            if binding.principal in self._revoked_principals:
-                raise ValueError(f"principal {binding.principal!r} is revoked")
-            prev = self._current_by_principal.get(binding.principal)
+            if principal in self._revoked_principals:
+                raise ValueError(f"principal {principal!r} is revoked")
+            prev = self._current_by_principal.get(principal)
+            prev_epoch = self._principal_epochs.get(principal, 0)
+            if epoch is None:
+                resolved_epoch = prev_epoch + 1 if prev is not None else 1
+            else:
+                if type(epoch) is not int or epoch < 0:
+                    raise ValueError("epoch must be a non-negative integer")
+                if prev is not None and epoch < prev.epoch:
+                    raise ValueError("epoch must be an integer >= current epoch")
+                resolved_epoch = epoch
+            binding = PrincipalBinding(
+                actor_id=aid,
+                namespace=ns,
+                token_digest=tdig,
+                expected_identity=expected_identity or aid,
+                audience=audience or self._default_audience,
+                epoch=resolved_epoch,
+                expires_at=expires_at,
+                active=True,
+                scopes=norm_scopes,
+                attributes=norm_attrs,
+            )
             if prev is not None and prev.token_digest != tdig:
                 self._bindings_by_digest.pop(prev.token_digest, None)
+                self._live_introspectors.pop(prev.token_digest, None)
                 self._revoked_tokens.add(prev.token_digest)
             self._bindings_by_digest[tdig] = binding
-            self._current_by_principal[binding.principal] = binding
+            self._current_by_principal[principal] = binding
+            self._principal_epochs[principal] = max(prev_epoch, resolved_epoch)
         return binding
 
     def update_binding(
@@ -164,9 +261,12 @@ class AuthArcanaAuthPort:
         epoch: int | None = None,
         expires_at: str | None = _UNSET,
         audience: str | None = None,
+        scopes: Iterable[str] | None = _UNSET,
+        attributes: Mapping[str, Any] | None = _UNSET,
         invalidate_previous_token: bool = True,
     ) -> PrincipalBinding:
-        """Update an existing principal's binding, bumping epoch and invalidating replaced tokens.
+        """Update an existing principal's binding, bumping monotonic binding_epoch and
+        invalidating replaced tokens.
 
         Revoked principals remain revoked (fail-closed) and cannot be silently reactivated here.
         """
@@ -191,6 +291,8 @@ class AuthArcanaAuthPort:
             if new_identity is not None:
                 _validate_identity_part(new_identity, "expected_identity")
             new_expires = current.expires_at if expires_at is _UNSET else expires_at
+            new_scopes = current.scopes if scopes is _UNSET else _normalize_scopes(scopes)
+            new_attrs = current.attributes if attributes is _UNSET else _normalize_attributes(attributes)
             updated = PrincipalBinding(
                 actor_id=current.actor_id,
                 namespace=current.namespace,
@@ -200,12 +302,16 @@ class AuthArcanaAuthPort:
                 epoch=new_epoch,
                 expires_at=new_expires,
                 active=True,
+                scopes=new_scopes,
+                attributes=new_attrs,
             )
             if invalidate_previous_token and current.token_digest != new_tdig:
                 self._bindings_by_digest.pop(current.token_digest, None)
+                self._live_introspectors.pop(current.token_digest, None)
                 self._revoked_tokens.add(current.token_digest)
             self._bindings_by_digest[new_tdig] = updated
             self._current_by_principal[principal] = updated
+            self._principal_epochs[principal] = max(self._principal_epochs.get(principal, 0), new_epoch)
             return updated
 
     def revoke(self, token_or_principal: str) -> bool:
@@ -220,19 +326,23 @@ class AuthArcanaAuthPort:
             # 1. Principal form: "<namespace>/<actor_id>"
             if target.count("/") == 1 and all(target.split("/")):
                 self._revoked_principals.add(target)
+                self._unregistered_by_principal.pop(target, None)
                 cur = self._current_by_principal.pop(target, None)
                 if cur is not None:
                     self._revoked_tokens.add(cur.token_digest)
                     self._bindings_by_digest.pop(cur.token_digest, None)
+                    self._live_introspectors.pop(cur.token_digest, None)
                 for dig, b in list(self._bindings_by_digest.items()):
                     if b.principal == target:
                         self._revoked_tokens.add(dig)
                         self._bindings_by_digest.pop(dig, None)
+                        self._live_introspectors.pop(dig, None)
                 return True
 
             # 2. Raw bearer token or pre-hashed sha256 digest
             tdig = target.lower() if _is_sha256_hex(target) and target.lower() in self._bindings_by_digest else _token_digest(target)
             self._revoked_tokens.add(tdig)
+            self._live_introspectors.pop(tdig, None)
             binding = self._bindings_by_digest.pop(tdig, None)
             if binding is not None:
                 cur = self._current_by_principal.get(binding.principal)
@@ -266,8 +376,101 @@ class AuthArcanaAuthPort:
                 return None
             return self._current_by_principal.get(principal)
 
+    def verify_actor(self, actor: Actor) -> bool:
+        """Fail-closed authorization check for dispatch and result release/recovery.
+
+        Verifies:
+          a) Principal is still active (not revoked, not expired);
+          b) Original request's ``_auth_binding_epoch``, ``_auth_token_fp``, and
+             ``_auth_binding_digest`` still match the current active binding;
+          c) Live external issuer verification (``whoami`` / introspection and/or
+             ``issuer_verifier`` hook) still confirms the caller is active and matches identity.
+        """
+        if not isinstance(actor, Actor):
+            return False
+        attrs = getattr(actor, "attributes", None)
+        if not isinstance(attrs, Mapping):
+            return False
+        req_epoch = attrs.get("_auth_binding_epoch")
+        req_token_fp = attrs.get("_auth_token_fp")
+        req_binding_digest = attrs.get("_auth_binding_digest")
+        if type(req_epoch) is not int or req_epoch < 0:
+            return False
+        if not isinstance(req_token_fp, str) or not _is_sha256_hex(req_token_fp):
+            return False
+        if not isinstance(req_binding_digest, str) or not _is_sha256_hex(req_binding_digest):
+            return False
+
+        principal = actor.principal
+        with self._lock:
+            if principal in self._revoked_principals or req_token_fp in self._revoked_tokens:
+                return False
+            cur = self._current_by_principal.get(principal)
+            if cur is not None:
+                if not cur.active or cur.token_digest in self._revoked_tokens:
+                    return False
+                if cur.expires_at is not None and now() >= cur.expires_at:
+                    return False
+                if (
+                    cur.epoch != req_epoch
+                    or cur.token_digest != req_token_fp
+                    or cur.fingerprint != req_binding_digest
+                ):
+                    return False
+                expected_identity = cur.expected_identity or cur.actor_id
+            else:
+                if not (self._allow_unregistered_introspection and self._introspection_url is not None):
+                    return False
+                unreg = self._unregistered_by_principal.get(principal)
+                if unreg is None or unreg != (req_epoch, req_token_fp, req_binding_digest):
+                    return False
+                expected_identity = actor.actor_id
+
+            live_check = self._live_introspectors.get(req_token_fp)
+            issuer_verifier = self._issuer_verifier
+
+        if self._introspection_url is not None:
+            if live_check is None:
+                return False
+            seen = live_check()
+            if seen is None or seen != expected_identity:
+                return False
+
+        if issuer_verifier is not None:
+            try:
+                if not bool(issuer_verifier(actor, cur)):
+                    return False
+            except Exception:
+                return False
+
+        if self._introspection_url is not None or issuer_verifier is not None:
+            # Re-check after external I/O to eliminate TOCTOU races with local revoke/update_binding.
+            with self._lock:
+                if principal in self._revoked_principals or req_token_fp in self._revoked_tokens:
+                    return False
+                if cur is not None:
+                    cur2 = self._current_by_principal.get(principal)
+                    if (
+                        cur2 is None
+                        or not cur2.active
+                        or cur2.token_digest in self._revoked_tokens
+                        or cur2.epoch != req_epoch
+                        or cur2.token_digest != req_token_fp
+                        or cur2.fingerprint != req_binding_digest
+                    ):
+                        return False
+                    if cur2.expires_at is not None and now() >= cur2.expires_at:
+                        return False
+                else:
+                    unreg2 = self._unregistered_by_principal.get(principal)
+                    if unreg2 is None or unreg2 != (req_epoch, req_token_fp, req_binding_digest):
+                        return False
+
+        return True
+
     def wrap_policy(self, policy: PolicyPort) -> "AuthBackedPolicy":
-        """Wrap a PolicyPort so revoking a principal immediately denies dispatch and result release."""
+        """Wrap a PolicyPort so revocation, binding changes, and external issuer revocation
+        immediately deny dispatch and result release."""
         return AuthBackedPolicy(policy, self)
 
     def _introspect(self, bearer: str) -> str | None:
@@ -340,11 +543,20 @@ class AuthArcanaAuthPort:
                     cur = self._current_by_principal.get(binding.principal)
                     if cur is None or cur.token_digest != tdig or cur.fingerprint != binding.fingerprint:
                         return None
-                return Actor(
+                    self._live_introspectors[tdig] = _make_live_introspector(self, tok)
+                actor = Actor(
                     actor_id=binding.actor_id,
                     namespace=binding.namespace,
                     audience=binding.audience,
                     expires_at=binding.expires_at,
+                )
+                return _attach_auth_attributes(
+                    actor,
+                    binding_epoch=binding.epoch,
+                    token_fp=binding.token_digest,
+                    binding_digest=binding.fingerprint,
+                    scopes=binding.scopes,
+                    binding_attrs=binding.attributes,
                 )
             principal = f"{self._default_namespace}/{seen}"
             with self._lock:
@@ -353,39 +565,73 @@ class AuthArcanaAuthPort:
                 cur = self._current_by_principal.get(principal)
                 if cur is not None and cur.token_digest != tdig:
                     return None
-            return Actor(
+                prev_unreg = self._unregistered_by_principal.get(principal)
+                if prev_unreg is not None and prev_unreg[1] == tdig:
+                    unreg_epoch = prev_unreg[0]
+                else:
+                    unreg_epoch = self._principal_epochs.get(principal, 0) + 1
+                    self._principal_epochs[principal] = unreg_epoch
+                unreg_digest = hashlib.sha256(
+                    json.dumps(
+                        [self._default_namespace, seen, self._default_audience, seen, unreg_epoch, tdig],
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                self._unregistered_by_principal[principal] = (unreg_epoch, tdig, unreg_digest)
+                self._live_introspectors[tdig] = _make_live_introspector(self, tok)
+            actor = Actor(
                 actor_id=seen,
                 namespace=self._default_namespace,
                 audience=self._default_audience,
             )
+            return _attach_auth_attributes(
+                actor,
+                binding_epoch=unreg_epoch,
+                token_fp=tdig,
+                binding_digest=unreg_digest,
+            )
 
         assert binding is not None
-        return Actor(
+        actor = Actor(
             actor_id=binding.actor_id,
             namespace=binding.namespace,
             audience=binding.audience,
             expires_at=binding.expires_at,
         )
+        return _attach_auth_attributes(
+            actor,
+            binding_epoch=binding.epoch,
+            token_fp=binding.token_digest,
+            binding_digest=binding.fingerprint,
+            scopes=binding.scopes,
+            binding_attrs=binding.attributes,
+        )
 
 
 class AuthBackedPolicy:
-    """PolicyPort decorator that enforces live ``AuthArcanaAuthPort`` revocation on every check."""
+    """PolicyPort decorator that enforces live ``AuthArcanaAuthPort`` revocation, binding epoch/digest
+    matching, and external issuer verification on every dispatch and release check."""
 
     def __init__(self, inner: PolicyPort, auth: AuthArcanaAuthPort) -> None:
         self._inner = inner
         self._auth = auth
 
+    def authorize(self, actor: Actor) -> bool:
+        """Return True iff ``actor`` is still active, matches its current binding epoch/fingerprint,
+        and passes any configured live external issuer verification."""
+        return self._auth.verify_actor(actor)
+
     def visible_projects(self, actor: Actor) -> set[str]:
-        if not self._auth.is_principal_active(actor.principal):
+        if not self.authorize(actor):
             return set()
         return self._inner.visible_projects(actor)
 
     def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
-        if not self._auth.is_principal_active(actor.principal):
+        if not self.authorize(actor):
             return False
         return self._inner.allows(actor, project_id, risk_class)
 
     def allows_program(self, actor: Actor, program_id: str) -> bool:
-        if not self._auth.is_principal_active(actor.principal):
+        if not self.authorize(actor):
             return False
         return self._inner.allows_program(actor, program_id)

@@ -535,14 +535,23 @@ def test_existing_core_3_wrong_identity_revoked_and_changed_binding_deny_dispatc
     updated = auth.update_binding("arcana/agent-a", bearer="tok-a-new", expected_identity="agent-a", epoch=2)
     assert updated.epoch == 2
     assert auth.authenticate("tok-a") is None  # old token immediately invalidated
-    assert auth.authenticate("tok-a-new") == actor_a
+    actor_a_v2 = auth.authenticate("tok-a-new")
+    assert actor_a_v2 == actor_a
+    assert actor_a_v2 is not None
+    assert actor_a_v2.attributes["_auth_binding_epoch"] == 2
 
-    # Bump binding epoch in catalog -> previous invocation result is no longer released (zero disclosure)
+    # Stale epoch-1 actor_a is immediately denied by AuthBackedPolicy (zero disclosure)
+    with pytest.raises(CustodiumError) as stale_actor_exc:
+        gw.execute(actor_a, {"mode": "status", "invocation_id": inv_a["invocation_id"]})
+    assert stale_actor_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-a-1" not in json.dumps(stale_actor_exc.value.to_dict())
+
+    # Bump binding epoch in catalog -> previous invocation result is no longer released even for re-authenticated actor_a_v2
     callers_v2 = copy.deepcopy(callers)
     callers_v2["arcana/agent-a"]["epoch"] = 2
     cat.register_project(_mailbox_card(base_url, callers=callers_v2, version="2"))
     with pytest.raises(CustodiumError) as changed_exc:
-        gw.execute(actor_a, {"mode": "status", "invocation_id": inv_a["invocation_id"]})
+        gw.execute(actor_a_v2, {"mode": "status", "invocation_id": inv_a["invocation_id"]})
     assert changed_exc.value.code == AUTHZ_DENIED
     assert "msg-agent-a-1" not in json.dumps(changed_exc.value.to_dict())
 
@@ -553,7 +562,7 @@ def test_existing_core_3_wrong_identity_revoked_and_changed_binding_deny_dispatc
     op_v3 = cat.operation("collective-mailbox", "mailbox.unread.peek")
     assert op_v3 is not None
     with pytest.raises(CustodiumError) as mismatch_exc:
-        gw.execute(actor_a, _direct_req(op_v3, idem_key="idem-a-mismatch"))
+        gw.execute(actor_a_v2, _direct_req(op_v3, idem_key="idem-a-mismatch"))
     assert mismatch_exc.value.code == UPSTREAM_ERROR
     assert "impostor-x" not in json.dumps(mismatch_exc.value.to_dict())
 
@@ -756,4 +765,238 @@ def test_auth_arcana_port_token_revocation_expiry_and_fail_closed_introspection(
     auth_bad = AuthArcanaAuthPort(introspection_url=f"{base_url}/api/does-not-exist", default_namespace="arcana")
     auth_bad.register_binding("tok-x", actor_id="x", namespace="arcana")
     assert auth_bad.authenticate("tok-x") is None
+
+
+# =====================================================================
+# EXISTING-CORE-3 (C142): Binding epoch/fingerprint & live issuer checks
+# =====================================================================
+
+
+def test_existing_core_3_c142_changed_binding_while_principal_active_denies_dispatch_and_release(
+    tmp_path, personal_target
+):
+    base_url, state = personal_target
+    state.read_tokens = {"secret-active": "agent-active"}
+
+    auth = AuthArcanaAuthPort(default_namespace="arcana")
+    b1 = auth.register_binding(
+        "tok-active",
+        actor_id="agent-active",
+        namespace="arcana",
+        scopes=["read", "write"],
+        attributes={"tier": "full"},
+    )
+    assert b1.binding_epoch == 1
+
+    actor_v1 = auth.authenticate("tok-active")
+    assert actor_v1 is not None
+    assert actor_v1.attributes["_auth_binding_epoch"] == 1
+    assert actor_v1.attributes["_auth_token_fp"] == b1.token_fingerprint
+    assert actor_v1.attributes["_auth_binding_digest"] == b1.binding_digest
+    assert "tok-active" not in json.dumps(dict(actor_v1.attributes))
+
+    cat = Catalog(tmp_path / "catalog.db")
+    cat.register_project(
+        _mailbox_card(
+            base_url,
+            callers={"arcana/agent-active": {"secret_ref": "mb-active", "identity": "agent-active", "epoch": 1}},
+        )
+    )
+    policy = auth.wrap_policy(
+        FilePolicy({"arcana/agent-active": {"projects": {"collective-mailbox": ["read"]}, "programs": []}})
+    )
+    gw = Gateway(cat, policy, MemorySecrets({"mb-active": "secret-active"}), {"http": HttpReadAdapter()})
+    op = cat.operation("collective-mailbox", "mailbox.unread.peek")
+    assert op is not None
+
+    # Initial dispatch succeeds
+    req_1 = _direct_req(op, idem_key="idem-active-1")
+    inv_1 = gw.execute(actor_v1, req_1)
+    assert inv_1["state"] == "succeeded"
+    assert len(state.read_calls) == 1
+
+    # Unauthenticated / forged bare Actor without binding metadata fails closed
+    bare_actor = Actor(actor_id="agent-active", namespace="arcana")
+    assert policy.authorize(bare_actor) is False
+
+    # Narrow scopes via update_binding while principal remains active (same token, epoch bumped to 2)
+    b2 = auth.update_binding("arcana/agent-active", scopes=["read"])
+    assert b2.binding_epoch == 2
+    assert b2.binding_digest != b1.binding_digest
+    assert auth.is_principal_active("arcana/agent-active") is True
+
+    state.reset_calls()
+    assert policy.authorize(actor_v1) is False
+
+    # Original Principal denied on new dispatch with target_call_count=0
+    with pytest.raises(CustodiumError) as disp_exc:
+        gw.execute(actor_v1, _direct_req(op, idem_key="idem-active-after-scope-narrow"))
+    assert disp_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert len(state.read_calls) == 0
+
+    # Original Principal denied on mode=status release with zero disclosure
+    with pytest.raises(CustodiumError) as status_exc:
+        gw.execute(actor_v1, {"mode": "status", "invocation_id": inv_1["invocation_id"]})
+    assert status_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-active-1" not in json.dumps(status_exc.value.to_dict())
+    assert len(state.read_calls) == 0
+
+    # Original Principal denied on replay release with zero disclosure and zero redispatch
+    with pytest.raises(CustodiumError) as replay_exc:
+        gw.execute(actor_v1, req_1)
+    assert replay_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-active-1" not in json.dumps(replay_exc.value.to_dict())
+    assert len(state.read_calls) == 0
+
+    # Re-authenticated actor under epoch 2 is authorized and can dispatch
+    actor_v2 = auth.authenticate("tok-active")
+    assert actor_v2 is not None
+    assert actor_v2.attributes["_auth_binding_epoch"] == 2
+    assert policy.authorize(actor_v2) is True
+    inv_2 = gw.execute(actor_v2, _direct_req(op, idem_key="idem-active-v2"))
+    assert inv_2["state"] == "succeeded"
+    assert len(state.read_calls) == 1
+
+    # Changing binding attributes while principal remains active bumps epoch to 3 and denies actor_v2
+    b3 = auth.update_binding("arcana/agent-active", attributes={"tier": "restricted"})
+    assert b3.binding_epoch == 3
+    assert auth.is_principal_active("arcana/agent-active") is True
+
+    state.reset_calls()
+    assert policy.authorize(actor_v2) is False
+    with pytest.raises(CustodiumError) as disp_v2_exc:
+        gw.execute(actor_v2, _direct_req(op, idem_key="idem-active-after-attr-change"))
+    assert disp_v2_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert len(state.read_calls) == 0
+
+    with pytest.raises(CustodiumError) as status_v2_exc:
+        gw.execute(actor_v2, {"mode": "status", "invocation_id": inv_2["invocation_id"]})
+    assert status_v2_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-active-1" not in json.dumps(status_v2_exc.value.to_dict())
+
+
+def test_existing_core_3_c142_inflight_external_issuer_revocation_denies_dispatch_and_release(
+    tmp_path, personal_target
+):
+    base_url, state = personal_target
+    state.whoami_tokens = {"tok-ext": "agent-ext"}
+    state.read_tokens = {"secret-ext": "agent-ext"}
+
+    auth = AuthArcanaAuthPort(
+        introspection_url=f"{base_url}/api/whoami",
+        identity_field="name",
+        default_namespace="arcana",
+    )
+    auth.register_binding("tok-ext", actor_id="agent-ext", namespace="arcana", expected_identity="agent-ext")
+    actor_ext = auth.authenticate("tok-ext")
+    assert actor_ext is not None
+
+    cat = Catalog(tmp_path / "catalog.db")
+    cat.register_project(
+        _mailbox_card(
+            base_url,
+            callers={"arcana/agent-ext": {"secret_ref": "mb-ext", "identity": "agent-ext", "epoch": 1}},
+        )
+    )
+
+    # Also register an uncertain-outcome write op to prove mode=resume recovery is denied with zero redispatch
+    base_fixture = FixtureAdapter.from_dir(fixtures_dir() / "datasets")
+    dispatch_counts = {"create": 0, "reconcile": 0}
+
+    class CountingFixtureAdapter:
+        def invoke(self, operation: dict, args: dict, ctx):
+            dispatch_counts["create"] += 1
+            return base_fixture.invoke(operation, args, ctx)
+
+        def reconcile(self, operation: dict, args: dict, ctx):
+            dispatch_counts["reconcile"] += 1
+            return base_fixture.reconcile(operation, args, ctx)
+
+    work_card = _project_card("demo-work")
+    create_op = next(op for op in work_card["operations"] if op["exec"]["adapter"]["config"].get("action") == "create")
+    card_rec = {
+        "project_id": "demo-ext-reconcile",
+        "namespace": "arcana",
+        "title": "External Revocation Reconcile",
+        "operations": [copy.deepcopy(create_op)],
+    }
+    card_rec["operations"][0]["exec"]["idempotency"] = "reconcile_only"
+    card_rec["operations"][0]["exec"]["direct_call"] = True
+    card_rec["operations"][0]["exec"]["adapter"]["config"]["dataset"] = "ext_revoke_rec"
+    card_rec["operations"][0]["exec"]["adapter"]["config"]["fault"] = "lose_first_reply"
+    cat.register_project(card_rec)
+
+    policy = auth.wrap_policy(
+        FilePolicy(
+            {
+                "arcana/agent-ext": {
+                    "projects": {
+                        "collective-mailbox": ["read"],
+                        "demo-ext-reconcile": ["write_reversible"],
+                    },
+                    "programs": [],
+                }
+            }
+        )
+    )
+    gw = Gateway(
+        cat,
+        policy,
+        MemorySecrets({"mb-ext": "secret-ext"}),
+        {"http": HttpReadAdapter(), "fixture": CountingFixtureAdapter()},
+    )
+    op = cat.operation("collective-mailbox", "mailbox.unread.peek")
+    op_rec = cat.operation("demo-ext-reconcile", card_rec["operations"][0]["operation_id"])
+    assert op is not None and op_rec is not None
+
+    # Initial dispatch succeeds while external issuer returns 200
+    req_ext = _direct_req(op, idem_key="idem-ext-1")
+    inv_ext = gw.execute(actor_ext, req_ext)
+    assert inv_ext["state"] == "succeeded"
+    assert len(state.read_calls) == 1
+
+    # Start an uncertain write that enters outcome_unknown while external issuer is still 200
+    with pytest.raises(CustodiumError) as unk_exc:
+        gw.execute(actor_ext, _direct_req(op_rec, idem_key="idem-ext-rec-1", args={"title": "before-ext-revoke"}))
+    assert unk_exc.value.code == OUTCOME_UNKNOWN
+    inv_unk_id = unk_exc.value.details["invocation_id"]
+    assert dispatch_counts["create"] == 1
+    assert dispatch_counts["reconcile"] == 0
+
+    # External issuer revokes token in flight (/api/whoami flips from 200 -> 401); local auth.revoke() NOT called
+    state.whoami_tokens.pop("tok-ext")
+    state.reset_calls()
+    assert auth.is_principal_active("arcana/agent-ext") is True
+
+    # Fresh issuer check immediately denies authorization
+    assert policy.authorize(actor_ext) is False
+    assert len(state.whoami_calls) >= 1
+
+    # New dispatch immediately denied with target_call_count=0
+    with pytest.raises(CustodiumError) as disp_exc:
+        gw.execute(actor_ext, _direct_req(op, idem_key="idem-ext-after-revoke"))
+    assert disp_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert len(state.read_calls) == 0
+
+    # Result release (mode=status) immediately denied with zero disclosure
+    with pytest.raises(CustodiumError) as status_exc:
+        gw.execute(actor_ext, {"mode": "status", "invocation_id": inv_ext["invocation_id"]})
+    assert status_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-ext-1" not in json.dumps(status_exc.value.to_dict())
+    assert len(state.read_calls) == 0
+
+    # Replay release immediately denied with zero disclosure and zero target calls
+    with pytest.raises(CustodiumError) as replay_exc:
+        gw.execute(actor_ext, req_ext)
+    assert replay_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "msg-agent-ext-1" not in json.dumps(replay_exc.value.to_dict())
+    assert len(state.read_calls) == 0
+
+    # Recovery (mode=resume) immediately denied with zero disclosure and zero target redispatch/reconcile
+    with pytest.raises(CustodiumError) as resume_exc:
+        gw.execute(actor_ext, {"mode": "resume", "invocation_id": inv_unk_id})
+    assert resume_exc.value.code in (NOT_FOUND, AUTHZ_DENIED)
+    assert "before-ext-revoke" not in json.dumps(resume_exc.value.to_dict())
+    assert dispatch_counts["create"] == 1
+    assert dispatch_counts["reconcile"] == 0
 
