@@ -20,11 +20,15 @@ import jsonschema
 
 from .digest import digest, digest_bytes
 from .schemas import admit as admit_schema
-from .errors import INVALID_REQUEST, INVOCATION_CLAIMED, UNAVAILABLE, CustodiumError
+from .errors import (
+    AUTHZ_DENIED, INCOMPATIBLE_OPERATION, INVALID_REQUEST, INVOCATION_CLAIMED, NOT_FOUND, STALE_CONTRACT,
+    UNAVAILABLE, CustodiumError,
+)
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privileged": 3}
 IDEMPOTENCY = {"read_only", "target_key", "reconcile_only", "unsupported"}
+PROGRAM_LIFECYCLE_ACTIONS = {"archive": "archived", "invalidate": "invalidated", "restore": "approved"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS interfaces (
@@ -47,6 +51,10 @@ CREATE TABLE IF NOT EXISTS program_imports (
   program_id TEXT NOT NULL, revision TEXT NOT NULL, owner TEXT NOT NULL, source_commit TEXT NOT NULL,
   package_path TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, package_record TEXT NOT NULL,
   contract_digest TEXT NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY (program_id, revision));
+CREATE TABLE IF NOT EXISTS program_lifecycle (
+  program_id TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, event_seq INTEGER NOT NULL,
+  contract_digest TEXT NOT NULL, event_digest TEXT NOT NULL, reason TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY (program_id, revision));
 CREATE TABLE IF NOT EXISTS outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS invocations (
@@ -426,6 +434,147 @@ class Catalog:
     def program_import(self, fam: str, rev: str) -> dict | None:
         r = self._q("SELECT * FROM program_imports WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
         return None if r is None else dict(r)
+
+    def program_lifecycle(self, fam: str, rev: str) -> dict | None:
+        row = self._q("SELECT state, contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+        if row is None:
+            return None
+        lc = self._q("SELECT * FROM program_lifecycle WHERE program_id=? AND revision=?", (fam, rev)).fetchone()
+        if lc is None:
+            return {
+                "program_id": fam, "revision": rev, "state": row["state"], "event_seq": 0,
+                "contract_digest": row["contract_digest"], "event_digest": None, "reason": "", "updated_at": None,
+            }
+        return dict(lc)
+
+    def apply_program_lifecycle_event(
+        self,
+        program_id: str,
+        revision: str,
+        *,
+        action: str,
+        event_seq: int,
+        contract_digest: str,
+        reason: str = "",
+        dependency_ref: str | None = None,
+        authorized: bool = True,
+    ) -> dict:
+        """Apply a monotonic lifecycle event (archive, invalidate, restore) to one immutable program revision.
+
+        Duplicate events (same event_seq and canonical event_digest) converge idempotently with changed=False.
+        Stale or conflicting events (lower/equal event_seq with different payload, or mismatched contract_digest)
+        are refused without mutating state. Restoration requires authorization, a strictly higher event_seq, and
+        current compatible dependencies in the catalog.
+        """
+        fam = _check_id(program_id, "program_id")
+        rev = str(revision or "")
+        if not rev:
+            raise CustodiumError(INVALID_REQUEST, "revision is required")
+        if action not in PROGRAM_LIFECYCLE_ACTIONS:
+            raise CustodiumError(INVALID_REQUEST, f"action must be one of {', '.join(sorted(PROGRAM_LIFECYCLE_ACTIONS))}")
+        if type(event_seq) is not int or event_seq < 1:
+            raise CustodiumError(INVALID_REQUEST, "event_seq must be a positive integer")
+        if not isinstance(contract_digest, str) or not contract_digest:
+            raise CustodiumError(INVALID_REQUEST, "contract_digest is required")
+        if not isinstance(reason, str):
+            raise CustodiumError(INVALID_REQUEST, "reason must be a string")
+        if dependency_ref is not None and not isinstance(dependency_ref, str):
+            raise CustodiumError(INVALID_REQUEST, "dependency_ref must be a string or None")
+        if not authorized:
+            raise CustodiumError(AUTHZ_DENIED, f"lifecycle action {action} for {fam}@{rev} is not authorized",
+                                 program_id=fam, revision=rev, action=action)
+
+        target_state = PROGRAM_LIFECYCLE_ACTIONS[action]
+        ev_digest = digest({
+            "program_id": fam, "revision": rev, "action": action, "event_seq": event_seq,
+            "contract_digest": contract_digest, "reason": reason, "dependency_ref": dependency_ref,
+        })
+        with self._tx() as db:
+            row = db.execute(
+                "SELECT manifest, contract_digest, state FROM programs WHERE program_id=? AND revision=?",
+                (fam, rev),
+            ).fetchone()
+            if row is None:
+                raise CustodiumError(NOT_FOUND, f"program {fam} revision {rev} does not exist",
+                                     program_id=fam, revision=rev)
+            if row["contract_digest"] != contract_digest:
+                raise CustodiumError(
+                    STALE_CONTRACT,
+                    f"lifecycle event contract_digest does not match {fam}@{rev}",
+                    program_id=fam, revision=rev,
+                    expected_contract_digest=row["contract_digest"], provided_contract_digest=contract_digest,
+                )
+            lc = db.execute(
+                "SELECT state, event_seq, event_digest FROM program_lifecycle WHERE program_id=? AND revision=?",
+                (fam, rev),
+            ).fetchone()
+            if lc is not None:
+                if event_seq == lc["event_seq"] and ev_digest == lc["event_digest"]:
+                    return {
+                        "program_id": fam, "revision": rev, "state": lc["state"], "event_seq": lc["event_seq"],
+                        "contract_digest": row["contract_digest"], "event_digest": lc["event_digest"],
+                        "changed": False, "duplicate": True,
+                    }
+                if event_seq <= lc["event_seq"]:
+                    raise CustodiumError(
+                        STALE_CONTRACT,
+                        f"stale or conflicting lifecycle event for {fam}@{rev}: seq {event_seq} <= current {lc['event_seq']}",
+                        program_id=fam, revision=rev, current_event_seq=lc["event_seq"],
+                        provided_event_seq=event_seq, current_state=lc["state"],
+                    )
+            if action == "restore":
+                manifest = json.loads(row["manifest"])
+                sigs = manifest.get("interface_signatures") or {}
+                requires = manifest.get("requires") or []
+                for iid in requires:
+                    irow = db.execute("SELECT signature_digest FROM interfaces WHERE interface_id=?", (iid,)).fetchone()
+                    if irow is None or irow["signature_digest"] != sigs.get(iid):
+                        raise CustodiumError(
+                            INCOMPATIBLE_OPERATION,
+                            f"cannot restore {fam}@{rev}: required interface {iid} is missing or changed",
+                            program_id=fam, revision=rev, interface_id=iid,
+                        )
+                op_rows = db.execute(
+                    "SELECT c.project_id, r.exec FROM operation_current c "
+                    "JOIN operation_revisions r ON r.rev_id=c.rev_id "
+                    "JOIN projects p ON p.project_id=c.project_id "
+                    "WHERE c.state='active' AND p.state='active'"
+                ).fetchall()
+                by_project: dict[str, set[str]] = {}
+                for op_r in op_rows:
+                    ex = json.loads(op_r["exec"])
+                    impl = ex.get("implements")
+                    if impl in sigs and digest(signature(ex)) == sigs[impl]:
+                        by_project.setdefault(op_r["project_id"], set()).add(impl)
+                req_set = set(requires)
+                if not any(req_set.issubset(impls) for impls in by_project.values()):
+                    raise CustodiumError(
+                        INCOMPATIBLE_OPERATION,
+                        f"cannot restore {fam}@{rev}: no active project provides compatible operations for {sorted(req_set)}",
+                        program_id=fam, revision=rev, requires=sorted(req_set),
+                    )
+            stamp = now()
+            db.execute("UPDATE programs SET state=? WHERE program_id=? AND revision=?", (target_state, fam, rev))
+            db.execute(
+                "INSERT INTO program_lifecycle (program_id, revision, state, event_seq, contract_digest, "
+                "event_digest, reason, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(program_id, revision) DO UPDATE SET state=excluded.state, "
+                "event_seq=excluded.event_seq, contract_digest=excluded.contract_digest, "
+                "event_digest=excluded.event_digest, reason=excluded.reason, updated_at=excluded.updated_at",
+                (fam, rev, target_state, event_seq, contract_digest, ev_digest, reason, stamp),
+            )
+            outbox_kind = "program_restored" if action == "restore" else f"program_{target_state}"
+            event = {
+                "kind": outbox_kind, "program_id": fam, "revision": rev, "action": action,
+                "state": target_state, "event_seq": event_seq, "contract_digest": contract_digest, "reason": reason,
+            }
+            if dependency_ref is not None:
+                event["dependency_ref"] = dependency_ref
+            self._emit(db, event)
+        return {
+            "program_id": fam, "revision": rev, "state": target_state, "event_seq": event_seq,
+            "contract_digest": contract_digest, "event_digest": ev_digest, "changed": True, "duplicate": False,
+        }
 
     def _program_contract(self, manifest: dict, source: str):
         fam = _check_id(manifest.get("program_id"), "program_id")
