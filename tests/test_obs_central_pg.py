@@ -23,6 +23,9 @@ psycopg = pytest.importorskip("psycopg")
 
 from conftest import ALICE
 from custodium.obs_central_pg import (
+    DEFAULT_LOCK_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    IngestTimeoutError,
     InvariantViolationError,
     PostgresCentralIngestStore,
     ProducerAuthError,
@@ -611,4 +614,128 @@ def test_pg_c133_blocked_ingest_linearized_with_concurrent_revocation(pg_cluster
         assert (
             con.execute("SELECT COUNT(*) FROM obs_canonical_facts WHERE producer_id = 'prod-lin'").fetchone()[0] == 0
         )
+
+
+def test_pg_c142_timeout_parameter_validation(pg_cluster) -> None:
+    store = PostgresCentralIngestStore(pg_cluster["ingestor_dsn"])
+    assert store.statement_timeout_ms == DEFAULT_STATEMENT_TIMEOUT_MS == 8000
+    assert store.lock_timeout_ms == DEFAULT_LOCK_TIMEOUT_MS == 2000
+
+    for bad in (0, -1, -100, True, False, 1.5, "100", None):
+        with pytest.raises(ValueError, match="statement_timeout_ms"):
+            PostgresCentralIngestStore(pg_cluster["ingestor_dsn"], statement_timeout_ms=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="lock_timeout_ms"):
+            PostgresCentralIngestStore(pg_cluster["ingestor_dsn"], lock_timeout_ms=bad)  # type: ignore[arg-type]
+
+
+def test_pg_c142_lock_and_statement_timeout_abort_and_spool_replay_converges(
+    pg_cluster, gateway, catalog, tmp_path: Path
+) -> None:
+    from custodium.obs_central_pg import _advisory_lock_key
+
+    # Use an isolated database in the same PG 16 cluster so verify_central_invariants
+    # can prove full VERIFIED_AGAINST_SPOOLS coverage cleanly.
+    admin_base = f"host={pg_cluster['sock_dir']} user=obs_admin dbname=postgres"
+    with psycopg.connect(admin_base, autocommit=True) as con:
+        con.execute("CREATE DATABASE obs_c142_pg OWNER obs_admin")
+    c142_admin_dsn = f"host={pg_cluster['sock_dir']} user=obs_admin dbname=obs_c142_pg"
+    c142_ingestor_dsn = f"host={pg_cluster['sock_dir']} user=obs_ingestor dbname=obs_c142_pg"
+    c142_reader_dsn = f"host={pg_cluster['sock_dir']} user=obs_reader dbname=obs_c142_pg"
+
+    provision_central_schema(
+        c142_admin_dsn,
+        ingestor_role="obs_ingestor",
+        reader_role="obs_reader",
+    )
+    tok = enroll_producer(c142_admin_dsn, "prod-c142-pg")
+
+    # 1. Execute ONE actual Custodium fixture runtime invocation and capture fixed-H spool
+    res = gateway.execute(
+        ALICE,
+        {
+            "program_id": "items.titles",
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 2, "page_size": 2},
+        },
+    )
+    assert res["state"] == "succeeded"
+
+    cat_path = Path(catalog.path)
+    con_cat = sqlite3.connect(str(cat_path))
+    inv_before = con_cat.execute("SELECT COUNT(*) FROM invocations").fetchone()[0]
+    con_cat.close()
+    assert inv_before == 1
+
+    spool_dir = tmp_path / "c142_pg_spool"
+    spool_path, payload = capture_export_spool(
+        cat_path,
+        spool_dir,
+        producer_id="prod-c142-pg",
+        incarnation="inc-c142-pg-1",
+        since=0,
+    )
+    assert spool_path.is_file()
+
+    ns_k1, ns_k2 = _advisory_lock_key(
+        payload["producer_id"],
+        payload.get("stream", "invocations"),
+        payload["incarnation"],
+        payload["reader_revision"],
+    )
+
+    # 2. Hold conflicting namespace advisory lock in a separate PG connection:
+    #    a) lock_timeout (55P03) triggers first when lock_timeout_ms < statement_timeout_ms
+    #    b) statement_timeout (57014) triggers first when statement_timeout_ms < lock_timeout_ms
+    store_lock_to = PostgresCentralIngestStore(
+        c142_ingestor_dsn,
+        statement_timeout_ms=2000,
+        lock_timeout_ms=150,
+    )
+    store_stmt_to = PostgresCentralIngestStore(
+        c142_ingestor_dsn,
+        statement_timeout_ms=150,
+        lock_timeout_ms=2000,
+    )
+    with psycopg.connect(c142_admin_dsn, autocommit=False) as holder:
+        with holder.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (ns_k1, ns_k2))
+
+        with pytest.raises(IngestTimeoutError, match="55P03"):
+            store_lock_to.ingest(payload, bearer_token=tok)
+
+        with pytest.raises(IngestTimeoutError, match="57014"):
+            store_stmt_to.ingest(payload, bearer_token=tok)
+
+        # Zero unauthorized writes committed while locked/aborted
+        with psycopg.connect(c142_reader_dsn) as con:
+            assert con.execute("SELECT COUNT(*) FROM obs_exports").fetchone()[0] == 0
+            assert con.execute("SELECT COUNT(*) FROM obs_canonical_facts").fetchone()[0] == 0
+            assert con.execute("SELECT COUNT(*) FROM obs_export_memberships").fetchone()[0] == 0
+
+        # Release conflicting lock
+        holder.rollback()
+
+    # 3. Replay exact same retained spool -> converges cleanly with zero business redispatch
+    ack = store_lock_to.ingest(payload, bearer_token=tok)
+    assert ack["status"] == "accepted"
+    verify_exact_ack(spool_path, ack)
+
+    # Idempotent second replay also converges cleanly
+    replay_ack = store_lock_to.ingest(payload, bearer_token=tok)
+    assert replay_ack["status"] == "duplicate_converged"
+    verify_exact_ack(spool_path, replay_ack)
+
+    # Prove zero business redispatch
+    con_cat = sqlite3.connect(str(cat_path))
+    assert con_cat.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 1
+    con_cat.close()
+
+    # Independent read-only invariant verifier confirms VERIFIED_AGAINST_SPOOLS
+    inv_receipt = verify_central_invariants(
+        c142_reader_dsn,
+        expected_spools=[spool_path],
+    )
+    assert inv_receipt["ok"] is True
+    assert inv_receipt["content_digest_coverage"] == "VERIFIED_AGAINST_SPOOLS"
+    assert inv_receipt["spools_verified"] == 1
+    assert inv_receipt["exports_checked"] == 1
 

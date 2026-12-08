@@ -33,8 +33,16 @@ from .obs_export import (
 )
 
 
+DEFAULT_STATEMENT_TIMEOUT_MS = 8000
+DEFAULT_LOCK_TIMEOUT_MS = 2000
+
+
 class ProducerAuthError(Exception):
     """Raised when a central OBS-01 ingest caller fails token, producer-binding, or stream authorization."""
+
+
+class IngestTimeoutError(TimeoutError):
+    """Raised when PostgreSQL aborts an ingest transaction due to lock_timeout (55P03) or statement_timeout (57014)."""
 
 
 class InvariantViolationError(Exception):
@@ -272,8 +280,20 @@ def revoke_producer(admin_dsn: str, producer_id: str) -> None:
 class PostgresCentralIngestStore:
     """Authenticated, concurrent-safe PostgreSQL central ingest for OBS-01 export batches."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+        lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    ) -> None:
+        if type(statement_timeout_ms) is not int or statement_timeout_ms <= 0:
+            raise ValueError("statement_timeout_ms must be a positive integer")
+        if type(lock_timeout_ms) is not int or lock_timeout_ms <= 0:
+            raise ValueError("lock_timeout_ms must be a positive integer")
         self.dsn = dsn
+        self.statement_timeout_ms = statement_timeout_ms
+        self.lock_timeout_ms = lock_timeout_ms
 
     def _connect(self):
         psycopg, _, dict_row = _import_psycopg()
@@ -322,13 +342,25 @@ class PostgresCentralIngestStore:
                     f"producer {producer_id!r} not authorized for stream {stream!r}"
                 )
 
+        psycopg, sql, _ = _import_psycopg()
         with self._connect() as con:
             try:
                 with con.cursor() as cur:
                     # 0. Pin READ COMMITTED before the first SELECT so post-lock auth recheck
                     #    always reads a fresh statement snapshot even if the role/server defaults
-                    #    to REPEATABLE READ (C134/C283).
+                    #    to REPEATABLE READ (C134/C283), and enforce real PostgreSQL transaction-local
+                    #    statement_timeout and lock_timeout so synchronous DB work is bounded (C142).
                     cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    cur.execute(
+                        sql.SQL("SET LOCAL statement_timeout = {}").format(
+                            sql.Literal(f"{self.statement_timeout_ms}ms")
+                        )
+                    )
+                    cur.execute(
+                        sql.SQL("SET LOCAL lock_timeout = {}").format(
+                            sql.Literal(f"{self.lock_timeout_ms}ms")
+                        )
+                    )
 
                     # 1. Fast-fail unauthenticated/mismatched callers before acquiring any lock
                     _check_producer_auth(cur)
@@ -466,6 +498,12 @@ class PostgresCentralIngestStore:
                         )
                 con.commit()
                 return {"status": "accepted", **receipt}
+            except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+                con.rollback()
+                sqlstate = getattr(exc, "sqlstate", None)
+                if isinstance(exc, psycopg.errors.LockNotAvailable) or sqlstate == "55P03":
+                    raise IngestTimeoutError("postgres lock_timeout exceeded (55P03)") from None
+                raise IngestTimeoutError("postgres statement_timeout exceeded (57014)") from None
             except BaseException:
                 con.rollback()
                 raise

@@ -574,5 +574,190 @@ def test_http_request_timeout_504_and_zero_db_writes(pg_cluster, monkeypatch: py
     )
     resp = client.post("/v1/obs/exports", json=batch, headers=auth)
     assert resp.status_code == 504
-    assert resp.json() == {"error": "request_timeout"}
+    assert resp.json() == {"error": "request_timeout", "outcome": "unknown"}
     assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_c142_timeout_and_concurrency_parameter_validation(pg_cluster) -> None:
+    dsn = pg_cluster["ingestor_dsn"]
+    for bad in (0, -1, True, False, 1.5, "8", None):
+        with pytest.raises(ValueError, match="statement_timeout_ms"):
+            create_obs_ingest_app(dsn, statement_timeout_ms=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="lock_timeout_ms"):
+            create_obs_ingest_app(dsn, lock_timeout_ms=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_concurrent_ingests"):
+            create_obs_ingest_app(dsn, max_concurrent_ingests=bad)  # type: ignore[arg-type]
+
+
+def test_http_c142_real_pg_lock_timeout_504_unknown_and_spool_replay(
+    pg_cluster, gateway, catalog, tmp_path: Path
+) -> None:
+    from custodium.obs_central_pg import _advisory_lock_key
+
+    admin_base = f"host={pg_cluster['sock_dir']} user=obs_admin dbname=postgres"
+    with psycopg.connect(admin_base, autocommit=True) as con:
+        con.execute("CREATE DATABASE obs_c142_http OWNER obs_admin")
+    c142_admin_dsn = f"host={pg_cluster['sock_dir']} user=obs_admin dbname=obs_c142_http"
+    c142_ingestor_dsn = f"host={pg_cluster['sock_dir']} user=obs_ingestor dbname=obs_c142_http"
+    c142_reader_dsn = f"host={pg_cluster['sock_dir']} user=obs_reader dbname=obs_c142_http"
+
+    provision_central_schema(
+        c142_admin_dsn,
+        ingestor_role="obs_ingestor",
+        reader_role="obs_reader",
+    )
+    tok = enroll_producer(c142_admin_dsn, "http-c142-prod")
+
+    # 1. Execute ONE actual Custodium fixture Gateway.execute invocation and capture fixed-H spool
+    res = gateway.execute(
+        ALICE,
+        {
+            "program_id": "items.titles",
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 2, "page_size": 2},
+        },
+    )
+    assert res["state"] == "succeeded"
+
+    cat_path = Path(catalog.path)
+    spool_dir = tmp_path / "http_c142_spool"
+    spool_path, payload = capture_export_spool(
+        cat_path,
+        spool_dir,
+        producer_id="http-c142-prod",
+        incarnation="http-c142-inc-1",
+        since=0,
+    )
+    raw_spool = spool_path.read_bytes()
+    headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+
+    app = create_obs_ingest_app(
+        c142_ingestor_dsn,
+        request_timeout_s=5.0,
+        statement_timeout_ms=2000,
+        lock_timeout_ms=150,
+        max_concurrent_ingests=2,
+    )
+    client = TestClient(app)
+
+    ns_k1, ns_k2 = _advisory_lock_key(
+        payload["producer_id"],
+        payload.get("stream", "invocations"),
+        payload["incarnation"],
+        payload["reader_revision"],
+    )
+
+    # 2. Hold conflicting PG advisory lock -> real SET LOCAL lock_timeout aborts in PG -> HTTP 504 unknown
+    with psycopg.connect(c142_admin_dsn, autocommit=False) as holder:
+        with holder.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (ns_k1, ns_k2))
+
+        resp_to = client.post("/v1/obs/exports", content=raw_spool, headers=headers)
+        assert resp_to.status_code == 504
+        assert resp_to.json() == {"error": "request_timeout", "outcome": "unknown"}
+        assert _db_counts(c142_reader_dsn) == (0, 0, 0)
+        assert spool_path.is_file()
+
+        holder.rollback()
+
+    # 3. Release lock and replay exact retained spool -> 200 accepted, exact ACK, VERIFIED_AGAINST_SPOOLS
+    resp_ok = client.post("/v1/obs/exports", content=raw_spool, headers=headers)
+    assert resp_ok.status_code == 200
+    ack = resp_ok.json()
+    assert ack["status"] == "accepted"
+    verify_exact_ack(spool_path, ack)
+
+    # Zero business redispatch
+    con_cat = sqlite3.connect(str(cat_path))
+    assert con_cat.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 1
+    con_cat.close()
+
+    inv_receipt = verify_central_invariants(
+        c142_reader_dsn,
+        expected_spools=[spool_path],
+    )
+    assert inv_receipt["ok"] is True
+    assert inv_receipt["content_digest_coverage"] == "VERIFIED_AGAINST_SPOOLS"
+    assert inv_receipt["spools_verified"] == 1
+
+
+def test_http_c142_bounded_concurrency_semaphore_and_504_unknown(
+    pg_cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+    import httpx
+
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-c142-conc")
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    active_count = 0
+    max_observed = 0
+    count_lock = threading.Lock()
+    real_ingest = obs_ingest_http.PostgresCentralIngestStore.ingest
+
+    def guarded_ingest(self, payload, *, bearer_token):
+        nonlocal active_count, max_observed
+        with count_lock:
+            active_count += 1
+            if active_count > max_observed:
+                max_observed = active_count
+        try:
+            if payload["incarnation"] == "inc-conc-1":
+                entered_first.set()
+                release_first.wait(timeout=3.0)
+            return real_ingest(self, payload, bearer_token=bearer_token)
+        finally:
+            with count_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(obs_ingest_http.PostgresCentralIngestStore, "ingest", guarded_ingest)
+
+    app = create_obs_ingest_app(
+        pg_cluster["ingestor_dsn"],
+        request_timeout_s=0.18,
+        statement_timeout_ms=2000,
+        lock_timeout_ms=500,
+        max_concurrent_ingests=1,
+    )
+    auth = {"Authorization": f"Bearer {tok}"}
+    batch1 = _make_sealed_batch(
+        "http-c142-conc",
+        "inc-conc-1",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-c1", "kind": "invocation", "state": "succeeded"}],
+    )
+    batch2 = _make_sealed_batch(
+        "http-c142-conc",
+        "inc-conc-2",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-c2", "kind": "invocation", "state": "succeeded"}],
+    )
+
+    async def _run_concurrent():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            t1 = asyncio.create_task(ac.post("/v1/obs/exports", json=batch1, headers=auth))
+            while not entered_first.is_set():
+                await asyncio.sleep(0.01)
+            # Second request must wait on max_concurrent_ingests=1 semaphore and time out -> 504 unknown
+            r2 = await ac.post("/v1/obs/exports", json=batch2, headers=auth)
+            release_first.set()
+            r1 = await t1
+            return r1, r2
+
+    r1, r2 = asyncio.run(_run_concurrent())
+    assert max_observed == 1
+    assert r2.status_code == 504
+    assert r2.json() == {"error": "request_timeout", "outcome": "unknown"}
+    # Request 1 either returned 200 or 504 depending on timing, and after release batch2 converges cleanly
+    assert r1.status_code in (200, 504)
+    if r1.status_code == 504:
+        assert r1.json() == {"error": "request_timeout", "outcome": "unknown"}
+
+    # Replay batch2 once slot is free -> 200 accepted
+    client = TestClient(app)
+    r2_replay = client.post("/v1/obs/exports", json=batch2, headers=auth)
+    assert r2_replay.status_code == 200
+    assert r2_replay.json()["status"] == "accepted"

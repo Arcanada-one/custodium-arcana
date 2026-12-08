@@ -17,12 +17,19 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .obs_central_pg import PostgresCentralIngestStore, ProducerAuthError
+from .obs_central_pg import (
+    DEFAULT_LOCK_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    IngestTimeoutError,
+    PostgresCentralIngestStore,
+    ProducerAuthError,
+)
 from .obs_export import IngestConflictError
 
 DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_ROWS = 5000
 DEFAULT_REQUEST_TIMEOUT_S = 10.0
+DEFAULT_MAX_CONCURRENT_INGESTS = 8
 SERVICE_NAME = "custodium-obs-ingest"
 
 
@@ -75,6 +82,9 @@ def create_obs_ingest_app(
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     max_rows: int = DEFAULT_MAX_ROWS,
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    max_concurrent_ingests: int = DEFAULT_MAX_CONCURRENT_INGESTS,
 ) -> Starlette:
     """Create the private authenticated Starlette ASGI app for OBS-01 central ingest."""
     if type(ingestor_dsn) is not str or not ingestor_dsn:
@@ -85,8 +95,19 @@ def create_obs_ingest_app(
         raise ValueError("max_rows must be a positive integer")
     if isinstance(request_timeout_s, bool) or not isinstance(request_timeout_s, (int, float)) or request_timeout_s <= 0:
         raise ValueError("request_timeout_s must be a positive number")
+    if type(statement_timeout_ms) is not int or statement_timeout_ms <= 0:
+        raise ValueError("statement_timeout_ms must be a positive integer")
+    if type(lock_timeout_ms) is not int or lock_timeout_ms <= 0:
+        raise ValueError("lock_timeout_ms must be a positive integer")
+    if type(max_concurrent_ingests) is not int or max_concurrent_ingests <= 0:
+        raise ValueError("max_concurrent_ingests must be a positive integer")
 
-    store = PostgresCentralIngestStore(ingestor_dsn)
+    store = PostgresCentralIngestStore(
+        ingestor_dsn,
+        statement_timeout_ms=statement_timeout_ms,
+        lock_timeout_ms=lock_timeout_ms,
+    )
+    ingest_semaphore = asyncio.Semaphore(max_concurrent_ingests)
 
     async def health(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "service": SERVICE_NAME}, status_code=200)
@@ -133,15 +154,35 @@ def create_obs_ingest_app(
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return JSONResponse({"error": "request_timeout"}, status_code=504)
+            return JSONResponse({"error": "request_timeout", "outcome": "unknown"}, status_code=504)
 
         try:
-            ack = await asyncio.wait_for(
-                asyncio.to_thread(store.ingest, payload, bearer_token=token),
-                timeout=remaining,
-            )
+            await asyncio.wait_for(ingest_semaphore.acquire(), timeout=remaining)
         except asyncio.TimeoutError:
-            return JSONResponse({"error": "request_timeout"}, status_code=504)
+            return JSONResponse({"error": "request_timeout", "outcome": "unknown"}, status_code=504)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            ingest_semaphore.release()
+            return JSONResponse({"error": "request_timeout", "outcome": "unknown"}, status_code=504)
+
+        ingest_task = asyncio.create_task(
+            asyncio.to_thread(store.ingest, payload, bearer_token=token)
+        )
+
+        def _release_on_done(fut: asyncio.Future) -> None:
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            finally:
+                ingest_semaphore.release()
+
+        ingest_task.add_done_callback(_release_on_done)
+
+        try:
+            ack = await asyncio.wait_for(asyncio.shield(ingest_task), timeout=remaining)
+        except (asyncio.TimeoutError, IngestTimeoutError):
+            return JSONResponse({"error": "request_timeout", "outcome": "unknown"}, status_code=504)
         except ProducerAuthError as exc:
             if _is_unauthenticated_error(exc):
                 return JSONResponse(
