@@ -56,11 +56,41 @@ def _import_psycopg():
 def _advisory_lock_key(producer_id: str, stream: str, incarnation: str, projection_version: str) -> tuple[int, int]:
     """Derive two signed 32-bit integers for pg_advisory_xact_lock(int4, int4)."""
     digest = hashlib.sha256(
-        canonical_json([producer_id, stream, incarnation, projection_version]).encode("utf-8")
+        canonical_json(["obs-ns", producer_id, stream, incarnation, projection_version]).encode("utf-8")
     ).digest()
     k1 = int.from_bytes(digest[0:4], "big", signed=True)
     k2 = int.from_bytes(digest[4:8], "big", signed=True)
     return k1, k2
+
+
+def _producer_auth_lock_key(producer_id: str) -> tuple[int, int]:
+    """Derive two signed 32-bit integers to linearize producer auth checks with revoke/rotation."""
+    digest = hashlib.sha256(canonical_json(["obs-auth", producer_id]).encode("utf-8")).digest()
+    k1 = int.from_bytes(digest[0:4], "big", signed=True)
+    k2 = int.from_bytes(digest[4:8], "big", signed=True)
+    return k1, k2
+
+
+def _verify_persisted_envelope_match(erow: dict[str, Any], envelope: dict[str, Any]) -> None:
+    """Compare ALL persisted semantic envelope fields against an obs_exports row (C260/C133)."""
+    checks = (
+        ("export_id", str(erow["export_id"]), str(envelope["export_id"])),
+        ("producer_id", str(erow["producer_id"]), str(envelope["producer_id"])),
+        ("incarnation", str(erow["incarnation"]), str(envelope["incarnation"])),
+        ("reader_revision", str(erow["reader_revision"]), str(envelope["reader_revision"])),
+        ("since", int(erow["since_seq"]), int(envelope["since"])),
+        ("cutoff_h", int(erow["cutoff_h"]), int(envelope["cutoff_h"])),
+        ("count", int(erow["fact_count"]), int(envelope["count"])),
+        ("manifest_digest", str(erow["manifest_digest"]), str(envelope["manifest_digest"])),
+        ("content_digest", str(erow["content_digest"]), str(envelope["content_digest"])),
+        ("prefix_status", str(erow["prefix_status"]), str(envelope["prefix_status"])),
+    )
+    for field, stored, expected in checks:
+        if stored != expected:
+            raise IngestConflictError(
+                f"persisted_envelope_mismatch: export_id={erow['export_id']} "
+                f"{field}={stored!r} != {expected!r}"
+            )
 
 
 def _validate_persisted_receipt_row(row: dict[str, Any]) -> None:
@@ -206,8 +236,10 @@ def enroll_producer(
     token_hash = sha256_text(raw_token)
 
     psycopg, _, _ = _import_psycopg()
+    auth_k1, auth_k2 = _producer_auth_lock_key(producer_id)
     with psycopg.connect(admin_dsn, autocommit=False) as con:
         with con.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (auth_k1, auth_k2))
             cur.execute(
                 """
                 INSERT INTO obs_producers (producer_id, token_sha256, allowed_streams, revoked_at)
@@ -224,10 +256,12 @@ def enroll_producer(
 
 
 def revoke_producer(admin_dsn: str, producer_id: str) -> None:
-    """Revoke an enrolled producer without deleting historical export receipts."""
+    """Revoke an enrolled producer without deleting historical export receipts, linearized with ingest."""
     psycopg, _, _ = _import_psycopg()
+    auth_k1, auth_k2 = _producer_auth_lock_key(producer_id)
     with psycopg.connect(admin_dsn, autocommit=False) as con:
         with con.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (auth_k1, auth_k2))
             cur.execute(
                 "UPDATE obs_producers SET revoked_at = NOW() WHERE producer_id = %s",
                 (producer_id,),
@@ -266,55 +300,52 @@ class PostgresCentralIngestStore:
         member_count = len(facts)
         presented_hash = sha256_text(bearer_token)
         lock_k1, lock_k2 = _advisory_lock_key(producer_id, stream, incarnation, projection_version)
+        auth_k1, auth_k2 = _producer_auth_lock_key(producer_id)
+
+        def _check_producer_auth(cur) -> None:
+            cur.execute(
+                "SELECT producer_id, token_sha256, allowed_streams, revoked_at "
+                "FROM obs_producers WHERE token_sha256 = %s",
+                (presented_hash,),
+            )
+            prow = cur.fetchone()
+            if prow is None or not hmac.compare_digest(str(prow["token_sha256"]), presented_hash):
+                raise ProducerAuthError("unknown producer token")
+            if prow["revoked_at"] is not None:
+                raise ProducerAuthError(f"producer {prow['producer_id']} is revoked")
+            if str(prow["producer_id"]) != producer_id:
+                raise ProducerAuthError(
+                    f"authenticated producer {prow['producer_id']!r} cannot ingest for {producer_id!r}"
+                )
+            if stream not in list(prow["allowed_streams"]):
+                raise ProducerAuthError(
+                    f"producer {producer_id!r} not authorized for stream {stream!r}"
+                )
 
         with self._connect() as con:
             try:
                 with con.cursor() as cur:
-                    # 1. Authenticate producer token, active status, producer binding, and stream grant
-                    cur.execute(
-                        "SELECT producer_id, token_sha256, allowed_streams, revoked_at "
-                        "FROM obs_producers WHERE token_sha256 = %s",
-                        (presented_hash,),
-                    )
-                    prow = cur.fetchone()
-                    if prow is None or not hmac.compare_digest(str(prow["token_sha256"]), presented_hash):
-                        raise ProducerAuthError("unknown producer token")
-                    if prow["revoked_at"] is not None:
-                        raise ProducerAuthError(f"producer {prow['producer_id']} is revoked")
-                    if str(prow["producer_id"]) != producer_id:
-                        raise ProducerAuthError(
-                            f"authenticated producer {prow['producer_id']!r} cannot ingest for {producer_id!r}"
-                        )
-                    if stream not in list(prow["allowed_streams"]):
-                        raise ProducerAuthError(
-                            f"producer {producer_id!r} not authorized for stream {stream!r}"
-                        )
+                    # 1. Fast-fail unauthenticated/mismatched callers before acquiring any lock
+                    _check_producer_auth(cur)
 
-                    # 2. Serialize concurrent overlapping writers for the same projection namespace
+                    # 2. Serialize concurrent overlapping writers for the same projection namespace,
+                    #    then acquire shared producer auth lock and recheck authorization at write admission
+                    #    so concurrent revoke_producer / rotation is strictly linearized (C133).
                     cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (lock_k1, lock_k2))
+                    cur.execute("SELECT pg_advisory_xact_lock_shared(%s, %s)", (auth_k1, auth_k2))
+                    _check_producer_auth(cur)
 
-                    # 3. Check duplicate export_id: verify metadata, strict 6-field receipt_json, and memberships
+                    # 3. Check duplicate export_id: verify ALL persisted semantic envelope fields
+                    #    (including prefix_status), strict 6-field receipt_json, and memberships (C260/C133).
                     cur.execute(
                         "SELECT export_id, producer_id, incarnation, reader_revision, since_seq, cutoff_h, "
-                        "fact_count, manifest_digest, content_digest, receipt_json "
+                        "fact_count, manifest_digest, content_digest, prefix_status, receipt_json "
                         "FROM obs_exports WHERE export_id = %s",
                         (export_id,),
                     )
                     existing = cur.fetchone()
                     if existing is not None:
-                        if not (
-                            existing["producer_id"] == producer_id
-                            and existing["reader_revision"] == projection_version
-                            and int(existing["since_seq"]) == since
-                            and existing["content_digest"] == content_digest
-                            and existing["manifest_digest"] == manifest_digest
-                            and int(existing["cutoff_h"]) == cutoff_h
-                            and int(existing["fact_count"]) == member_count
-                            and existing["incarnation"] == incarnation
-                        ):
-                            raise IngestConflictError(
-                                f"export_id {export_id} already committed with different content or manifest digest"
-                            )
+                        _verify_persisted_envelope_match(existing, payload)
                         _validate_persisted_receipt_row(existing)
                         cur.execute(
                             "SELECT m.member_order, m.producer_id, m.stream, m.incarnation, "
@@ -476,23 +507,29 @@ def verify_central_invariants(
     dsn: str,
     *,
     expected_spools: Iterable[dict | Path | str] | None = None,
+    _after_exports_enum_hook: Any | None = None,
 ) -> dict[str, Any]:
     """Read-only invariant verifier for central PostgreSQL stores (usable under reader_role and post-restore).
 
-    Independent of any legacy SQLite table. Checks every export receipt (all six fields), export_id,
-    range, membership scope/order/seq, fact_digest, manifest_digest, absence of unreferenced canonical facts,
-    and exact agreement with any retained authenticated spools supplied for restore qualification.
+    Runs in one fixed REPEATABLE READ READ ONLY snapshot (C260/C133) so concurrent writes cannot skew
+    counts or coverage. Independent of any legacy SQLite table. Checks every export receipt (all six fields),
+    export_id, range, membership scope/order/seq, fact_digest, manifest_digest, absence of unreferenced
+    canonical facts, and exact agreement (all persisted semantic fields including prefix_status) with any
+    retained authenticated spools supplied. Without expected_spools, labels full content-digest coverage
+    explicitly as NOT_VERIFIED.
     """
     psycopg, _, dict_row = _import_psycopg()
     with psycopg.connect(dsn, autocommit=False, row_factory=dict_row) as con:
         with con.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute(
                 "SELECT export_id, producer_id, incarnation, reader_revision, since_seq, cutoff_h, "
                 "fact_count, manifest_digest, content_digest, prefix_status, receipt_json "
                 "FROM obs_exports ORDER BY export_id ASC"
             )
             exports = cur.fetchall()
+            if _after_exports_enum_hook is not None:
+                _after_exports_enum_hook()
             exports_by_id: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
             total_memberships = 0
 
@@ -610,6 +647,7 @@ def verify_central_invariants(
             physical = int(cur.fetchone()["n"])
 
             spools_verified = 0
+            verified_ids: set[str] = set()
             if expected_spools is not None:
                 for item in expected_spools:
                     spool = verify_spool_file(Path(item)) if isinstance(item, (str, Path)) else validate_export_envelope(item)
@@ -617,20 +655,27 @@ def verify_central_invariants(
                     if eid not in exports_by_id:
                         raise InvariantViolationError(f"missing_expected_spool: export_id={eid}")
                     erow, committed_facts = exports_by_id[eid]
-                    if (
-                        str(erow["content_digest"]) != spool["content_digest"]
-                        or str(erow["manifest_digest"]) != spool["manifest_digest"]
-                        or int(erow["cutoff_h"]) != spool["cutoff_h"]
-                        or int(erow["fact_count"]) != spool["count"]
-                    ):
-                        raise InvariantViolationError(f"spool_receipt_mismatch: export_id={eid}")
+                    try:
+                        _verify_persisted_envelope_match(erow, spool)
+                    except IngestConflictError as exc:
+                        raise InvariantViolationError(str(exc)) from None
                     if [canonical_json(f) for f in committed_facts] != [canonical_json(f) for f in spool["facts"]]:
                         raise InvariantViolationError(f"spool_facts_mismatch: export_id={eid}")
                     spools_verified += 1
+                    verified_ids.add(eid)
+
+            if expected_spools is None:
+                content_digest_coverage = "NOT_VERIFIED"
+            elif verified_ids == set(exports_by_id.keys()):
+                content_digest_coverage = "VERIFIED_AGAINST_SPOOLS"
+            else:
+                content_digest_coverage = "PARTIAL_NOT_VERIFIED"
 
         con.rollback()
     return {
         "ok": True,
+        "snapshot_isolation": "REPEATABLE READ READ ONLY",
+        "content_digest_coverage": content_digest_coverage,
         "exports_checked": len(exports),
         "memberships_checked": total_memberships,
         "representations_checked": representations,

@@ -442,3 +442,160 @@ def test_pg_fixture_runtime_invocation_lost_ack_and_isolated_restore_qualificati
             pg_cluster["restored_reader_dsn"],
             expected_spools=[spool_path],
         )
+
+
+def test_pg_c260_c133_prefix_only_tamper_and_content_coverage_labels(pg_cluster) -> None:
+    provision_central_schema(
+        pg_cluster["admin_dsn"],
+        ingestor_role="obs_ingestor",
+        reader_role="obs_reader",
+    )
+    tok = enroll_producer(pg_cluster["admin_dsn"], "prod-prefix")
+    store = PostgresCentralIngestStore(pg_cluster["ingestor_dsn"])
+
+    env = _make_sealed_batch(
+        "prod-prefix",
+        "inc-prefix",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-p1", "kind": "invocation", "state": "succeeded"}],
+    )
+    assert store.ingest(env, bearer_token=tok)["status"] == "accepted"
+
+    # Without expected_spools, verifier MUST explicitly label full content-digest coverage NOT_VERIFIED
+    rec_no_spools = verify_central_invariants(pg_cluster["reader_dsn"])
+    assert rec_no_spools["ok"] is True
+    assert rec_no_spools["snapshot_isolation"] == "REPEATABLE READ READ ONLY"
+    assert rec_no_spools["content_digest_coverage"] == "NOT_VERIFIED"
+
+    # Prefix-only tamper (receipt_json, manifest_digest, content_digest, and facts unchanged):
+    # BOTH live duplicate replay AND spool-backed invariant verifier MUST refuse!
+    with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as con:
+        con.execute(
+            "UPDATE obs_exports SET prefix_status = 'TAMPERED_PREFIX' WHERE export_id = %s",
+            (env["export_id"],),
+        )
+    try:
+        with pytest.raises(IngestConflictError, match="persisted_envelope_mismatch.*prefix_status"):
+            store.ingest(env, bearer_token=tok)
+        with pytest.raises(InvariantViolationError, match="persisted_envelope_mismatch.*prefix_status"):
+            verify_central_invariants(pg_cluster["reader_dsn"], expected_spools=[env])
+    finally:
+        # Restore original prefix_status so subsequent tests in module-scoped DB remain clean
+        with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as con:
+            con.execute(
+                "UPDATE obs_exports SET prefix_status = %s WHERE export_id = %s",
+                (env["prefix_status"], env["export_id"]),
+            )
+
+
+def test_pg_c260_c133_repeatable_read_interleaved_ingest_coherence(pg_cluster) -> None:
+    provision_central_schema(
+        pg_cluster["admin_dsn"],
+        ingestor_role="obs_ingestor",
+        reader_role="obs_reader",
+    )
+    tok = enroll_producer(pg_cluster["admin_dsn"], "prod-snap")
+    store = PostgresCentralIngestStore(pg_cluster["ingestor_dsn"])
+
+    before_receipt = verify_central_invariants(pg_cluster["reader_dsn"])
+    interleaved_env = _make_sealed_batch(
+        "prod-snap",
+        "inc-snap",
+        0,
+        2,
+        [
+            {"seq": 1, "invocation_id": "inv-s1", "kind": "invocation", "state": "running"},
+            {"seq": 2, "invocation_id": "inv-s1", "kind": "invocation", "state": "succeeded"},
+        ],
+    )
+    hook_ran = []
+
+    def interleave_write() -> None:
+        ack = store.ingest(interleaved_env, bearer_token=tok)
+        assert ack["status"] == "accepted"
+        hook_ran.append(ack["export_id"])
+
+    # Under REPEATABLE READ READ ONLY, interleaved commit after obs_exports enumeration MUST NOT
+    # skew counters or trigger false orphan_canonical_facts in this snapshot!
+    snap_receipt = verify_central_invariants(
+        pg_cluster["reader_dsn"],
+        _after_exports_enum_hook=interleave_write,
+    )
+    assert hook_ran == [interleaved_env["export_id"]]
+    assert snap_receipt["ok"] is True
+    assert snap_receipt["exports_checked"] == before_receipt["exports_checked"]
+    assert snap_receipt["memberships_checked"] == before_receipt["memberships_checked"]
+    assert snap_receipt["representations_checked"] == before_receipt["representations_checked"]
+
+    # Subsequent read sees the committed interleaved batch coherently
+    after_receipt = verify_central_invariants(pg_cluster["reader_dsn"], expected_spools=[interleaved_env])
+    assert after_receipt["exports_checked"] == before_receipt["exports_checked"] + 1
+    assert after_receipt["representations_checked"] == before_receipt["representations_checked"] + 2
+    assert after_receipt["spools_verified"] == 1
+
+
+def test_pg_c133_blocked_ingest_linearized_with_concurrent_revocation(pg_cluster) -> None:
+    import time
+    from custodium.obs_central_pg import _advisory_lock_key
+
+    provision_central_schema(
+        pg_cluster["admin_dsn"],
+        ingestor_role="obs_ingestor",
+        reader_role="obs_reader",
+    )
+    tok = enroll_producer(pg_cluster["admin_dsn"], "prod-lin")
+    store = PostgresCentralIngestStore(pg_cluster["ingestor_dsn"])
+    env = _make_sealed_batch(
+        "prod-lin",
+        "inc-lin",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-lin-1", "kind": "invocation", "state": "succeeded"}],
+    )
+    ns_k1, ns_k2 = _advisory_lock_key("prod-lin", "invocations", "inc-lin", "obs-export/1")
+
+    errors: list[BaseException] = []
+    results: list[dict] = []
+
+    def blocked_ingest() -> None:
+        try:
+            results.append(store.ingest(env, bearer_token=tok))
+        except BaseException as exc:
+            errors.append(exc)
+
+    # Hold the namespace advisory lock so the ingest passes pre-lock auth and blocks waiting on the lock
+    with psycopg.connect(pg_cluster["admin_dsn"], autocommit=False) as holder:
+        with holder.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (ns_k1, ns_k2))
+        t = threading.Thread(target=blocked_ingest)
+        t.start()
+        # Wait until the ingest session is actually blocked waiting on the advisory lock
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as probe:
+                waiting = probe.execute(
+                    "SELECT COUNT(*) FROM pg_locks "
+                    "WHERE locktype = 'advisory' AND NOT granted AND classid = %s AND objid = %s",
+                    (ns_k1 & 0xFFFFFFFF, ns_k2 & 0xFFFFFFFF),
+                ).fetchone()[0]
+                if waiting >= 1:
+                    break
+            time.sleep(0.05)
+
+        # Concurrently revoke the producer while ingest is blocked waiting for the namespace lock
+        revoke_producer(pg_cluster["admin_dsn"], "prod-lin")
+        # Release namespace lock so blocked ingest proceeds to post-lock auth recheck
+        holder.rollback()
+
+    t.join(timeout=10)
+    assert not results
+    assert len(errors) == 1 and isinstance(errors[0], ProducerAuthError)
+    assert "revoked" in str(errors[0])
+    # Zero rows committed for the revoked producer
+    with psycopg.connect(pg_cluster["reader_dsn"]) as con:
+        assert con.execute("SELECT COUNT(*) FROM obs_exports WHERE producer_id = 'prod-lin'").fetchone()[0] == 0
+        assert (
+            con.execute("SELECT COUNT(*) FROM obs_canonical_facts WHERE producer_id = 'prod-lin'").fetchone()[0] == 0
+        )
+
