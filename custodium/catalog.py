@@ -8,6 +8,7 @@ one SQLite transaction, so a consumer either sees all three or none.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -165,8 +166,11 @@ def signature(body: dict) -> dict:
     return {k: body[k] for k in ("input_schema", "output_schema", "risk_class", "idempotency")}
 
 
+SQLITE_SYNCHRONOUS_MODES = ("OFF", "NORMAL", "FULL", "EXTRA")
+
+
 class Catalog:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, synchronous: str | None = None) -> None:
         self.path = str(path)
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
@@ -174,6 +178,19 @@ class Catalog:
         # WAL is requested, not assumed: an in-memory catalog answers "memory", and a file whose mode cannot change
         # keeps its rollback journal. Transaction recovery below is qualified for all three (C85).
         self.journal_mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        # In WAL mode, SQLite documents synchronous=NORMAL as corruption-free and process-crash durable while
+        # avoiding per-commit fsync latency (default FULL remains available via synchronous="FULL" or
+        # CUSTODIUM_SQLITE_SYNCHRONOUS=FULL when power-loss fsync per commit is required). Non-WAL rollback
+        # journals retain SQLite's default synchronous setting unless explicitly configured.
+        sync_req = synchronous if synchronous is not None else os.environ.get("CUSTODIUM_SQLITE_SYNCHRONOUS")
+        if sync_req is not None:
+            sync_mode = str(sync_req).strip().upper()
+            if sync_mode not in SQLITE_SYNCHRONOUS_MODES:
+                raise ValueError(f"synchronous must be one of {', '.join(SQLITE_SYNCHRONOUS_MODES)}")
+            self.db.execute(f"PRAGMA synchronous={sync_mode}")
+        elif str(self.journal_mode).lower() == "wal":
+            self.db.execute("PRAGMA synchronous=NORMAL")
+        self.synchronous = int(self.db.execute("PRAGMA synchronous").fetchone()[0])
         self._quarantined: str | None = None
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
@@ -430,30 +447,44 @@ class Catalog:
             return None
         return {**json.loads(row["card"]), "state": row["state"], "project_epoch": row["epoch"], "card_digest": row["card_digest"]}
 
+    @staticmethod
+    def _operation_row(r: sqlite3.Row) -> dict:
+        return {
+            "project_id": r["project_id"], "namespace": r["namespace"], "operation_id": r["operation_id"],
+            "version": r["version"], "doc": json.loads(r["doc"]), "doc_digest": r["doc_digest"],
+            "exec": json.loads(r["exec"]), "contract_digest": r["exec_digest"], "project_epoch": r["epoch"],
+        }
+
     def operations(self, project_ids: Iterable[str] | None = None) -> list[dict]:
-        rows = self._q(
-            "SELECT c.project_id, c.operation_id, c.state, r.version, r.doc, r.doc_digest, r.exec, r.exec_digest, p.namespace, p.epoch "
+        base_sql = (
+            "SELECT c.project_id, c.operation_id, c.state, r.version, r.doc, r.doc_digest, r.exec, r.exec_digest, "
+            "p.namespace, p.epoch "
             "FROM operation_current c JOIN operation_revisions r ON r.rev_id=c.rev_id "
-            "JOIN projects p ON p.project_id=c.project_id WHERE c.state='active' AND p.state='active' "
-            "ORDER BY c.project_id, c.operation_id"
-        ).fetchall()
-        wanted = set(project_ids) if project_ids is not None else None
-        out = []
-        for r in rows:
-            if wanted is not None and r["project_id"] not in wanted:
-                continue
-            out.append({
-                "project_id": r["project_id"], "namespace": r["namespace"], "operation_id": r["operation_id"],
-                "version": r["version"], "doc": json.loads(r["doc"]), "doc_digest": r["doc_digest"],
-                "exec": json.loads(r["exec"]), "contract_digest": r["exec_digest"], "project_epoch": r["epoch"],
-            })
-        return out
+            "JOIN projects p ON p.project_id=c.project_id WHERE c.state='active' AND p.state='active'"
+        )
+        if project_ids is None:
+            rows = self._q(base_sql + " ORDER BY c.project_id, c.operation_id").fetchall()
+        else:
+            wanted = sorted(set(project_ids))
+            if not wanted:
+                return []
+            placeholders = ",".join("?" * len(wanted))
+            rows = self._q(
+                f"{base_sql} AND c.project_id IN ({placeholders}) ORDER BY c.project_id, c.operation_id",
+                tuple(wanted),
+            ).fetchall()
+        return [self._operation_row(r) for r in rows]
 
     def operation(self, pid: str, oid: str) -> dict | None:
-        for op in self.operations([pid]):
-            if op["operation_id"] == oid:
-                return op
-        return None
+        row = self._q(
+            "SELECT c.project_id, c.operation_id, c.state, r.version, r.doc, r.doc_digest, r.exec, r.exec_digest, "
+            "p.namespace, p.epoch "
+            "FROM operation_current c JOIN operation_revisions r ON r.rev_id=c.rev_id "
+            "JOIN projects p ON p.project_id=c.project_id "
+            "WHERE c.project_id=? AND c.operation_id=? AND c.state='active' AND p.state='active'",
+            (pid, oid),
+        ).fetchone()
+        return self._operation_row(row) if row is not None else None
 
     # ---------------------------------------------------------------- programs
     def register_program(self, manifest: dict, source: str) -> dict:
@@ -698,10 +729,11 @@ class Catalog:
 
     def program(self, fam: str, rev: str | None = None) -> dict | None:
         if rev is None:
-            rows = [p for p in self.programs() if p["program_id"] == fam]
+            rows = self._q("SELECT * FROM programs WHERE program_id=? AND state='approved'", (fam,)).fetchall()
             if not rows:
                 return None
-            return max(rows, key=lambda p: _rev_key(p["revision"]))
+            best = max(rows, key=lambda r: _rev_key(r["revision"]))
+            return self._program_row(best)
         row = self._q("SELECT * FROM programs WHERE program_id=? AND revision=? AND state='approved'", (fam, rev)).fetchone()
         return self._program_row(row) if row else None
 

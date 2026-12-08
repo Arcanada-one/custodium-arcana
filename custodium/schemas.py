@@ -94,8 +94,17 @@ def schema_problem(schema) -> "str | None":
     return None
 
 
+@lru_cache(maxsize=512)
+def _validator_of(canonical: str) -> jsonschema.Draft202012Validator:
+    return jsonschema.Draft202012Validator(json.loads(canonical), registry=CLOSED_REGISTRY)
+
+
 def closed_validator(schema) -> jsonschema.Draft202012Validator:
-    return jsonschema.Draft202012Validator(schema, registry=CLOSED_REGISTRY)
+    try:
+        canonical = json.dumps(schema, sort_keys=True)
+    except (TypeError, ValueError):
+        return jsonschema.Draft202012Validator(schema, registry=CLOSED_REGISTRY)
+    return _validator_of(canonical)
 
 
 @lru_cache(maxsize=512)
@@ -113,3 +122,15 @@ def admit(schema: Any, what: str, code: str = INVALID_REQUEST) -> Any:
     if problem is not None:
         raise CustodiumError(code, f"{what} {problem}")
     return schema
+
+
+def admitted_validator(schema: Any, what: str, code: str = INVALID_REQUEST) -> jsonschema.Draft202012Validator:
+    """Admit schema under policy and return its cached closed Draft 2020-12 validator in one canonical pass."""
+    try:
+        canonical = json.dumps(schema, sort_keys=True)
+    except (TypeError, ValueError):
+        raise CustodiumError(code, f"{what} must be a JSON Schema object or boolean") from None
+    problem = _problem_of(canonical)
+    if problem is not None:
+        raise CustodiumError(code, f"{what} {problem}")
+    return _validator_of(canonical)

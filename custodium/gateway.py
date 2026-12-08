@@ -52,8 +52,11 @@ def _admitted(schema: Any, what: str) -> Any:
     return schemas.admit(schema, f"{what}: the stored schema is no longer admitted;", UNAVAILABLE)
 
 
+_UNSET: Any = object()
+
+
 def _validate_args(schema: dict, args: Any, what: str) -> None:
-    v = schemas.closed_validator(_admitted(schema, what))
+    v = schemas.admitted_validator(schema, f"{what}: the stored schema is no longer admitted;", UNAVAILABLE)
     errors = sorted(v.iter_errors(args), key=lambda e: list(e.path))
     if not errors:
         return
@@ -366,19 +369,36 @@ class Gateway:
         visible = self.policy.visible_projects(actor)
         if request["kind"] == "program" and not self.policy.allows_program(actor, request["program_id"]):
             raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+        op_cache: dict[tuple[str, str], dict | None] = {}
+
+        def _fresh_op(pid: str, oid: str) -> dict | None:
+            key = (pid, oid)
+            if key not in op_cache:
+                op_cache[key] = self.catalog.operation(pid, oid)
+            return op_cache[key]
+
         needs = [(s["project_id"], s["risk_class"]) for s in inv["steps"]]
         if request["kind"] == "operation":
-            op = self.catalog.operation(request["project_id"], request["operation_id"])
+            op = _fresh_op(request["project_id"], request["operation_id"])
             needs.append((request["project_id"], op["exec"]["risk_class"] if op else "read"))
-        for pid, _ in needs:
+        unique_needs = list(dict.fromkeys(needs))
+        for pid, _ in unique_needs:
             if pid not in visible:
                 raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
-        for pid, risk in needs:
+        checked_allows: set[tuple[str, str]] = set()
+        for pid, risk in unique_needs:
             if not self.policy.allows(actor, pid, risk):
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
                                      project_id=pid, needed=risk)
+            checked_allows.add((pid, risk))
         for s in inv["steps"]:
-            why = self._binding_lost(actor, s)
+            step_op = _fresh_op(s["project_id"], s["operation_id"])
+            why = self._binding_lost(
+                actor,
+                s,
+                op=step_op,
+                policy_allowed=(s["project_id"], s["risk_class"]) in checked_allows,
+            )
             if why is not None:
                 raise CustodiumError(AUTHZ_DENIED, why, project_id=s["project_id"])
 
@@ -487,7 +507,8 @@ class Gateway:
             # cancellation. A resumed write keeps its earlier possible effect.
             # C199/C62: an earlier answer of this program that lost its binding or right during this fence stops
             # this dispatch too, so the request cannot carry it.
-            why, why_pid = self._binding_lost(actor, step), pid
+            cur = self.catalog.operation(pid, op["operation_id"])
+            why, why_pid = self._binding_lost(actor, step, op=cur), pid
             if program is not None and not self.policy.allows_program(actor, request["program_id"]):
                 step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
                 raise CustodiumError(NOT_FOUND, "no visible object has this id")  # C201: grant withdrawn during the fence
@@ -495,7 +516,6 @@ class Gateway:
                 lost = earlier_lost()
                 if lost is not None:
                     why, why_pid = f"{lost[0]}; the program dispatches no further call", lost[1]
-            cur = self.catalog.operation(pid, op["operation_id"])
             if why is not None or cur is None or cur["contract_digest"] != step["contract_digest"]:
                 step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
                 if why is not None:
@@ -592,26 +612,44 @@ class Gateway:
             exc.details.setdefault("invocation_id", inv_id)
             exc.details["effects"] = _effects(steps)
             raise exc
-        self.catalog.ledger_update(inv_id, gen, state="succeeded", steps=_store_steps(steps), result=result)
-        inv = self.catalog.ledger_get(inv_id)
+        stored_steps = _store_steps(steps)
+        self.catalog.ledger_update(inv_id, gen, state="succeeded", steps=stored_steps, result=result)
+        inv_done = {
+            "invocation_id": inv_id,
+            "actor": actor.principal,
+            "request": request,
+            "state": "succeeded",
+            "steps": stored_steps,
+            "result": result,
+            "error": None,
+            "generation": gen,
+        }
         # the effects are recorded; the result is released only under the caller's rights at this moment
-        self._release_check(actor, inv)
-        return self._envelope(inv)
+        self._release_check(actor, inv_done)
+        return self._envelope(inv_done)
 
-    def _binding_lost(self, actor: Actor, step: dict) -> str | None:
+    def _binding_lost(
+        self,
+        actor: Actor,
+        step: dict,
+        *,
+        op: Any = _UNSET,
+        policy_allowed: bool = False,
+    ) -> str | None:
         """Why a recorded step's answer may no longer be used or released for this caller, or None.
 
         The same per-step rule serves the release check and a running program: the operation is still published,
         the caller still holds the effect, a step made without a binding is not relabelled once the operation is
         personal, and a personal step's binding fingerprint is unchanged. A contract change that leaves all of these
         (a reference rename, another caller's entry) does not invalidate an answer already received."""
-        op = self.catalog.operation(step["project_id"], step["operation_id"])
+        if op is _UNSET:
+            op = self.catalog.operation(step["project_id"], step["operation_id"])
         if op is None:
             # a retired project or an operation dropped from its card: current authorization can no longer be
             # established, so retirement never reopens a result. Release of historical results needs an explicit
             # governed policy, which does not exist yet.
             return "the operation that made this result is no longer published; the result is not released"
-        if not self.policy.allows(actor, step["project_id"], step["risk_class"]):
+        if not policy_allowed and not self.policy.allows(actor, step["project_id"], step["risk_class"]):
             return f"the caller may no longer use {step['risk_class']} results of project {step['project_id']}"
         if step.get("_binding") is None:
             if is_personal(op):
@@ -633,8 +671,14 @@ class Gateway:
             # the explicit 2020-12 class and the closed registry; jsonschema.validate chose the class from $schema
             # and fetched unknown references. A schema refused here (only a legacy row can reach this after the
             # pre-dispatch check) keeps the same effect handling as a malformed answer.
-            errors = next(schemas.closed_validator(_admitted(op["exec"]["output_schema"], op["operation_id"] + " output"))
-                          .iter_errors(result), None)
+            errors = next(
+                schemas.admitted_validator(
+                    op["exec"]["output_schema"],
+                    f"{op['operation_id']} output: the stored schema is no longer admitted;",
+                    UNAVAILABLE,
+                ).iter_errors(result),
+                None,
+            )
         except CustodiumError:
             errors = "policy"
         if errors is not None:
