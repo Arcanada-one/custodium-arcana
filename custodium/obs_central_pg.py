@@ -325,6 +325,11 @@ class PostgresCentralIngestStore:
         with self._connect() as con:
             try:
                 with con.cursor() as cur:
+                    # 0. Pin READ COMMITTED before the first SELECT so post-lock auth recheck
+                    #    always reads a fresh statement snapshot even if the role/server defaults
+                    #    to REPEATABLE READ (C134/C283).
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+
                     # 1. Fast-fail unauthenticated/mismatched callers before acquiring any lock
                     _check_producer_auth(cur)
 

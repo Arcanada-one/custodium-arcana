@@ -564,31 +564,44 @@ def test_pg_c133_blocked_ingest_linearized_with_concurrent_revocation(pg_cluster
         except BaseException as exc:
             errors.append(exc)
 
-    # Hold the namespace advisory lock so the ingest passes pre-lock auth and blocks waiting on the lock
-    with psycopg.connect(pg_cluster["admin_dsn"], autocommit=False) as holder:
-        with holder.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (ns_k1, ns_k2))
-        t = threading.Thread(target=blocked_ingest)
-        t.start()
-        # Wait until the ingest session is actually blocked waiting on the advisory lock
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as probe:
-                waiting = probe.execute(
-                    "SELECT COUNT(*) FROM pg_locks "
-                    "WHERE locktype = 'advisory' AND NOT granted AND classid = %s AND objid = %s",
-                    (ns_k1 & 0xFFFFFFFF, ns_k2 & 0xFFFFFFFF),
-                ).fetchone()[0]
-                if waiting >= 1:
-                    break
-            time.sleep(0.05)
+    # Force role-level default_transaction_isolation = 'repeatable read' to prove ingest's explicit
+    # READ COMMITTED prevents stale pre-lock auth snapshots (C134/C283), and assert waiting_observed!
+    with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as con:
+        con.execute("ALTER ROLE obs_ingestor SET default_transaction_isolation = 'repeatable read'")
 
-        # Concurrently revoke the producer while ingest is blocked waiting for the namespace lock
-        revoke_producer(pg_cluster["admin_dsn"], "prod-lin")
-        # Release namespace lock so blocked ingest proceeds to post-lock auth recheck
-        holder.rollback()
+    waiting_observed = False
+    try:
+        # Hold the namespace advisory lock so the ingest passes pre-lock auth and blocks waiting on the lock
+        with psycopg.connect(pg_cluster["admin_dsn"], autocommit=False) as holder:
+            with holder.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (ns_k1, ns_k2))
+            t = threading.Thread(target=blocked_ingest)
+            t.start()
+            # Wait until the ingest session is actually blocked waiting on the advisory lock
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as probe:
+                    waiting = probe.execute(
+                        "SELECT COUNT(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND NOT granted AND classid = %s AND objid = %s",
+                        (ns_k1 & 0xFFFFFFFF, ns_k2 & 0xFFFFFFFF),
+                    ).fetchone()[0]
+                    if waiting >= 1:
+                        waiting_observed = True
+                        break
+                time.sleep(0.05)
 
-    t.join(timeout=10)
+            assert waiting_observed is True, "did not observe blocked ingest waiting on advisory lock"
+            # Concurrently revoke the producer while ingest is blocked waiting for the namespace lock
+            revoke_producer(pg_cluster["admin_dsn"], "prod-lin")
+            # Release namespace lock so blocked ingest proceeds to post-lock auth recheck
+            holder.rollback()
+
+        t.join(timeout=10)
+    finally:
+        with psycopg.connect(pg_cluster["admin_dsn"], autocommit=True) as con:
+            con.execute("ALTER ROLE obs_ingestor RESET default_transaction_isolation")
+
     assert not results
     assert len(errors) == 1 and isinstance(errors[0], ProducerAuthError)
     assert "revoked" in str(errors[0])
