@@ -14,7 +14,7 @@ from custodium import TOOL_NAMES, eval_obs01, schemas
 from custodium.adapters import FixtureAdapter
 from custodium.bootstrap import fixtures_dir, load_tree
 from custodium.catalog import Catalog
-from custodium.errors import AUTHZ_DENIED, NOT_FOUND, STALE_CONTRACT, CustodiumError
+from custodium.errors import AUTHZ_DENIED, NOT_FOUND, OUTCOME_UNKNOWN, STALE_CONTRACT, CustodiumError, OutcomeUnknown
 from custodium.gateway import Gateway
 from custodium.ports import Actor, FilePolicy, MemorySecrets
 
@@ -91,26 +91,171 @@ def test_catalog_indexed_operation_operations_and_program_lookups(tmp_path):
     assert cat.program("does.not.exist") is None
 
 
-def test_catalog_synchronous_wal_default_and_explicit_overrides(tmp_path, monkeypatch):
-    # Default WAL file uses synchronous=NORMAL (1)
+def test_catalog_synchronous_wal_default_and_explicit_overrides(tmp_path):
+    # Default WAL ledger uses power-loss-durable synchronous=FULL (2)
     cat_default = Catalog(tmp_path / "default.db")
     assert cat_default.journal_mode == "wal"
-    assert cat_default.synchronous == 1
+    assert cat_default.synchronous == 2
+    assert int(cat_default.db.execute("PRAGMA synchronous").fetchone()[0]) == 2
+    cat_default.db.close()
 
-    # Explicit FULL override sets synchronous=FULL (2)
+    # Explicit opt-in synchronous="NORMAL" (1) for explicitly reconstructible read-only/fixture stores
+    cat_normal = Catalog(tmp_path / "normal.db", synchronous="NORMAL")
+    assert cat_normal.journal_mode == "wal"
+    assert cat_normal.synchronous == 1
+    assert int(cat_normal.db.execute("PRAGMA synchronous").fetchone()[0]) == 1
+    cat_normal.db.close()
+
+    # Explicit FULL override and synchronous=None both set synchronous=FULL (2)
     cat_full = Catalog(tmp_path / "full.db", synchronous="FULL")
     assert cat_full.journal_mode == "wal"
     assert cat_full.synchronous == 2
+    cat_full.db.close()
 
-    # Environment variable override honored when synchronous param omitted
-    monkeypatch.setenv("CUSTODIUM_SQLITE_SYNCHRONOUS", "FULL")
-    cat_env = Catalog(tmp_path / "env.db")
-    assert cat_env.synchronous == 2
-    monkeypatch.delenv("CUSTODIUM_SQLITE_SYNCHRONOUS")
+    cat_none = Catalog(tmp_path / "none.db", synchronous=None)
+    assert cat_none.journal_mode == "wal"
+    assert cat_none.synchronous == 2
+    cat_none.db.close()
 
-    # Invalid value fails closed
-    with pytest.raises(ValueError, match="synchronous must be one of"):
-        Catalog(tmp_path / "bad.db", synchronous="INVALID")
+    # Invalid or unsafe values fail closed (only FULL and NORMAL are permitted)
+    for bad in ("OFF", "EXTRA", "INVALID", "", 1):
+        with pytest.raises(ValueError, match="synchronous must be one of"):
+            Catalog(tmp_path / "bad.db", synchronous=bad)  # type: ignore[arg-type]
+
+
+def test_catalog_wal_full_durability_recovery_and_no_duplicate_effect(tmp_path):
+    """Under default WAL synchronous=FULL (2), committed ledger state survives reopen with zero duplicate effect."""
+    db_path = tmp_path / "durable_ledger.db"
+    write_card = {
+        "schema_version": "custodium.project/1",
+        "namespace": "demo",
+        "project_id": "proj-durable",
+        "title": "Durable write project",
+        "purpose": "Verify durable ledger recovery without duplicate effects.",
+        "owner_route": "test",
+        "operations": [
+            {
+                "operation_id": "items.create",
+                "version": "1",
+                "doc": {"title": "Create item", "purpose": "Create one item"},
+                "exec": {
+                    "direct_call": True,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"title": {"type": "string"}},
+                        "required": ["title"],
+                        "additionalProperties": False,
+                    },
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string"}},
+                        "required": ["id"],
+                        "additionalProperties": False,
+                    },
+                    "risk_class": "write_reversible",
+                    "idempotency": "unsupported",
+                    "data_class": "internal",
+                    "adapter": {"kind": "counting", "config": {}},
+                },
+            }
+        ],
+    }
+
+    class AllowAllPolicy:
+        def visible_projects(self, actor: Actor) -> set[str]:
+            return {"proj-durable"}
+
+        def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
+            return project_id == "proj-durable"
+
+        def allows_program(self, actor: Actor, program_id: str) -> bool:
+            return False
+
+    class CountingWriteAdapter:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+            self.raise_unknown = False
+
+        def invoke(self, operation: dict, args: dict, ctx):
+            self.calls.append({"operation_id": operation["operation_id"], "args": copy.deepcopy(args)})
+            if self.raise_unknown:
+                raise OutcomeUnknown("simulated crash/timeout after effect dispatch")
+            return {"id": f"item-{len(self.calls)}"}
+
+    actor = Actor("alice", "demo")
+    adapter = CountingWriteAdapter()
+
+    cat1 = Catalog(db_path)
+    assert cat1.journal_mode == "wal"
+    assert cat1.synchronous == 2
+    cat1.register_project(write_card)
+    op = cat1.operation("proj-durable", "items.create")
+    assert op is not None
+    gw1 = Gateway(cat1, AllowAllPolicy(), MemorySecrets({}), {"counting": adapter})
+
+    # 1. Committed idempotent write persists across reopen and never repeats the business effect
+    req_ok = {
+        "idempotency_key": "idem-durable-1",
+        "capability_request": {
+            "schema_version": "1",
+            "request_id": "req-durable-1",
+            "operation_id": "items.create",
+            "operation_version": "1",
+            "contract_digest": op["contract_digest"],
+            "context": {"project_id": "proj-durable", "environment": "test", "purpose": "durability"},
+            "input": {"title": "First durable item"},
+            "mandate_ref": None,
+            "trace_id": "trace-durable-1",
+        },
+    }
+    first = gw1.execute(actor, req_ok)
+    assert first["state"] == "succeeded"
+    assert len(adapter.calls) == 1
+
+    # 2. Uncertain write records outcome_unknown durably before reopen
+    adapter.raise_unknown = True
+    req_uncertain = {
+        "idempotency_key": "idem-durable-2",
+        "capability_request": {
+            "schema_version": "1",
+            "request_id": "req-durable-2",
+            "operation_id": "items.create",
+            "operation_version": "1",
+            "contract_digest": op["contract_digest"],
+            "context": {"project_id": "proj-durable", "environment": "test", "purpose": "durability"},
+            "input": {"title": "Uncertain durable item"},
+            "mandate_ref": None,
+            "trace_id": "trace-durable-2",
+        },
+    }
+    with pytest.raises(CustodiumError) as ei:
+        gw1.execute(actor, req_uncertain)
+    assert ei.value.code == OUTCOME_UNKNOWN
+    uncertain_id = ei.value.details["invocation_id"]
+    assert len(adapter.calls) == 2
+
+    # Simulate process restart by closing and reopening the WAL catalog under default FULL
+    cat1.db.close()
+    adapter.raise_unknown = False
+    cat2 = Catalog(db_path)
+    try:
+        assert cat2.journal_mode == "wal"
+        assert cat2.synchronous == 2
+        gw2 = Gateway(cat2, AllowAllPolicy(), MemorySecrets({}), {"counting": adapter})
+
+        # Replay of committed idempotent write returns persisted result with zero duplicate adapter call
+        replayed = gw2.execute(actor, req_ok)
+        assert replayed["invocation_id"] == first["invocation_id"]
+        assert replayed["result"] == first["result"]
+        assert len(adapter.calls) == 2
+
+        # Resuming the uncertain write after reopen fails closed and never repeats the uncertain effect
+        with pytest.raises(CustodiumError) as ei2:
+            gw2.execute(actor, {"mode": "resume", "invocation_id": uncertain_id})
+        assert ei2.value.code == OUTCOME_UNKNOWN
+        assert len(adapter.calls) == 2
+    finally:
+        cat2.db.close()
 
 
 def test_schema_admitted_validator_caching_and_mutation_isolation():

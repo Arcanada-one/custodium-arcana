@@ -20,6 +20,7 @@ import socket
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from importlib import resources
 from typing import Any
 
@@ -29,10 +30,10 @@ import uvicorn
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-from custodium import library_import
+from custodium import catalog as catalog_mod, library_import
 from custodium.adapters import FixtureAdapter
 from custodium.bootstrap import fixtures_dir
-from custodium.catalog import LIFECYCLE_MANAGE_SCOPE, Catalog, LifecycleAuthority
+from custodium.catalog import LIFECYCLE_MANAGE_SCOPE, Catalog, LifecycleAuthority, verify_lifecycle_authority
 from custodium.errors import (
     ARGUMENTS_REQUIRED,
     AUTHZ_DENIED,
@@ -1192,3 +1193,187 @@ def test_lib02_4_served_mcp_gateway_lifecycle_archive_refuse_restore_execute_rec
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+# ================================================================ C626: LifecycleAuthority UTC expiry & in-tx verification
+def test_c626_lifecycle_authority_expires_at_utc_instants_offsets_and_microseconds():
+    """verify_lifecycle_authority normalizes RFC 3339 instants to UTC with microsecond precision and denies at equality."""
+    now_dt = datetime(2026, 12, 8, 12, 0, 0, 500000, tzinfo=timezone.utc)
+
+    def _auth(expires_at: Any) -> LifecycleAuthority:
+        return LifecycleAuthority(
+            subject="owner/expiry-check",
+            scopes=(LIFECYCLE_MANAGE_SCOPE,),
+            verified=True,
+            expires_at=expires_at,
+        )
+
+    # Future instants (Z, lowercase z, positive/negative offsets) succeed
+    for valid_future in (
+        "2026-12-08T12:00:00.500001Z",       # 1 microsecond after now
+        "2026-12-08T12:00:00.500001z",       # lowercase z
+        "2026-12-08T14:00:00.500001+02:00",  # equivalent +02:00 offset, 1 microsecond in future
+        "2026-12-08T07:00:01-05:00",         # -05:00 offset in future
+    ):
+        subj, scope = verify_lifecycle_authority(_auth(valid_future), now_utc=now_dt)
+        assert (subj, scope) == ("owner/expiry-check", LIFECYCLE_MANAGE_SCOPE)
+
+    # Exact equality (expires_utc == now_utc) and past instants across offsets fail closed with AUTHZ_DENIED
+    for expired_or_equal in (
+        "2026-12-08T12:00:00.500000Z",       # exact equality in Z
+        "2026-12-08T14:00:00.500000+02:00",  # exact equality in +02:00
+        "2026-12-08T07:00:00.500000-05:00",  # exact equality in -05:00
+        "2026-12-08T12:00:00.499999Z",       # 1 microsecond before now
+        "2026-12-08T12:00:00Z",              # 500ms before now
+        "2026-12-08T13:59:59+02:00",         # 1.5s before now despite larger wall-clock hour string
+    ):
+        with pytest.raises(CustodiumError) as ei:
+            verify_lifecycle_authority(_auth(expired_or_equal), now_utc=now_dt)
+        assert ei.value.code == AUTHZ_DENIED, expired_or_equal
+
+    # Non-expiring authority allowed only when issuer profile enables allow_no_expiry=True
+    assert verify_lifecycle_authority(_auth(None), now_utc=now_dt, allow_no_expiry=True) == (
+        "owner/expiry-check", LIFECYCLE_MANAGE_SCOPE,
+    )
+    with pytest.raises(CustodiumError) as ei:
+        verify_lifecycle_authority(_auth(None), now_utc=now_dt, allow_no_expiry=False)
+    assert ei.value.code == AUTHZ_DENIED
+
+
+def test_c626_lifecycle_authority_rejects_naive_malformed_and_non_finite_expires_at():
+    """Naive timestamps, malformed strings, non-strings, and non-finite values fail closed with AUTHZ_DENIED."""
+    now_dt = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    bad_values: list[Any] = [
+        "",
+        "   ",
+        "2099-01-01T00:00:00",             # naive (missing timezone designator)
+        "2099-01-01 00:00:00Z",            # space separator instead of T/t
+        "2099-01-01T00:00:00+0200",        # offset missing colon
+        "2099-01-01T00:00:00Z\n",          # trailing newline
+        "2099-02-30T00:00:00Z",            # invalid calendar date
+        "2099-01-01T00:00:00+25:00",       # out-of-range offset
+        "not-a-timestamp",
+        "infinity",
+        "NaN",
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        1796731200,
+        True,
+        datetime(2099, 1, 1, tzinfo=timezone.utc),
+    ]
+    for bad in bad_values:
+        auth = LifecycleAuthority(
+            subject="owner/bad-expiry",
+            scopes=(LIFECYCLE_MANAGE_SCOPE,),
+            verified=True,
+            expires_at=bad,
+        )
+        with pytest.raises(CustodiumError) as ei:
+            verify_lifecycle_authority(auth, now_utc=now_dt)
+        assert ei.value.code == AUTHZ_DENIED, repr(bad)
+
+
+def test_c626_queued_transaction_expiry_refuses_without_mutation_for_all_actions(env, monkeypatch):
+    """Authority valid before lock but expired when BEGIN IMMEDIATE acquires lock is denied with zero mutation."""
+    res_a, _, _, _ = _import_a_and_b(env)
+    cat = env["catalog"]
+    digest_a = res_a["contract_digest"]
+
+    def _snapshot() -> tuple[str, dict, int, str]:
+        prog_state = cat.db.execute(
+            "SELECT state FROM programs WHERE program_id=? AND revision=?",
+            ("items.titles", "1"),
+        ).fetchone()["state"]
+        lc = cat.program_lifecycle("items.titles", "1")
+        outbox_count = cat.db.execute("SELECT COUNT(*) AS n FROM outbox").fetchone()["n"]
+        return prog_state, lc, outbox_count, cat.catalog_revision()
+
+    def _run_queued_expiry(action: str, event_seq: int) -> None:
+        expires_iso = "2026-12-08T14:00:00.500000+02:00"  # == 2026-12-08T12:00:00.500000Z
+        t_before = datetime(2026, 12, 8, 12, 0, 0, 499999, tzinfo=timezone.utc)
+        t_at_expiry = datetime(2026, 12, 8, 12, 0, 0, 500000, tzinfo=timezone.utc)
+        clock_state = {"now": t_before, "calls": 0}
+        outer_checked = threading.Event()
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _fake_utc_now() -> datetime:
+            clock_state["calls"] += 1
+            if clock_state["calls"] == 1:
+                outer_checked.set()
+            return clock_state["now"]
+
+        monkeypatch.setattr(catalog_mod, "utc_now", _fake_utc_now)
+
+        before = _snapshot()
+        auth = LifecycleAuthority(
+            subject="owner/queued-expiry",
+            scopes=(LIFECYCLE_MANAGE_SCOPE,),
+            verified=True,
+            expires_at=expires_iso,
+        )
+
+        def _holder() -> None:
+            with cat._tx():
+                lock_held.set()
+                release_lock.wait(timeout=5)
+
+        outcome: dict[str, Any] = {}
+
+        def _contender() -> None:
+            try:
+                cat.apply_program_lifecycle_event(
+                    "items.titles",
+                    "1",
+                    action=action,
+                    event_seq=event_seq,
+                    contract_digest=digest_a,
+                    authority=auth,
+                    reason=f"queued_expiry_{action}",
+                )
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+
+        t_hold = threading.Thread(target=_holder)
+        t_hold.start()
+        assert lock_held.wait(timeout=5)
+
+        t_wait = threading.Thread(target=_contender)
+        t_wait.start()
+        # Wait until outer verify_lifecycle_authority succeeded at t_before and thread is queued for BEGIN IMMEDIATE
+        assert outer_checked.wait(timeout=5)
+        time.sleep(0.02)
+        clock_state["now"] = t_at_expiry
+        release_lock.set()
+
+        t_hold.join(timeout=5)
+        t_wait.join(timeout=5)
+
+        assert isinstance(outcome.get("exc"), CustodiumError)
+        assert outcome["exc"].code == AUTHZ_DENIED
+        assert clock_state["calls"] >= 2
+        assert _snapshot() == before
+
+    # 1. Denied archive (while approved): zero mutation
+    _run_queued_expiry("archive", event_seq=1)
+
+    # 2. Denied invalidate (while approved): zero mutation
+    _run_queued_expiry("invalidate", event_seq=1)
+
+    # Archive legitimately so restore is a real state-changing transition, then deny queued restore
+    monkeypatch.setattr(catalog_mod, "utc_now", lambda: datetime(2026, 12, 8, 11, 0, 0, tzinfo=timezone.utc))
+    archived = cat.apply_program_lifecycle_event(
+        "items.titles",
+        "1",
+        action="archive",
+        event_seq=1,
+        contract_digest=digest_a,
+        authority=LIFECYCLE_OWNER,
+        reason="legit_archive_before_restore_expiry_probe",
+    )
+    assert archived["state"] == "archived"
+
+    # 3. Denied restore (while archived): zero mutation
+    _run_queued_expiry("restore", event_seq=2)
+

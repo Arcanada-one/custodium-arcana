@@ -32,6 +32,34 @@ RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privil
 IDEMPOTENCY = {"read_only", "target_key", "reconcile_only", "unsupported"}
 PROGRAM_LIFECYCLE_ACTIONS = {"archive": "archived", "invalidate": "invalidated", "restore": "approved"}
 LIFECYCLE_MANAGE_SCOPE = "custodium.lifecycle:manage"
+_RFC3339_AWARE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+)
+
+
+def utc_now() -> datetime:
+    """Return current wall-clock instant as a timezone-aware UTC datetime with microsecond precision."""
+    return datetime.now(timezone.utc)
+
+
+def _parse_utc_instant(value: Any, *, details: dict[str, Any]) -> datetime:
+    """Parse a finite RFC 3339 / ISO-8601 aware timestamp into a normalized UTC datetime.
+
+    Requires an explicit timezone designator (Z, z, +HH:MM, or -HH:MM). Rejects naive timestamps,
+    malformed strings, non-strings, and non-finite or out-of-range values with AUTHZ_DENIED.
+    """
+    if not isinstance(value, str) or not _RFC3339_AWARE_RE.match(value):
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expires_at is invalid", **details)
+    try:
+        parsed = datetime.fromisoformat(value.upper())
+    except ValueError:
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expires_at is invalid", **details) from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expires_at is missing timezone", **details)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expires_at is out of range", **details) from None
 
 
 @dataclass(frozen=True)
@@ -52,10 +80,16 @@ def verify_lifecycle_authority(
     program_id: str | None = None,
     revision: str | None = None,
     action: str | None = None,
+    now_utc: datetime | None = None,
+    allow_no_expiry: bool = True,
 ) -> tuple[str, str]:
     """Fail-closed verifier for program lifecycle authority.
 
     Returns (authority_subject, authority_scope) when verified, not revoked, not expired, and holding required_scope.
+    Finite ``expires_at`` values are parsed strictly as RFC 3339 / ISO-8601 aware timestamps with an explicit timezone
+    designator (``Z``, ``z``, ``+HH:MM``, ``-HH:MM``), normalized to aware UTC ``datetime`` with microsecond precision,
+    and denied at or after equality (``expires_utc <= current_utc``).
+    ``expires_at=None`` is permitted only when authorized by the issuer profile (``allow_no_expiry=True`` by default).
     Raises CustodiumError(AUTHZ_DENIED) otherwise.
     """
     details: dict[str, Any] = {}
@@ -73,8 +107,18 @@ def verify_lifecycle_authority(
         raise CustodiumError(AUTHZ_DENIED, "lifecycle authority principal is not verified", **details)
     if authority.revoked is not False:
         raise CustodiumError(AUTHZ_DENIED, "lifecycle authority has been revoked", **details)
-    if authority.expires_at is not None:
-        if not isinstance(authority.expires_at, str) or not authority.expires_at or now() >= authority.expires_at:
+    if not isinstance(allow_no_expiry, bool):
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expiry policy is invalid", **details)
+    if authority.expires_at is None:
+        if not allow_no_expiry:
+            raise CustodiumError(AUTHZ_DENIED, "lifecycle authority requires expires_at", **details)
+    else:
+        expires_utc = _parse_utc_instant(authority.expires_at, details=details)
+        current = utc_now() if now_utc is None else now_utc
+        if not isinstance(current, datetime) or current.tzinfo is None or current.utcoffset() is None:
+            raise CustodiumError(AUTHZ_DENIED, "lifecycle authority verification clock is invalid", **details)
+        current_utc = current.astimezone(timezone.utc)
+        if expires_utc <= current_utc:
             raise CustodiumError(AUTHZ_DENIED, "lifecycle authority has expired", **details)
     if not isinstance(authority.scopes, (tuple, list, set, frozenset)) or not all(
         isinstance(s, str) for s in authority.scopes
@@ -166,11 +210,17 @@ def signature(body: dict) -> dict:
     return {k: body[k] for k in ("input_schema", "output_schema", "risk_class", "idempotency")}
 
 
-SQLITE_SYNCHRONOUS_MODES = ("OFF", "NORMAL", "FULL", "EXTRA")
+SQLITE_SYNCHRONOUS_MODES = ("FULL", "NORMAL")
 
 
 class Catalog:
-    def __init__(self, path: str | Path, *, synchronous: str | None = None) -> None:
+    def __init__(self, path: str | Path, *, synchronous: str | None = "FULL") -> None:
+        sync_raw = "FULL" if synchronous is None else synchronous
+        if not isinstance(sync_raw, str):
+            raise ValueError(f"synchronous must be one of {', '.join(SQLITE_SYNCHRONOUS_MODES)}")
+        sync_mode = sync_raw.strip().upper()
+        if sync_mode not in SQLITE_SYNCHRONOUS_MODES:
+            raise ValueError(f"synchronous must be one of {', '.join(SQLITE_SYNCHRONOUS_MODES)}")
         self.path = str(path)
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
@@ -178,18 +228,9 @@ class Catalog:
         # WAL is requested, not assumed: an in-memory catalog answers "memory", and a file whose mode cannot change
         # keeps its rollback journal. Transaction recovery below is qualified for all three (C85).
         self.journal_mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-        # In WAL mode, SQLite documents synchronous=NORMAL as corruption-free and process-crash durable while
-        # avoiding per-commit fsync latency (default FULL remains available via synchronous="FULL" or
-        # CUSTODIUM_SQLITE_SYNCHRONOUS=FULL when power-loss fsync per commit is required). Non-WAL rollback
-        # journals retain SQLite's default synchronous setting unless explicitly configured.
-        sync_req = synchronous if synchronous is not None else os.environ.get("CUSTODIUM_SQLITE_SYNCHRONOUS")
-        if sync_req is not None:
-            sync_mode = str(sync_req).strip().upper()
-            if sync_mode not in SQLITE_SYNCHRONOUS_MODES:
-                raise ValueError(f"synchronous must be one of {', '.join(SQLITE_SYNCHRONOUS_MODES)}")
-            self.db.execute(f"PRAGMA synchronous={sync_mode}")
-        elif str(self.journal_mode).lower() == "wal":
-            self.db.execute("PRAGMA synchronous=NORMAL")
+        # Effect/intent ledgers default to power-loss-durable synchronous=FULL (2) even in WAL mode.
+        # Explicit opt-in synchronous="NORMAL" (1) is restricted to explicitly reconstructible read-only/fixture stores.
+        self.db.execute(f"PRAGMA synchronous={sync_mode}")
         self.synchronous = int(self.db.execute("PRAGMA synchronous").fetchone()[0])
         self._quarantined: str | None = None
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -594,6 +635,15 @@ class Catalog:
             "authority_subject": authority_subject, "authority_scope": authority_scope,
         })
         with self._tx() as db:
+            # Re-verify authority inside BEGIN IMMEDIATE so a request queued before expiry that acquires the
+            # SQLite write lock at/after expiry is refused cleanly with zero state/outbox/catalog_revision mutation.
+            verify_lifecycle_authority(
+                authority,
+                required_scope=LIFECYCLE_MANAGE_SCOPE,
+                program_id=fam,
+                revision=rev,
+                action=action,
+            )
             row = db.execute(
                 "SELECT manifest, contract_digest, state FROM programs WHERE program_id=? AND revision=?",
                 (fam, rev),
