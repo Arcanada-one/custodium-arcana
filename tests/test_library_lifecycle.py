@@ -32,7 +32,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from custodium import library_import
 from custodium.adapters import FixtureAdapter
 from custodium.bootstrap import fixtures_dir
-from custodium.catalog import Catalog
+from custodium.catalog import LIFECYCLE_MANAGE_SCOPE, Catalog, LifecycleAuthority
 from custodium.errors import (
     ARGUMENTS_REQUIRED,
     AUTHZ_DENIED,
@@ -53,6 +53,11 @@ from custodium.server import create_app
 from conftest import ALICE, BOB, POLICY, project_card
 
 OWNER = "arcanada-custodium-fixture"
+LIFECYCLE_OWNER = LifecycleAuthority(
+    subject="owner/library-lifecycle-owner",
+    scopes=(LIFECYCLE_MANAGE_SCOPE,),
+    verified=True,
+)
 PKG_A = "programs/items/items.titles/revisions/1"
 PKG_B = "programs/notes/notes.summary/revisions/1"
 
@@ -550,6 +555,7 @@ def test_lib02_3_monotonic_lifecycle_archives_program_a_while_program_b_remains_
         action="archive",
         event_seq=1,
         contract_digest=res_a["contract_digest"],
+        authority=LIFECYCLE_OWNER,
         reason="dependency_audit_hold",
         dependency_ref="items.list/1",
     )
@@ -557,16 +563,23 @@ def test_lib02_3_monotonic_lifecycle_archives_program_a_while_program_b_remains_
     assert archived["duplicate"] is False
     assert archived["state"] == "archived"
     assert archived["event_seq"] == 1
+    assert archived["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert archived["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
     assert cat.snapshot_digest() != snap_before
 
     new_events = cat.events_since(0)[ev_before:]
     assert [e["kind"] for e in new_events] == ["program_archived"]
     assert new_events[0]["event_seq"] == 1
     assert new_events[0]["dependency_ref"] == "items.list/1"
+    assert new_events[0]["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert new_events[0]["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
 
     # Program A is no longer discoverable, describable, or executable.
     assert cat.program("items.titles", "1") is None
-    assert cat.program_lifecycle("items.titles", "1")["state"] == "archived"
+    lc_a = cat.program_lifecycle("items.titles", "1")
+    assert lc_a["state"] == "archived"
+    assert lc_a["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert lc_a["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
     search_a = gw.search(ALICE, "items.titles", kinds=["program"])
     assert "items.titles" not in [it["id"] for it in search_a["items"]]
     with pytest.raises(CustodiumError) as ei:
@@ -599,6 +612,7 @@ def test_lib02_3_duplicate_lifecycle_event_converges_idempotently(env):
         action="invalidate",
         event_seq=1,
         contract_digest=res_a["contract_digest"],
+        authority=LIFECYCLE_OWNER,
         reason="upstream_contract_changed",
         dependency_ref="items.list/1",
     )
@@ -614,6 +628,7 @@ def test_lib02_3_duplicate_lifecycle_event_converges_idempotently(env):
         action="invalidate",
         event_seq=1,
         contract_digest=res_a["contract_digest"],
+        authority=LIFECYCLE_OWNER,
         reason="upstream_contract_changed",
         dependency_ref="items.list/1",
     )
@@ -622,6 +637,8 @@ def test_lib02_3_duplicate_lifecycle_event_converges_idempotently(env):
     assert dup["state"] == "invalidated"
     assert dup["event_seq"] == 1
     assert dup["event_digest"] == first["event_digest"]
+    assert dup["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert dup["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
     assert cat.catalog_revision() == rev_before
     assert len(cat.events_since(0)) == ev_count
     assert cat.snapshot_digest() == snap_before
@@ -634,11 +651,11 @@ def test_lib02_3_stale_or_conflicting_lifecycle_event_cannot_resurrect_a(env):
 
     cat.apply_program_lifecycle_event(
         "items.titles", "1", action="invalidate", event_seq=1,
-        contract_digest=res_a["contract_digest"], reason="dep_revoked",
+        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="dep_revoked",
     )
     cat.apply_program_lifecycle_event(
         "items.titles", "1", action="archive", event_seq=2,
-        contract_digest=res_a["contract_digest"], reason="archived_after_invalidation",
+        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="archived_after_invalidation",
     )
     rev_before = cat.catalog_revision()
 
@@ -646,7 +663,7 @@ def test_lib02_3_stale_or_conflicting_lifecycle_event_cannot_resurrect_a(env):
     with pytest.raises(CustodiumError) as ei:
         cat.apply_program_lifecycle_event(
             "items.titles", "1", action="restore", event_seq=1,
-            contract_digest=res_a["contract_digest"], reason="stale_restore",
+            contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="stale_restore",
         )
     assert ei.value.code == STALE_CONTRACT
 
@@ -654,7 +671,7 @@ def test_lib02_3_stale_or_conflicting_lifecycle_event_cannot_resurrect_a(env):
     with pytest.raises(CustodiumError) as ei:
         cat.apply_program_lifecycle_event(
             "items.titles", "1", action="restore", event_seq=2,
-            contract_digest=res_a["contract_digest"], reason="conflicting_restore",
+            contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="conflicting_restore",
         )
     assert ei.value.code == STALE_CONTRACT
 
@@ -662,7 +679,7 @@ def test_lib02_3_stale_or_conflicting_lifecycle_event_cannot_resurrect_a(env):
     with pytest.raises(CustodiumError) as ei:
         cat.apply_program_lifecycle_event(
             "items.titles", "1", action="restore", event_seq=3,
-            contract_digest="sha256:" + "f" * 64, reason="wrong_digest",
+            contract_digest="sha256:" + "f" * 64, authority=LIFECYCLE_OWNER, reason="wrong_digest",
         )
     assert ei.value.code == STALE_CONTRACT
 
@@ -682,8 +699,53 @@ def test_lib02_3_stale_or_conflicting_lifecycle_event_cannot_resurrect_a(env):
 
 
 # ================================================================ LIB-02-4
+@pytest.mark.parametrize("action", ["archive", "invalidate", "restore"])
+def test_lib02_4_lifecycle_authority_fails_closed_on_all_actions(env, action):
+    """Missing, unverified, revoked, expired, or unscoped authority fails closed with AUTHZ_DENIED on every action."""
+    res_a, _, _, _ = _import_a_and_b(env)
+    cat = env["catalog"]
+    rev_before = cat.catalog_revision()
+    ev_before = len(cat.events_since(0))
+
+    # 1. Omitted authority (no default allow)
+    with pytest.raises(CustodiumError) as ei:
+        cat.apply_program_lifecycle_event(
+            "items.titles", "1", action=action, event_seq=1,
+            contract_digest=res_a["contract_digest"], reason="omitted_authority",
+        )
+    assert ei.value.code == AUTHZ_DENIED
+
+    bad_authorities = [
+        None,
+        LifecycleAuthority(subject="owner/unverified", scopes=(LIFECYCLE_MANAGE_SCOPE,), verified=False),
+        LifecycleAuthority(subject="owner/no-scope", scopes=(), verified=True),
+        LifecycleAuthority(subject="owner/wrong-scope", scopes=("custodium.lifecycle:read",), verified=True),
+        LifecycleAuthority(subject="owner/revoked", scopes=(LIFECYCLE_MANAGE_SCOPE,), verified=True, revoked=True),
+        LifecycleAuthority(
+            subject="owner/expired",
+            scopes=(LIFECYCLE_MANAGE_SCOPE,),
+            verified=True,
+            expires_at="2000-01-01T00:00:00Z",
+        ),
+        LifecycleAuthority(subject="   ", scopes=(LIFECYCLE_MANAGE_SCOPE,), verified=True),
+    ]
+    for bad_auth in bad_authorities:
+        with pytest.raises(CustodiumError) as ei:
+            cat.apply_program_lifecycle_event(
+                "items.titles", "1", action=action, event_seq=1,
+                contract_digest=res_a["contract_digest"], authority=bad_auth, reason="bad_authority",
+            )
+        assert ei.value.code == AUTHZ_DENIED
+
+    assert cat.catalog_revision() == rev_before
+    assert len(cat.events_since(0)) == ev_before
+    lc = cat.program_lifecycle("items.titles", "1")
+    assert lc["state"] == "approved" and lc["event_seq"] == 0
+    assert lc["authority_subject"] is None and lc["authority_scope"] is None
+
+
 def test_lib02_4_authorized_newer_restoration_requires_auth_higher_seq_and_compatible_deps(env):
-    """Authorized newer restoration restores A only when authorized, sequence increases, and dependencies are compatible."""
+    """Authorized newer restoration restores A only when verified authority, higher seq, and compatible deps hold."""
     res_a, _, _, _ = _import_a_and_b(env)
     cat, gw = env["catalog"], env["gateway"]
 
@@ -696,17 +758,19 @@ def test_lib02_4_authorized_newer_restoration_requires_auth_higher_seq_and_compa
 
     cat.apply_program_lifecycle_event(
         "items.titles", "1", action="invalidate", event_seq=1,
-        contract_digest=res_a["contract_digest"], reason="no_compatible_items_list", dependency_ref="items.list/1",
+        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER,
+        reason="no_compatible_items_list", dependency_ref="items.list/1",
     )
 
     # Program B remains usable even while A's dependency is gone.
     assert gw.execute(ALICE, {"program_id": "notes.summary", "arguments": {"project_id": "demo-notes"}})["state"] == "succeeded"
 
-    # 1. Unauthorized restoration is refused.
+    # 1. Unauthorized restoration (missing scope / unverified) is refused.
+    unscoped = LifecycleAuthority(subject="owner/read-only", scopes=("custodium.lifecycle:read",), verified=True)
     with pytest.raises(CustodiumError) as ei:
         cat.apply_program_lifecycle_event(
             "items.titles", "1", action="restore", event_seq=2,
-            contract_digest=res_a["contract_digest"], reason="unauth_restore", authorized=False,
+            contract_digest=res_a["contract_digest"], authority=unscoped, reason="unauth_restore",
         )
     assert ei.value.code == AUTHZ_DENIED
     assert cat.program_lifecycle("items.titles", "1")["event_seq"] == 1
@@ -715,7 +779,7 @@ def test_lib02_4_authorized_newer_restoration_requires_auth_higher_seq_and_compa
     with pytest.raises(CustodiumError) as ei:
         cat.apply_program_lifecycle_event(
             "items.titles", "1", action="restore", event_seq=2,
-            contract_digest=res_a["contract_digest"], reason="premature_restore", authorized=True,
+            contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="premature_restore",
         )
     assert ei.value.code == INCOMPATIBLE_OPERATION
     assert cat.program_lifecycle("items.titles", "1")["state"] == "invalidated"
@@ -726,12 +790,20 @@ def test_lib02_4_authorized_newer_restoration_requires_auth_higher_seq_and_compa
     ev_before = len(cat.events_since(0))
     restored = cat.apply_program_lifecycle_event(
         "items.titles", "1", action="restore", event_seq=2,
-        contract_digest=res_a["contract_digest"], reason="dependency_restored", authorized=True,
+        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="dependency_restored",
     )
     assert restored["changed"] is True
     assert restored["state"] == "approved"
     assert restored["event_seq"] == 2
-    assert [e["kind"] for e in cat.events_since(0)[ev_before:]] == ["program_restored"]
+    assert restored["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert restored["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
+    new_events = cat.events_since(0)[ev_before:]
+    assert [e["kind"] for e in new_events] == ["program_restored"]
+    assert new_events[0]["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert new_events[0]["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
+    lc_restored = cat.program_lifecycle("items.titles", "1")
+    assert lc_restored["authority_subject"] == LIFECYCLE_OWNER.subject
+    assert lc_restored["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
 
     # 4. A is eligible and executable again for authorized callers, while rights remain enforced.
     out = gw.execute(
@@ -775,7 +847,7 @@ def test_lib02_4_archived_invocation_retains_recovery_provenance_and_never_repea
 
     cat.apply_program_lifecycle_event(
         "items.titles", "1", action="archive", event_seq=1,
-        contract_digest=res_a["contract_digest"], reason="archived_post_run",
+        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER, reason="archived_post_run",
     )
 
     status_ok = gw.execute(ALICE, {"mode": "status", "invocation_id": ok_inv["invocation_id"]})
@@ -870,7 +942,7 @@ def test_lib02_4_archived_invocation_retains_recovery_provenance_and_never_repea
     # Archive the write program while the invocation is outcome_unknown.
     cat.apply_program_lifecycle_event(
         "items.commit", "1", action="archive", event_seq=1,
-        contract_digest=w_reg["contract_digest"], reason="archived_with_uncertain_invocation",
+        contract_digest=w_reg["contract_digest"], authority=LIFECYCLE_OWNER, reason="archived_with_uncertain_invocation",
     )
 
     # Status still exposes full recovery provenance.
@@ -893,7 +965,7 @@ def test_lib02_4_archived_invocation_retains_recovery_provenance_and_never_repea
     adapter.fail_write_unknown = False
     cat.apply_program_lifecycle_event(
         "items.commit", "1", action="restore", event_seq=2,
-        contract_digest=w_reg["contract_digest"], reason="restored_after_audit", authorized=True,
+        contract_digest=w_reg["contract_digest"], authority=LIFECYCLE_OWNER, reason="restored_after_audit",
     )
     with pytest.raises(CustodiumError) as ei:
         gw.execute(ALICE, {"mode": "resume", "invocation_id": uncertain_id})
@@ -908,3 +980,215 @@ def test_lib02_4_archived_invocation_retains_recovery_provenance_and_never_repea
     assert cancelled["request"]["contract_digest"] == w_reg["contract_digest"]
     assert len(cancelled["effects"]["possible"]) == 1
     assert len(adapter.calls) == calls_before_write + 1
+
+
+def test_lib02_4_served_mcp_gateway_lifecycle_archive_refuse_restore_execute_receipt(env, tmp_path):
+    """Real served MCP/HTTP lifecycle flow: execute -> verified owner archive -> refuse -> verified owner restore -> execute."""
+    from pathlib import Path
+
+    res_a, _, _, _ = _import_a_and_b(env)
+    cat = env["catalog"]
+    token = "demo"
+    token_file = tmp_path / "tokens.json"
+    token_file.write_text(json.dumps({
+        "tokens": {
+            hashlib.sha256(token.encode()).hexdigest(): {
+                "actor_id": ALICE.actor_id, "namespace": ALICE.namespace, "expires_at": None,
+            }
+        }
+    }))
+    app = create_app(env["gateway"], TokenFileAuth(token_file))
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                if httpx.get(f"{base}/health", timeout=0.5).status_code == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        async def _drive_served_lifecycle() -> dict[str, Any]:
+            headers = {"Authorization": f"Bearer {token}"}
+            async with streamablehttp_client(f"{base}/mcp", headers=headers) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # 1. Initial execution of imported program over real MCP/HTTP.
+                    r_init = await session.call_tool(
+                        "custodium.execute",
+                        {
+                            "mode": "run",
+                            "program_id": "items.titles",
+                            "arguments": {"project_id": "demo-work", "state": "open", "limit": 2},
+                        },
+                    )
+                    p_init = json.loads(r_init.content[0].text)
+                    assert not r_init.isError and p_init["state"] == "succeeded"
+                    assert len(p_init["result"]["titles"]) == 2
+
+                    # 2. Unauthorized archive probes fail closed with AUTHZ_DENIED.
+                    probe_codes: dict[str, str] = {}
+                    probes = {
+                        "missing_authority": None,
+                        "unverified_authority": LifecycleAuthority(
+                            subject="owner/unverified", scopes=(LIFECYCLE_MANAGE_SCOPE,), verified=False,
+                        ),
+                        "missing_scope": LifecycleAuthority(
+                            subject="owner/unscoped", scopes=("custodium.lifecycle:read",), verified=True,
+                        ),
+                        "revoked_authority": LifecycleAuthority(
+                            subject="owner/revoked", scopes=(LIFECYCLE_MANAGE_SCOPE,), verified=True, revoked=True,
+                        ),
+                    }
+                    for label, bad_auth in probes.items():
+                        with pytest.raises(CustodiumError) as ei:
+                            cat.apply_program_lifecycle_event(
+                                "items.titles", "1", action="archive", event_seq=1,
+                                contract_digest=res_a["contract_digest"], authority=bad_auth,
+                                reason=f"probe_{label}",
+                            )
+                        assert ei.value.code == AUTHZ_DENIED
+                        probe_codes[label] = ei.value.code
+
+                    # 3. Verified owner archives program A.
+                    ev_before_archive = len(cat.events_since(0))
+                    archived = cat.apply_program_lifecycle_event(
+                        "items.titles", "1", action="archive", event_seq=1,
+                        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER,
+                        reason="served_lifecycle_archive", dependency_ref="items.list/1",
+                    )
+                    archive_events = cat.events_since(0)[ev_before_archive:]
+                    assert archived["state"] == "archived" and archived["changed"] is True
+                    assert archive_events[-1]["kind"] == "program_archived"
+                    assert archive_events[-1]["authority_subject"] == LIFECYCLE_OWNER.subject
+                    assert archive_events[-1]["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
+
+                    # 4. Execution while archived is refused over real MCP/HTTP.
+                    r_refused = await session.call_tool(
+                        "custodium.execute",
+                        {
+                            "mode": "run",
+                            "program_id": "items.titles",
+                            "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+                        },
+                    )
+                    assert r_refused.isError
+                    raw_err = r_refused.content[0].text
+                    err_body = json.loads(raw_err[raw_err.index("{"):])
+                    assert err_body["error"]["code"] == NOT_FOUND
+
+                    # 5. Verified owner restores program A with higher seq and compatible dependencies.
+                    ev_before_restore = len(cat.events_since(0))
+                    restored = cat.apply_program_lifecycle_event(
+                        "items.titles", "1", action="restore", event_seq=2,
+                        contract_digest=res_a["contract_digest"], authority=LIFECYCLE_OWNER,
+                        reason="served_lifecycle_restore", dependency_ref="items.list/1",
+                    )
+                    restore_events = cat.events_since(0)[ev_before_restore:]
+                    assert restored["state"] == "approved" and restored["changed"] is True
+                    assert restore_events[-1]["kind"] == "program_restored"
+                    assert restore_events[-1]["authority_subject"] == LIFECYCLE_OWNER.subject
+                    assert restore_events[-1]["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
+
+                    # 6. Restored program executes again over real MCP/HTTP.
+                    r_restored = await session.call_tool(
+                        "custodium.execute",
+                        {
+                            "mode": "reuse",
+                            "program_id": "items.titles",
+                            "expected_contract_digest": res_a["contract_digest"],
+                            "arguments": {"project_id": "demo-notes", "state": "closed", "limit": 1},
+                        },
+                    )
+                    p_restored = json.loads(r_restored.content[0].text)
+                    assert not r_restored.isError and p_restored["state"] == "succeeded"
+                    assert len(p_restored["result"]["titles"]) == 1
+
+                    lc_row = cat.program_lifecycle("items.titles", "1")
+                    assert lc_row["state"] == "approved"
+                    assert lc_row["event_seq"] == 2
+                    assert lc_row["authority_subject"] == LIFECYCLE_OWNER.subject
+                    assert lc_row["authority_scope"] == LIFECYCLE_MANAGE_SCOPE
+
+                    return {
+                        "schema": "custodium.lib02-4-served-lifecycle-receipt/1",
+                        "work_item": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790",
+                        "transport": "mcp_streamable_http",
+                        "program_id": "items.titles",
+                        "revision": "1",
+                        "contract_digest": res_a["contract_digest"],
+                        "authority_subject": LIFECYCLE_OWNER.subject,
+                        "authority_scope": LIFECYCLE_MANAGE_SCOPE,
+                        "steps": {
+                            "initial_execute": {
+                                "state": p_init["state"],
+                                "invocation_id": p_init["invocation_id"],
+                                "arguments_digest": p_init["arguments_digest"],
+                                "contract_digest": p_init["request"]["contract_digest"],
+                                "result_count": len(p_init["result"]["titles"]),
+                            },
+                            "unauthorized_archive_probes": probe_codes,
+                            "verified_owner_archive": {
+                                "action": "archive",
+                                "state": archived["state"],
+                                "event_seq": archived["event_seq"],
+                                "event_digest": archived["event_digest"],
+                                "authority_subject": archived["authority_subject"],
+                                "authority_scope": archived["authority_scope"],
+                                "outbox_kind": archive_events[-1]["kind"],
+                                "changed": archived["changed"],
+                            },
+                            "archived_execute_refusal": {
+                                "is_error": r_refused.isError,
+                                "error_code": err_body["error"]["code"],
+                            },
+                            "verified_owner_restore": {
+                                "action": "restore",
+                                "state": restored["state"],
+                                "event_seq": restored["event_seq"],
+                                "event_digest": restored["event_digest"],
+                                "authority_subject": restored["authority_subject"],
+                                "authority_scope": restored["authority_scope"],
+                                "outbox_kind": restore_events[-1]["kind"],
+                                "changed": restored["changed"],
+                            },
+                            "restored_execute": {
+                                "state": p_restored["state"],
+                                "invocation_id": p_restored["invocation_id"],
+                                "arguments_digest": p_restored["arguments_digest"],
+                                "contract_digest": p_restored["request"]["contract_digest"],
+                                "result_count": len(p_restored["result"]["titles"]),
+                            },
+                        },
+                        "catalog_lifecycle_row": {
+                            "program_id": lc_row["program_id"],
+                            "revision": lc_row["revision"],
+                            "state": lc_row["state"],
+                            "event_seq": lc_row["event_seq"],
+                            "contract_digest": lc_row["contract_digest"],
+                            "event_digest": lc_row["event_digest"],
+                            "authority_subject": lc_row["authority_subject"],
+                            "authority_scope": lc_row["authority_scope"],
+                        },
+                    }
+
+        receipt = asyncio.run(_drive_served_lifecycle())
+        out_env = os.environ.get("CUSTODIUM_LIFECYCLE_RECEIPT_OUT")
+        out_path = Path(out_env) if out_env else (tmp_path / "lib02-4-served-lifecycle-receipt.json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        raw_receipt = out_path.read_text(encoding="utf-8")
+        assert token not in raw_receipt
+        assert "Synthetic" not in raw_receipt
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)

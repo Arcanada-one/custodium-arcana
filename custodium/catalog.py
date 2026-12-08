@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -29,6 +30,63 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 RISK_ORDER = {"read": 0, "write_reversible": 1, "write_irreversible": 2, "privileged": 3}
 IDEMPOTENCY = {"read_only", "target_key", "reconcile_only", "unsupported"}
 PROGRAM_LIFECYCLE_ACTIONS = {"archive": "archived", "invalidate": "invalidated", "restore": "approved"}
+LIFECYCLE_MANAGE_SCOPE = "custodium.lifecycle:manage"
+
+
+@dataclass(frozen=True)
+class LifecycleAuthority:
+    """Verified principal/authority required for mutating program lifecycle state."""
+
+    subject: str
+    scopes: tuple[str, ...] = ()
+    verified: bool = False
+    revoked: bool = False
+    expires_at: str | None = None
+
+
+def verify_lifecycle_authority(
+    authority: LifecycleAuthority | None,
+    *,
+    required_scope: str = LIFECYCLE_MANAGE_SCOPE,
+    program_id: str | None = None,
+    revision: str | None = None,
+    action: str | None = None,
+) -> tuple[str, str]:
+    """Fail-closed verifier for program lifecycle authority.
+
+    Returns (authority_subject, authority_scope) when verified, not revoked, not expired, and holding required_scope.
+    Raises CustodiumError(AUTHZ_DENIED) otherwise.
+    """
+    details: dict[str, Any] = {}
+    if program_id is not None:
+        details["program_id"] = program_id
+    if revision is not None:
+        details["revision"] = revision
+    if action is not None:
+        details["action"] = action
+    if authority is None or not isinstance(authority, LifecycleAuthority):
+        raise CustodiumError(AUTHZ_DENIED, "verified lifecycle authority is required", **details)
+    if not isinstance(authority.subject, str) or not authority.subject.strip():
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority subject is missing", **details)
+    if authority.verified is not True:
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority principal is not verified", **details)
+    if authority.revoked is not False:
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority has been revoked", **details)
+    if authority.expires_at is not None:
+        if not isinstance(authority.expires_at, str) or not authority.expires_at or now() >= authority.expires_at:
+            raise CustodiumError(AUTHZ_DENIED, "lifecycle authority has expired", **details)
+    if not isinstance(authority.scopes, (tuple, list, set, frozenset)) or not all(
+        isinstance(s, str) for s in authority.scopes
+    ):
+        raise CustodiumError(AUTHZ_DENIED, "lifecycle authority scopes are invalid", **details)
+    if required_scope not in authority.scopes:
+        raise CustodiumError(
+            AUTHZ_DENIED,
+            f"lifecycle authority lacks required scope {required_scope}",
+            required_scope=required_scope,
+            **details,
+        )
+    return authority.subject.strip(), required_scope
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS interfaces (
@@ -53,7 +111,9 @@ CREATE TABLE IF NOT EXISTS program_imports (
   contract_digest TEXT NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY (program_id, revision));
 CREATE TABLE IF NOT EXISTS program_lifecycle (
   program_id TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, event_seq INTEGER NOT NULL,
-  contract_digest TEXT NOT NULL, event_digest TEXT NOT NULL, reason TEXT NOT NULL, updated_at TEXT NOT NULL,
+  contract_digest TEXT NOT NULL, event_digest TEXT NOT NULL, reason TEXT NOT NULL,
+  authority_subject TEXT NOT NULL DEFAULT '', authority_scope TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
   PRIMARY KEY (program_id, revision));
 CREATE TABLE IF NOT EXISTS outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -120,6 +180,11 @@ class Catalog:
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(invocations)")}
         if "generation" not in cols:  # catalogs created by 0.1.0
             self.db.execute("ALTER TABLE invocations ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+        lc_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(program_lifecycle)")}
+        if "authority_subject" not in lc_cols:
+            self.db.execute("ALTER TABLE program_lifecycle ADD COLUMN authority_subject TEXT NOT NULL DEFAULT ''")
+        if "authority_scope" not in lc_cols:
+            self.db.execute("ALTER TABLE program_lifecycle ADD COLUMN authority_scope TEXT NOT NULL DEFAULT ''")
 
     def _q(self, sql: str, params: tuple = ()) -> "_Rows":
         """Reads take the same lock as write transactions, so a reader never sees half a publication."""
@@ -443,7 +508,8 @@ class Catalog:
         if lc is None:
             return {
                 "program_id": fam, "revision": rev, "state": row["state"], "event_seq": 0,
-                "contract_digest": row["contract_digest"], "event_digest": None, "reason": "", "updated_at": None,
+                "contract_digest": row["contract_digest"], "event_digest": None, "reason": "",
+                "authority_subject": None, "authority_scope": None, "updated_at": None,
             }
         return dict(lc)
 
@@ -455,16 +521,18 @@ class Catalog:
         action: str,
         event_seq: int,
         contract_digest: str,
+        authority: LifecycleAuthority | None = None,
         reason: str = "",
         dependency_ref: str | None = None,
-        authorized: bool = True,
     ) -> dict:
         """Apply a monotonic lifecycle event (archive, invalidate, restore) to one immutable program revision.
 
+        Requires an explicit verified LifecycleAuthority with the custodium.lifecycle:manage scope (fails closed
+        with AUTHZ_DENIED when missing, unverified, revoked, expired, or missing the required scope).
         Duplicate events (same event_seq and canonical event_digest) converge idempotently with changed=False.
         Stale or conflicting events (lower/equal event_seq with different payload, or mismatched contract_digest)
-        are refused without mutating state. Restoration requires authorization, a strictly higher event_seq, and
-        current compatible dependencies in the catalog.
+        are refused without mutating state. Restoration requires verified authority, a strictly higher event_seq,
+        and current compatible dependencies in the catalog.
         """
         fam = _check_id(program_id, "program_id")
         rev = str(revision or "")
@@ -480,14 +548,19 @@ class Catalog:
             raise CustodiumError(INVALID_REQUEST, "reason must be a string")
         if dependency_ref is not None and not isinstance(dependency_ref, str):
             raise CustodiumError(INVALID_REQUEST, "dependency_ref must be a string or None")
-        if not authorized:
-            raise CustodiumError(AUTHZ_DENIED, f"lifecycle action {action} for {fam}@{rev} is not authorized",
-                                 program_id=fam, revision=rev, action=action)
+        authority_subject, authority_scope = verify_lifecycle_authority(
+            authority,
+            required_scope=LIFECYCLE_MANAGE_SCOPE,
+            program_id=fam,
+            revision=rev,
+            action=action,
+        )
 
         target_state = PROGRAM_LIFECYCLE_ACTIONS[action]
         ev_digest = digest({
             "program_id": fam, "revision": rev, "action": action, "event_seq": event_seq,
             "contract_digest": contract_digest, "reason": reason, "dependency_ref": dependency_ref,
+            "authority_subject": authority_subject, "authority_scope": authority_scope,
         })
         with self._tx() as db:
             row = db.execute(
@@ -505,7 +578,8 @@ class Catalog:
                     expected_contract_digest=row["contract_digest"], provided_contract_digest=contract_digest,
                 )
             lc = db.execute(
-                "SELECT state, event_seq, event_digest FROM program_lifecycle WHERE program_id=? AND revision=?",
+                "SELECT state, event_seq, event_digest, authority_subject, authority_scope "
+                "FROM program_lifecycle WHERE program_id=? AND revision=?",
                 (fam, rev),
             ).fetchone()
             if lc is not None:
@@ -513,6 +587,7 @@ class Catalog:
                     return {
                         "program_id": fam, "revision": rev, "state": lc["state"], "event_seq": lc["event_seq"],
                         "contract_digest": row["contract_digest"], "event_digest": lc["event_digest"],
+                        "authority_subject": lc["authority_subject"], "authority_scope": lc["authority_scope"],
                         "changed": False, "duplicate": True,
                     }
                 if event_seq <= lc["event_seq"]:
@@ -557,23 +632,29 @@ class Catalog:
             db.execute("UPDATE programs SET state=? WHERE program_id=? AND revision=?", (target_state, fam, rev))
             db.execute(
                 "INSERT INTO program_lifecycle (program_id, revision, state, event_seq, contract_digest, "
-                "event_digest, reason, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "event_digest, reason, authority_subject, authority_scope, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(program_id, revision) DO UPDATE SET state=excluded.state, "
                 "event_seq=excluded.event_seq, contract_digest=excluded.contract_digest, "
-                "event_digest=excluded.event_digest, reason=excluded.reason, updated_at=excluded.updated_at",
-                (fam, rev, target_state, event_seq, contract_digest, ev_digest, reason, stamp),
+                "event_digest=excluded.event_digest, reason=excluded.reason, "
+                "authority_subject=excluded.authority_subject, authority_scope=excluded.authority_scope, "
+                "updated_at=excluded.updated_at",
+                (fam, rev, target_state, event_seq, contract_digest, ev_digest, reason,
+                 authority_subject, authority_scope, stamp),
             )
             outbox_kind = "program_restored" if action == "restore" else f"program_{target_state}"
             event = {
                 "kind": outbox_kind, "program_id": fam, "revision": rev, "action": action,
-                "state": target_state, "event_seq": event_seq, "contract_digest": contract_digest, "reason": reason,
+                "state": target_state, "event_seq": event_seq, "contract_digest": contract_digest,
+                "reason": reason, "authority_subject": authority_subject, "authority_scope": authority_scope,
             }
             if dependency_ref is not None:
                 event["dependency_ref"] = dependency_ref
             self._emit(db, event)
         return {
             "program_id": fam, "revision": rev, "state": target_state, "event_seq": event_seq,
-            "contract_digest": contract_digest, "event_digest": ev_digest, "changed": True, "duplicate": False,
+            "contract_digest": contract_digest, "event_digest": ev_digest,
+            "authority_subject": authority_subject, "authority_scope": authority_scope,
+            "changed": True, "duplicate": False,
         }
 
     def _program_contract(self, manifest: dict, source: str):
