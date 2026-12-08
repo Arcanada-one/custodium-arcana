@@ -1,0 +1,532 @@
+"""OBS-01 private authenticated HTTP ingest integration tests (C136/C285).
+
+Spins up an isolated, ephemeral local PostgreSQL 16 instance over a Unix socket in tmp_path
+(zero root, zero network ports) and tests create_obs_ingest_app via Starlette TestClient:
+1. Health endpoint + authorized first ingest from ONE real Custodium fixture Gateway.execute
+   capture (200 accepted) + lost-ACK same-spool retry (200 duplicate_converged, verify_exact_ack
+   PASS, fixture catalog invocations == 1 unchanged).
+2. Missing/malformed/unknown bearer token (401, zero DB writes).
+3. Wrong producer/namespace and unauthorized stream (403, zero DB writes).
+4. Revoked producer (403, zero DB writes).
+5. Altered payload at same export_id (409, zero DB mutation) + invalid JSON / non-object (400).
+6. Oversize payload refusal (413, both via Content-Length and chunked/streaming over
+   max_body_bytes, before JSON parse, zero DB writes).
+7. Remote producer never holds DB credentials (obs_ingestor DSN stays inside the ASGI app and
+   never leaks in responses or app attributes).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from starlette.testclient import TestClient
+
+psycopg = pytest.importorskip("psycopg")
+
+from conftest import ALICE
+import custodium.obs_ingest_http as obs_ingest_http
+from custodium.obs_central_pg import (
+    enroll_producer,
+    provision_central_schema,
+    revoke_producer,
+    verify_central_invariants,
+)
+from custodium.obs_export import (
+    OBS_EXPORT_SCHEMA,
+    capture_export_spool,
+    compute_content_digest,
+    compute_export_id,
+    compute_manifest_digest,
+    verify_exact_ack,
+)
+from custodium.obs_ingest_http import create_obs_ingest_app
+
+
+def _find_pg_bin(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for ver in ("17", "16", "15", "14"):
+        cand = Path(f"/usr/lib/postgresql/{ver}/bin/{name}")
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+@pytest.fixture(scope="module")
+def pg_cluster(tmp_path_factory: pytest.TempPathFactory):
+    initdb = _find_pg_bin("initdb")
+    pg_ctl = _find_pg_bin("pg_ctl")
+    if not all((initdb, pg_ctl)):
+        pytest.skip("PostgreSQL 14+ binaries (initdb/pg_ctl) not available")
+
+    root = tmp_path_factory.mktemp("obs_http_pg16")
+    data_dir = root / "data"
+    sock_dir = root / "sock"
+    sock_dir.mkdir(mode=0o700)
+    log_file = root / "postgres.log"
+
+    subprocess.run(
+        [initdb, "-D", str(data_dir), "-U", "obs_admin", "--auth=trust", "--encoding=UTF8", "--no-locale"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [
+            pg_ctl,
+            "-D",
+            str(data_dir),
+            "-l",
+            str(log_file),
+            "-o",
+            f"-k {sock_dir} -h ''",
+            "start",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        admin_base = f"host={sock_dir} user=obs_admin dbname=postgres"
+        with psycopg.connect(admin_base, autocommit=True) as con:
+            with con.cursor() as cur:
+                cur.execute("CREATE ROLE obs_ingestor LOGIN")
+                cur.execute("CREATE ROLE obs_reader LOGIN")
+                cur.execute("CREATE DATABASE obs_central OWNER obs_admin")
+        admin_dsn = f"host={sock_dir} user=obs_admin dbname=obs_central"
+        ingestor_dsn = f"host={sock_dir} user=obs_ingestor dbname=obs_central"
+        reader_dsn = f"host={sock_dir} user=obs_reader dbname=obs_central"
+        provision_central_schema(
+            admin_dsn,
+            ingestor_role="obs_ingestor",
+            reader_role="obs_reader",
+        )
+        yield {
+            "sock_dir": sock_dir,
+            "admin_dsn": admin_dsn,
+            "ingestor_dsn": ingestor_dsn,
+            "reader_dsn": reader_dsn,
+        }
+    finally:
+        subprocess.run(
+            [pg_ctl, "-D", str(data_dir), "-m", "immediate", "stop"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+
+def _db_counts(reader_dsn: str) -> tuple[int, int, int]:
+    with psycopg.connect(reader_dsn) as con:
+        exp_n = con.execute("SELECT COUNT(*) FROM obs_exports").fetchone()[0]
+        fact_n = con.execute("SELECT COUNT(*) FROM obs_canonical_facts").fetchone()[0]
+        mem_n = con.execute("SELECT COUNT(*) FROM obs_export_memberships").fetchone()[0]
+    return int(exp_n), int(fact_n), int(mem_n)
+
+
+def _make_sealed_batch(
+    producer_id: str,
+    incarnation: str,
+    since: int,
+    cutoff_h: int,
+    facts: list[dict],
+    *,
+    stream: str = "invocations",
+    reader_revision: str = "obs-export/1",
+    prefix_status: str = "COMPLETE_FROM_ORIGIN",
+) -> dict:
+    env = {
+        "schema": OBS_EXPORT_SCHEMA,
+        "producer_id": producer_id,
+        "stream": stream,
+        "incarnation": incarnation,
+        "reader_revision": reader_revision,
+        "since": since,
+        "cutoff_h": cutoff_h,
+        "count": len(facts),
+        "prefix_status": prefix_status,
+        "facts": facts,
+        "totals": {"rows": len(facts)},
+    }
+    env["export_id"] = compute_export_id(producer_id, incarnation, reader_revision, since, cutoff_h)
+    env["manifest_digest"] = compute_manifest_digest(facts)
+    env["content_digest"] = compute_content_digest(env)
+    return env
+
+
+def test_http_health_and_fixture_gateway_ingest_and_lost_ack_replay(
+    pg_cluster, gateway, catalog, tmp_path: Path
+) -> None:
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-fixture-runtime")
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"])
+    client = TestClient(app)
+
+    # Health endpoint
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.json() == {"ok": True, "service": "custodium-obs-ingest"}
+
+    # 1. Execute ONE real Custodium fixture Gateway.execute invocation
+    res = gateway.execute(
+        ALICE,
+        {
+            "program_id": "items.titles",
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 2, "page_size": 2},
+        },
+    )
+    assert res["state"] == "succeeded"
+    assert res["result"]["titles"] == ["Synthetic task 1", "Synthetic task 2"]
+
+    cat_path = Path(catalog.path)
+    con_cat = sqlite3.connect(str(cat_path))
+    inv_before = con_cat.execute("SELECT COUNT(*) FROM invocations").fetchone()[0]
+    obs_before = con_cat.execute("SELECT COUNT(*) FROM invocation_observations").fetchone()[0]
+    con_cat.close()
+    assert inv_before == 1
+    assert obs_before >= 1
+
+    # 2. Capture fixed-H spool from the actual fixture catalog
+    spool_dir = tmp_path / "http_fixture_spool"
+    spool_path, payload = capture_export_spool(
+        cat_path,
+        spool_dir,
+        producer_id="http-fixture-runtime",
+        incarnation="http-fixture-inc-1",
+        since=0,
+    )
+    assert payload["count"] == obs_before
+    assert spool_path.is_file()
+
+    # 3. Authorized first ingest over HTTP -> 200 accepted (simulate lost ACK: spool retained)
+    raw_spool = spool_path.read_bytes()
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "Content-Type": "application/json",
+    }
+    resp1 = client.post("/v1/obs/exports", content=raw_spool, headers=headers)
+    assert resp1.status_code == 200
+    ack1 = resp1.json()
+    assert ack1["status"] == "accepted"
+    verify_exact_ack(spool_path, ack1)
+    assert spool_path.is_file()  # retained because ACK was simulated as lost
+
+    # 4. Lost-ACK same-spool retry over HTTP -> 200 duplicate_converged, verify_exact_ack PASS
+    resp2 = client.post("/v1/obs/exports", content=raw_spool, headers=headers)
+    assert resp2.status_code == 200
+    ack2 = resp2.json()
+    assert ack2["status"] == "duplicate_converged"
+    verify_exact_ack(spool_path, ack2)
+
+    # Business invocation in fixture catalog MUST remain 1 (never repeated)
+    con_cat = sqlite3.connect(str(cat_path))
+    assert con_cat.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 1
+    con_cat.close()
+
+    # Independent read-only central PG invariant verification against retained spool
+    inv_receipt = verify_central_invariants(
+        pg_cluster["reader_dsn"],
+        expected_spools=[spool_path],
+    )
+    assert inv_receipt["ok"] is True
+    assert inv_receipt["spools_verified"] == 1
+
+
+def test_http_missing_malformed_and_unknown_bearer_token_401_zero_writes(pg_cluster) -> None:
+    enroll_producer(pg_cluster["admin_dsn"], "http-auth-401")
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"])
+    client = TestClient(app)
+
+    batch = _make_sealed_batch(
+        "http-auth-401",
+        "inc-401",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-401", "kind": "invocation", "state": "succeeded"}],
+    )
+    before = _db_counts(pg_cluster["reader_dsn"])
+
+    # Missing Authorization header
+    r_missing = client.post("/v1/obs/exports", json=batch)
+    assert r_missing.status_code == 401
+    assert r_missing.json()["error"] == "unauthorized"
+    assert r_missing.headers.get("www-authenticate") == "Bearer"
+
+    # Malformed Authorization headers
+    for bad_header in ("Basic dXNlcjpwYXNz", "Bearer", "Bearer   ", "Bearer tok1 tok2"):
+        r_bad = client.post("/v1/obs/exports", json=batch, headers={"Authorization": bad_header})
+        assert r_bad.status_code == 401
+        assert r_bad.json()["error"] == "unauthorized"
+
+    # Unknown bearer token
+    r_unknown = client.post(
+        "/v1/obs/exports",
+        json=batch,
+        headers={"Authorization": "Bearer completely-unknown-token-value"},
+    )
+    assert r_unknown.status_code == 401
+    assert r_unknown.json()["error"] == "unauthorized"
+    assert r_unknown.headers.get("www-authenticate") == "Bearer"
+
+    # Zero DB writes across all 401 refusals
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_wrong_producer_and_wrong_stream_403_zero_writes(pg_cluster) -> None:
+    tok_a = enroll_producer(pg_cluster["admin_dsn"], "http-prod-a", allowed_streams=("invocations",))
+    enroll_producer(pg_cluster["admin_dsn"], "http-prod-b", allowed_streams=("invocations",))
+    tok_other_stream = enroll_producer(
+        pg_cluster["admin_dsn"], "http-prod-stream", allowed_streams=("other-stream",)
+    )
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"])
+    client = TestClient(app)
+
+    before = _db_counts(pg_cluster["reader_dsn"])
+
+    # Cross-producer spoofing: token for prod-a submitting payload claiming prod-b
+    spoof_batch = _make_sealed_batch(
+        "http-prod-b",
+        "inc-spoof",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-spoof", "kind": "invocation", "state": "succeeded"}],
+    )
+    r_spoof = client.post(
+        "/v1/obs/exports",
+        json=spoof_batch,
+        headers={"Authorization": f"Bearer {tok_a}"},
+    )
+    assert r_spoof.status_code == 403
+    body_spoof = r_spoof.json()
+    assert body_spoof["error"] == "forbidden"
+    assert "http-prod-a" in body_spoof["detail"]
+
+    # Unauthorized stream: producer only allowed "other-stream", payload uses "invocations"
+    stream_batch = _make_sealed_batch(
+        "http-prod-stream",
+        "inc-stream",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-stream", "kind": "invocation", "state": "succeeded"}],
+        stream="invocations",
+    )
+    r_stream = client.post(
+        "/v1/obs/exports",
+        json=stream_batch,
+        headers={"Authorization": f"Bearer {tok_other_stream}"},
+    )
+    assert r_stream.status_code == 403
+    body_stream = r_stream.json()
+    assert body_stream["error"] == "forbidden"
+    assert "not authorized for stream" in body_stream["detail"]
+
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_revoked_producer_403_zero_writes(pg_cluster) -> None:
+    tok_rev = enroll_producer(pg_cluster["admin_dsn"], "http-prod-revoked")
+    revoke_producer(pg_cluster["admin_dsn"], "http-prod-revoked")
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"])
+    client = TestClient(app)
+
+    before = _db_counts(pg_cluster["reader_dsn"])
+
+    batch = _make_sealed_batch(
+        "http-prod-revoked",
+        "inc-rev",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-rev", "kind": "invocation", "state": "succeeded"}],
+    )
+    resp = client.post(
+        "/v1/obs/exports",
+        json=batch,
+        headers={"Authorization": f"Bearer {tok_rev}"},
+    )
+    assert resp.status_code == 403
+    body = resp.json()
+    assert body["error"] == "forbidden"
+    assert "revoked" in body["detail"]
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_altered_payload_same_export_id_409_zero_mutation_and_invalid_json_400(pg_cluster) -> None:
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-prod-conflict")
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"])
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {tok}"}
+
+    # 1. Invalid JSON and non-object JSON -> 400 invalid_json, zero DB writes
+    before = _db_counts(pg_cluster["reader_dsn"])
+    r_bad_utf8 = client.post("/v1/obs/exports", content=b"\xff\xfe", headers=auth)
+    assert r_bad_utf8.status_code == 400
+    assert r_bad_utf8.json() == {"error": "invalid_json"}
+
+    r_bad_json = client.post("/v1/obs/exports", content=b"{not-valid-json", headers=auth)
+    assert r_bad_json.status_code == 400
+    assert r_bad_json.json() == {"error": "invalid_json"}
+
+    r_non_obj = client.post("/v1/obs/exports", content=b"[1, 2, 3]", headers=auth)
+    assert r_non_obj.status_code == 400
+    assert r_non_obj.json() == {"error": "invalid_json"}
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+    # 2. First valid ingest succeeds
+    batch_v1 = _make_sealed_batch(
+        "http-prod-conflict",
+        "inc-conf",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-c1", "kind": "invocation", "state": "succeeded"}],
+    )
+    r1 = client.post("/v1/obs/exports", json=batch_v1, headers=auth)
+    assert r1.status_code == 200
+    assert r1.json()["status"] == "accepted"
+
+    counts_after_v1 = _db_counts(pg_cluster["reader_dsn"])
+    with psycopg.connect(pg_cluster["reader_dsn"]) as con:
+        stored_export_before = con.execute(
+            "SELECT manifest_digest, content_digest, prefix_status, receipt_json "
+            "FROM obs_exports WHERE export_id = %s",
+            (batch_v1["export_id"],),
+        ).fetchone()
+        stored_fact_before = con.execute(
+            "SELECT fact_digest, fact_json FROM obs_canonical_facts "
+            "WHERE producer_id = 'http-prod-conflict' AND incarnation = 'inc-conf' AND seq = 1"
+        ).fetchone()
+
+    # 3. Altered payload at the SAME export_id -> 409 conflict, zero DB mutation
+    batch_altered = _make_sealed_batch(
+        "http-prod-conflict",
+        "inc-conf",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-c1", "kind": "invocation", "state": "failed"}],
+    )
+    assert batch_altered["export_id"] == batch_v1["export_id"]
+    assert batch_altered["content_digest"] != batch_v1["content_digest"]
+
+    r_conflict = client.post("/v1/obs/exports", json=batch_altered, headers=auth)
+    assert r_conflict.status_code == 409
+    body_conflict = r_conflict.json()
+    assert body_conflict["error"] == "conflict"
+    assert body_conflict["detail"]
+
+    # Prove ZERO DB mutation
+    assert _db_counts(pg_cluster["reader_dsn"]) == counts_after_v1
+    with psycopg.connect(pg_cluster["reader_dsn"]) as con:
+        stored_export_after = con.execute(
+            "SELECT manifest_digest, content_digest, prefix_status, receipt_json "
+            "FROM obs_exports WHERE export_id = %s",
+            (batch_v1["export_id"],),
+        ).fetchone()
+        stored_fact_after = con.execute(
+            "SELECT fact_digest, fact_json FROM obs_canonical_facts "
+            "WHERE producer_id = 'http-prod-conflict' AND incarnation = 'inc-conf' AND seq = 1"
+        ).fetchone()
+    assert stored_export_after == stored_export_before
+    assert stored_fact_after == stored_fact_before
+
+
+def test_http_oversize_payload_413_content_length_and_streaming_before_json_parse(
+    pg_cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-prod-oversize")
+    max_bytes = 256
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"], max_body_bytes=max_bytes)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {tok}"}
+
+    before = _db_counts(pg_cluster["reader_dsn"])
+
+    # Spy on json.loads inside obs_ingest_http to prove oversize requests are rejected BEFORE JSON parse
+    parse_calls = 0
+    real_loads = json.loads
+
+    def spy_loads(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(obs_ingest_http.json, "loads", spy_loads)
+
+    # 1. Oversize via Content-Length (also invalid JSON to double-prove 413 precedes JSON parse)
+    oversize_bytes = b"NOT-JSON-" + (b"x" * (max_bytes + 64))
+    r_cl = client.post(
+        "/v1/obs/exports",
+        content=oversize_bytes,
+        headers={**auth, "Content-Length": str(len(oversize_bytes))},
+    )
+    assert parse_calls == 0
+    assert r_cl.status_code == 413
+    assert real_loads(r_cl.content) == {"error": "payload_too_large"}
+
+    # 2. Oversize via chunked/streaming body (NO Content-Length header; invalid JSON chunks)
+    def chunk_stream():
+        for _ in range(8):
+            yield b"NOT-JSON-" + (b"y" * 64)  # 8 * 73 = 584 > 256
+
+    r_stream = client.post(
+        "/v1/obs/exports",
+        content=chunk_stream(),
+        headers=auth,
+    )
+    assert parse_calls == 0
+    assert r_stream.status_code == 413
+    assert real_loads(r_stream.content) == {"error": "payload_too_large"}
+
+    # Zero DB writes
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_remote_producer_never_holds_db_credentials(pg_cluster) -> None:
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-prod-cred-iso")
+    ingestor_dsn = pg_cluster["ingestor_dsn"]
+    sock_dir_str = str(pg_cluster["sock_dir"])
+    app = create_obs_ingest_app(ingestor_dsn)
+
+    # App public state/attributes must not expose ingestor_dsn
+    assert ingestor_dsn not in repr(vars(app))
+    assert ingestor_dsn not in repr(vars(app.state))
+
+    client = TestClient(app)
+
+    # Remote producer function receives ONLY HTTP client + bearer token (never any DB DSN)
+    def remote_producer_submit(http_client: TestClient, bearer_token: str, payload: dict):
+        return http_client.post(
+            "/v1/obs/exports",
+            json=payload,
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+
+    batch = _make_sealed_batch(
+        "http-prod-cred-iso",
+        "inc-iso",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-iso-1", "kind": "invocation", "state": "succeeded"}],
+    )
+    responses = [
+        client.get("/health"),
+        remote_producer_submit(client, tok, batch),
+        remote_producer_submit(client, tok, batch),
+        remote_producer_submit(client, "bad-token", batch),
+        client.post("/v1/obs/exports", content=b"not-json", headers={"Authorization": f"Bearer {tok}"}),
+    ]
+    assert responses[0].status_code == 200
+    assert responses[1].status_code == 200 and responses[1].json()["status"] == "accepted"
+    assert responses[2].status_code == 200 and responses[2].json()["status"] == "duplicate_converged"
+    assert responses[3].status_code == 401
+    assert responses[4].status_code == 400
+
+    # None of the responses may leak DSN, role name, or PG socket path
+    for resp in responses:
+        text = resp.text
+        assert ingestor_dsn not in text
+        assert "obs_ingestor" not in text
+        assert sock_dir_str not in text

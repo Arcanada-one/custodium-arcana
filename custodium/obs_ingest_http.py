@@ -1,0 +1,128 @@
+"""OBS-01 private authenticated HTTP ingest boundary (C136/C285).
+
+Exposes a minimal Starlette ASGI application that keeps PostgreSQL ingestor credentials
+server-side while accepting authenticated OBS-01 export batches over HTTP:
+- GET /health -> 200 {"ok": True, "service": "custodium-obs-ingest"}
+- POST /v1/obs/exports -> bearer-authenticated, body-size-bounded ingest delegating to
+  PostgresCentralIngestStore(ingestor_dsn).ingest(payload, bearer_token=token).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from .obs_central_pg import PostgresCentralIngestStore, ProducerAuthError
+from .obs_export import IngestConflictError
+
+DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
+SERVICE_NAME = "custodium-obs-ingest"
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised internally when a request body exceeds max_body_bytes."""
+
+
+def _extract_bearer_token(auth_header: str | None) -> str | None:
+    if not auth_header:
+        return None
+    scheme, sep, rest = auth_header.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    token = rest.strip()
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    return token
+
+
+def _is_unauthenticated_error(exc: ProducerAuthError) -> bool:
+    msg = str(exc)
+    return msg == "missing bearer_token" or msg == "unknown producer token"
+
+
+async def _read_bounded_body(request: Request, max_body_bytes: int) -> bytes:
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            content_length = int(raw_cl.strip())
+        except ValueError:
+            raise ValueError("invalid Content-Length header") from None
+        if content_length < 0:
+            raise ValueError("negative Content-Length header")
+        if content_length > max_body_bytes:
+            raise _PayloadTooLargeError()
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_body_bytes:
+            raise _PayloadTooLargeError()
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def create_obs_ingest_app(
+    ingestor_dsn: str,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+) -> Starlette:
+    """Create the private authenticated Starlette ASGI app for OBS-01 central ingest."""
+    if type(ingestor_dsn) is not str or not ingestor_dsn:
+        raise ValueError("ingestor_dsn must be a non-empty string")
+    if type(max_body_bytes) is not int or max_body_bytes <= 0:
+        raise ValueError("max_body_bytes must be a positive integer")
+
+    store = PostgresCentralIngestStore(ingestor_dsn)
+
+    async def health(request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "service": SERVICE_NAME}, status_code=200)
+
+    async def ingest_export(request: Request) -> JSONResponse:
+        token = _extract_bearer_token(request.headers.get("authorization"))
+        if token is None:
+            return JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        try:
+            raw_body = await _read_bounded_body(request, max_body_bytes)
+        except _PayloadTooLargeError:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+        try:
+            ack = await asyncio.to_thread(store.ingest, payload, bearer_token=token)
+        except ProducerAuthError as exc:
+            if _is_unauthenticated_error(exc):
+                return JSONResponse(
+                    {"error": "unauthorized", "detail": str(exc)},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+        except IngestConflictError as exc:
+            return JSONResponse({"error": "conflict", "detail": str(exc)}, status_code=409)
+
+        return JSONResponse(ack, status_code=200)
+
+    return Starlette(
+        routes=[
+            Route("/health", health, methods=["GET"]),
+            Route("/v1/obs/exports", ingest_export, methods=["POST"]),
+        ]
+    )
