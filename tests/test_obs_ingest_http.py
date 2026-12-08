@@ -530,3 +530,49 @@ def test_http_remote_producer_never_holds_db_credentials(pg_cluster) -> None:
         assert ingestor_dsn not in text
         assert "obs_ingestor" not in text
         assert sock_dir_str not in text
+
+
+def test_http_max_rows_cap_413_and_zero_db_writes(pg_cluster) -> None:
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-prod-maxrows")
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"], max_rows=2)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {tok}"}
+
+    before = _db_counts(pg_cluster["reader_dsn"])
+    facts = [
+        {"seq": i, "invocation_id": f"inv-mr-{i}", "kind": "invocation", "state": "succeeded"}
+        for i in (1, 2, 3)
+    ]
+    batch = _make_sealed_batch("http-prod-maxrows", "inc-mr", 0, 3, facts)
+    resp = client.post("/v1/obs/exports", json=batch, headers=auth)
+    assert resp.status_code == 413
+    assert resp.json() == {"error": "too_many_rows", "max_rows": 2}
+    assert _db_counts(pg_cluster["reader_dsn"]) == before
+
+
+def test_http_request_timeout_504_and_zero_db_writes(pg_cluster, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _time
+
+    tok = enroll_producer(pg_cluster["admin_dsn"], "http-prod-timeout")
+
+    def slow_ingest(self, payload, *, bearer_token):
+        _time.sleep(0.25)
+        raise AssertionError("should have timed out before returning")
+
+    monkeypatch.setattr(obs_ingest_http.PostgresCentralIngestStore, "ingest", slow_ingest)
+    app = create_obs_ingest_app(pg_cluster["ingestor_dsn"], request_timeout_s=0.05)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {tok}"}
+
+    before = _db_counts(pg_cluster["reader_dsn"])
+    batch = _make_sealed_batch(
+        "http-prod-timeout",
+        "inc-to",
+        0,
+        1,
+        [{"seq": 1, "invocation_id": "inv-to-1", "kind": "invocation", "state": "succeeded"}],
+    )
+    resp = client.post("/v1/obs/exports", json=batch, headers=auth)
+    assert resp.status_code == 504
+    assert resp.json() == {"error": "request_timeout"}
+    assert _db_counts(pg_cluster["reader_dsn"]) == before

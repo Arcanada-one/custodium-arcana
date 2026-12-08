@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -20,6 +21,8 @@ from .obs_central_pg import PostgresCentralIngestStore, ProducerAuthError
 from .obs_export import IngestConflictError
 
 DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_ROWS = 5000
+DEFAULT_REQUEST_TIMEOUT_S = 10.0
 SERVICE_NAME = "custodium-obs-ingest"
 
 
@@ -70,12 +73,18 @@ def create_obs_ingest_app(
     ingestor_dsn: str,
     *,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
 ) -> Starlette:
     """Create the private authenticated Starlette ASGI app for OBS-01 central ingest."""
     if type(ingestor_dsn) is not str or not ingestor_dsn:
         raise ValueError("ingestor_dsn must be a non-empty string")
     if type(max_body_bytes) is not int or max_body_bytes <= 0:
         raise ValueError("max_body_bytes must be a positive integer")
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("max_rows must be a positive integer")
+    if isinstance(request_timeout_s, bool) or not isinstance(request_timeout_s, (int, float)) or request_timeout_s <= 0:
+        raise ValueError("request_timeout_s must be a positive number")
 
     store = PostgresCentralIngestStore(ingestor_dsn)
 
@@ -91,8 +100,14 @@ def create_obs_ingest_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+        deadline = time.monotonic() + float(request_timeout_s)
         try:
-            raw_body = await _read_bounded_body(request, max_body_bytes)
+            raw_body = await asyncio.wait_for(
+                _read_bounded_body(request, max_body_bytes),
+                timeout=max(0.001, deadline - time.monotonic()),
+            )
+        except asyncio.TimeoutError:
+            return JSONResponse({"error": "request_timeout"}, status_code=408)
         except _PayloadTooLargeError:
             return JSONResponse({"error": "payload_too_large"}, status_code=413)
         except ValueError:
@@ -105,8 +120,28 @@ def create_obs_ingest_app(
         if not isinstance(payload, dict):
             return JSONResponse({"error": "invalid_json"}, status_code=400)
 
+        facts = payload.get("facts")
+        count = payload.get("count")
+        totals = payload.get("totals")
+        totals_rows = totals.get("rows") if isinstance(totals, dict) else None
+        if (
+            (isinstance(facts, list) and len(facts) > max_rows)
+            or (type(count) is int and count > max_rows)
+            or (type(totals_rows) is int and totals_rows > max_rows)
+        ):
+            return JSONResponse({"error": "too_many_rows", "max_rows": max_rows}, status_code=413)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return JSONResponse({"error": "request_timeout"}, status_code=504)
+
         try:
-            ack = await asyncio.to_thread(store.ingest, payload, bearer_token=token)
+            ack = await asyncio.wait_for(
+                asyncio.to_thread(store.ingest, payload, bearer_token=token),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            return JSONResponse({"error": "request_timeout"}, status_code=504)
         except ProducerAuthError as exc:
             if _is_unauthenticated_error(exc):
                 return JSONResponse(
