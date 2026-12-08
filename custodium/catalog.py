@@ -33,7 +33,8 @@ IDEMPOTENCY = {"read_only", "target_key", "reconcile_only", "unsupported"}
 PROGRAM_LIFECYCLE_ACTIONS = {"archive": "archived", "invalidate": "invalidated", "restore": "approved"}
 LIFECYCLE_MANAGE_SCOPE = "custodium.lifecycle:manage"
 _RFC3339_AWARE_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z",
+    re.ASCII,
 )
 
 
@@ -43,10 +44,11 @@ def utc_now() -> datetime:
 
 
 def _parse_utc_instant(value: Any, *, details: dict[str, Any]) -> datetime:
-    """Parse a finite RFC 3339 / ISO-8601 aware timestamp into a normalized UTC datetime.
+    """Parse a finite strict RFC 3339 aware timestamp into a normalized UTC datetime.
 
-    Requires an explicit timezone designator (Z, z, +HH:MM, or -HH:MM). Rejects naive timestamps,
-    malformed strings, non-strings, and non-finite or out-of-range values with AUTHZ_DENIED.
+    Requires an explicit timezone designator (Z, z, or +/-HH:MM with HH in 00..23 and MM in 00..59)
+    and at most 6 fractional-second digits (microsecond precision; >=7 digits are rejected without truncation).
+    Rejects naive timestamps, malformed strings, non-strings, and non-finite or out-of-range values with AUTHZ_DENIED.
     """
     if not isinstance(value, str) or not _RFC3339_AWARE_RE.match(value):
         raise CustodiumError(AUTHZ_DENIED, "lifecycle authority expires_at is invalid", **details)

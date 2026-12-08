@@ -1377,3 +1377,111 @@ def test_c626_queued_transaction_expiry_refuses_without_mutation_for_all_actions
     # 3. Denied restore (while archived): zero mutation
     _run_queued_expiry("restore", event_seq=2)
 
+
+def test_c627_strict_rfc3339_offset_range_and_fractional_precision_unit():
+    """Out-of-range RFC 3339 offsets and >=7 fractional-second digits fail closed with AUTHZ_DENIED."""
+    now_dt = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _auth(expires_at: str) -> LifecycleAuthority:
+        return LifecycleAuthority(
+            subject="owner/c627-unit",
+            scopes=(LIFECYCLE_MANAGE_SCOPE,),
+            verified=True,
+            expires_at=expires_at,
+        )
+
+    invalid_timestamps = (
+        "2026-12-08T14:00:00+00:99",
+        "2026-12-08T14:00:00+01:60",
+        "2026-12-08T14:00:00-00:60",
+        "2026-12-08T14:00:00+24:00",
+        "2026-12-08T14:00:00-24:00",
+        "2026-12-08T14:00:00.5000009Z",
+        "2026-12-08T14:00:00.1234567+00:00",
+        "2026-12-08T14:00:00.123456789Z",
+        "2026-12-08T14:00:00.Z",
+    )
+    for bad in invalid_timestamps:
+        with pytest.raises(CustodiumError) as ei:
+            verify_lifecycle_authority(_auth(bad), now_utc=now_dt)
+        assert ei.value.code == AUTHZ_DENIED, bad
+
+    # Valid boundary offsets (00..23:00..59) and 1..6 fractional digits still succeed
+    valid_timestamps = (
+        "2026-12-08T14:00:00.5Z",
+        "2026-12-08T14:00:00.500000Z",
+        "2026-12-09T12:00:00+23:59",
+        "2026-12-08T00:00:00-23:59",
+    )
+    for good in valid_timestamps:
+        assert verify_lifecycle_authority(_auth(good), now_utc=now_dt) == (
+            "owner/c627-unit", LIFECYCLE_MANAGE_SCOPE,
+        ), good
+
+
+def test_c627_strict_rfc3339_rejects_without_mutation_for_all_actions(env, monkeypatch):
+    """Strict RFC 3339 offset/precision rejections leave catalog state completely unchanged across archive/invalidate/restore."""
+    res_a, _, _, _ = _import_a_and_b(env)
+    cat = env["catalog"]
+    digest_a = res_a["contract_digest"]
+    monkeypatch.setattr(catalog_mod, "utc_now", lambda: datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc))
+
+    def _snapshot() -> tuple[str, dict, int, str]:
+        prog_state = cat.db.execute(
+            "SELECT state FROM programs WHERE program_id=? AND revision=?",
+            ("items.titles", "1"),
+        ).fetchone()["state"]
+        lc = cat.program_lifecycle("items.titles", "1")
+        outbox_count = cat.db.execute("SELECT COUNT(*) AS n FROM outbox").fetchone()["n"]
+        return prog_state, lc, outbox_count, cat.catalog_revision()
+
+    rejected_timestamps = (
+        "2026-12-08T14:00:00+00:99",
+        "2026-12-08T14:00:00+01:60",
+        "2026-12-08T14:00:00-00:60",
+        "2026-12-08T14:00:00+24:00",
+        "2026-12-08T14:00:00.5000009Z",
+    )
+
+    def _assert_denied_no_mutation(action: str, event_seq: int) -> None:
+        before = _snapshot()
+        for bad_ts in rejected_timestamps:
+            auth = LifecycleAuthority(
+                subject="owner/c627-probe",
+                scopes=(LIFECYCLE_MANAGE_SCOPE,),
+                verified=True,
+                expires_at=bad_ts,
+            )
+            with pytest.raises(CustodiumError) as ei:
+                cat.apply_program_lifecycle_event(
+                    "items.titles",
+                    "1",
+                    action=action,
+                    event_seq=event_seq,
+                    contract_digest=digest_a,
+                    authority=auth,
+                    reason=f"c627_{action}",
+                )
+            assert ei.value.code == AUTHZ_DENIED, (action, bad_ts)
+            assert _snapshot() == before, (action, bad_ts)
+
+    # 1. archive and 2. invalidate while approved
+    _assert_denied_no_mutation("archive", event_seq=1)
+    _assert_denied_no_mutation("invalidate", event_seq=1)
+
+    # Legitimately archive so restore is a real state-changing transition
+    archived = cat.apply_program_lifecycle_event(
+        "items.titles",
+        "1",
+        action="archive",
+        event_seq=1,
+        contract_digest=digest_a,
+        authority=LIFECYCLE_OWNER,
+        reason="legit_archive_before_c627_restore_probe",
+    )
+    assert archived["state"] == "archived"
+
+    # 3. restore while archived
+    _assert_denied_no_mutation("restore", event_seq=2)
+
+
