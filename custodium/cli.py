@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .adapters import FixtureAdapter, HttpReadAdapter
 from .adapters_http_projected import HTTP_PROJECTED_ADAPTER_KIND, HttpProjectedReadAdapter
+from .adapters_http_text import HTTP_TEXT_ADAPTER_KIND, HttpTextReadAdapter
 from .bootstrap import fixtures_dir, load_tree
 from .catalog import INT64_MAX, OBSERVATION_PAGE_MAX, Catalog
 from .errors import CustodiumError
@@ -23,6 +24,7 @@ def _gateway(args) -> Gateway:
     adapters: dict[str, object] = {
         "http": HttpReadAdapter(),
         HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter(),
+        HTTP_TEXT_ADAPTER_KIND: HttpTextReadAdapter(),
     }
     if args.fixtures:
         adapters["fixture"] = FixtureAdapter.from_dir(fixtures_dir() / "datasets")

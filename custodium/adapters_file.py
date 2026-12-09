@@ -16,7 +16,9 @@ import io
 import json
 import mimetypes
 import os
+import stat
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -26,12 +28,32 @@ from .ports import CallContext
 DEFAULT_MAX_PAGE_SIZE = 50
 DEFAULT_MAX_BYTES = 65536
 DEFAULT_MAX_ROWS = 200
+DEFAULT_MAX_TRAVERSAL_ENTRIES = 10_000
+_HASH_CHUNK_BYTES = 65536
 DEFAULT_ALLOWED_EXPORT_MIMES: tuple[str, ...] = (
     "text/plain",
     "text/markdown",
     "text/csv",
     "application/json",
 )
+
+# Google Drive v3 FILE-01-1 contract constants (live Drive API execution remains
+# NOT_MEASURED until Google Drive OAuth credentials are provisioned in Vault).
+DRIVE_WORKSPACE_EXPORT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB hard Google Workspace export cap
+DRIVE_DEFAULT_MAX_PAGE_SIZE = 100
+DRIVE_MAX_PAGE_SIZE_CAP = 1000
+DRIVE_DEFAULT_BLOB_MAX_BYTES = 1_048_576
+DRIVE_WORKSPACE_MIME_PREFIX = "application/vnd.google-apps."
+DRIVE_ALLOWED_EXPORT_MIMES: tuple[str, ...] = (
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "text/csv",
+    "text/markdown",
+    "text/plain",
+)
+DRIVE_LIVE_EXECUTION_STATUS = "NOT_MEASURED"
 
 FILE_ACTIONS: tuple[str, ...] = ("list", "stat", "blob_read", "document_export")
 
@@ -58,6 +80,51 @@ def _deny_resource() -> CustodiumError:
 
 def _sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _hash_file_bytes(real_path: str, rel_path: str) -> tuple[str, int]:
+    """Stream-hash a confined file without exposing host paths on OSError."""
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with open(real_path, "rb") as fh:
+            while True:
+                chunk = fh.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total_bytes += len(chunk)
+    except OSError as exc:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "file entry could not be read",
+            resource_path=rel_path,
+            error_kind=type(exc).__name__,
+        ) from None
+    return "sha256:" + hasher.hexdigest(), total_bytes
+
+
+def _read_file_bytes(real_path: str, rel_path: str) -> bytes:
+    """Read a confined file's bytes, failing closed without exposing host paths on OSError."""
+    try:
+        with open(real_path, "rb") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "resource could not be read",
+            resource_path=rel_path,
+            error_kind=type(exc).__name__,
+        ) from None
+
+
+@dataclass(frozen=True)
+class _EntryMeta:
+    rel_path: str
+    real_path: str
+    is_dir: bool
+    size_bytes: int
+    mtime_ns: int
 
 
 def _detect_mime(path: Path) -> str:
@@ -158,8 +225,11 @@ class ScopedFileAdapter:
         default_max_page_size: int = DEFAULT_MAX_PAGE_SIZE,
         default_max_bytes: int = DEFAULT_MAX_BYTES,
         default_max_rows: int = DEFAULT_MAX_ROWS,
+        default_max_traversal_entries: int = DEFAULT_MAX_TRAVERSAL_ENTRIES,
         allowed_export_mimes: Iterable[str] = DEFAULT_ALLOWED_EXPORT_MIMES,
     ) -> None:
+        if int(default_max_traversal_entries) < 1:
+            raise ValueError("default_max_traversal_entries must be >= 1")
         self._roots: dict[str, dict[str, str]] = {}
         for principal, spec in roots.items():
             if isinstance(spec, Mapping):
@@ -175,6 +245,7 @@ class ScopedFileAdapter:
         self._default_max_page_size = int(default_max_page_size)
         self._default_max_bytes = int(default_max_bytes)
         self._default_max_rows = int(default_max_rows)
+        self._default_max_traversal_entries = int(default_max_traversal_entries)
         self._allowed_export_mimes = tuple(sorted(set(allowed_export_mimes)))
 
     def invoke(self, operation: dict, args: dict, ctx: CallContext) -> Any:
@@ -283,14 +354,38 @@ class ScopedFileAdapter:
         forbidden: tuple[str, ...],
         *,
         recursive: bool,
-    ) -> list[dict[str, Any]]:
-        collected: list[tuple[str, str, bool]] = []
+        max_entries: int | None = None,
+    ) -> list[_EntryMeta]:
+        """Collect sorted lightweight metadata without reading file contents.
 
-        def walk(current_dir: str) -> None:
+        Enforces bounded traversal work via ``max_entries`` (raising ``BUDGET_EXCEEDED`` if
+        exceeded) and fails closed with ``UPSTREAM_ERROR`` on any ``OSError`` encountered on
+        visible confined entries so unreadable files or directories never silently masquerade
+        as complete listings.
+        """
+        entry_cap = self._default_max_traversal_entries if max_entries is None else int(max_entries)
+        if entry_cap < 1:
+            raise CustodiumError(INVALID_ARGUMENTS, "max_traversal_entries must be a positive integer")
+
+        collected: list[_EntryMeta] = []
+        visited_dirs: set[tuple[int, int]] = set()
+
+        def walk(current_dir: str, current_rel: str) -> None:
             try:
+                dir_stat = os.stat(current_dir)
                 names = sorted(os.listdir(current_dir))
-            except OSError:
+            except OSError as exc:
+                raise CustodiumError(
+                    UPSTREAM_ERROR,
+                    "directory listing failed on an unreadable entry",
+                    resource_path=current_rel,
+                    error_kind=type(exc).__name__,
+                ) from None
+            dir_key = (dir_stat.st_dev, dir_stat.st_ino)
+            if dir_key in visited_dirs:
                 return
+            visited_dirs.add(dir_key)
+
             for name in names:
                 if name in (".", ".."):
                     continue
@@ -304,45 +399,64 @@ class ScopedFileAdapter:
                         continue
                 except ValueError:
                     continue
-                canon_rel = Path(os.path.relpath(child_real, root_real)).as_posix()
+                canon_rel = "" if child_real == root_real else Path(os.path.relpath(child_real, root_real)).as_posix()
                 if _matches_forbidden(canon_rel, forbidden):
                     continue
-                if os.path.isdir(child_real):
-                    collected.append((child_rel, child_real, True))
+                try:
+                    st = os.stat(child_real)
+                except OSError as exc:
+                    raise CustodiumError(
+                        UPSTREAM_ERROR,
+                        "directory entry metadata could not be read",
+                        resource_path=child_rel,
+                        error_kind=type(exc).__name__,
+                    ) from None
+                if stat.S_ISDIR(st.st_mode):
+                    if len(collected) >= entry_cap:
+                        raise CustodiumError(
+                            BUDGET_EXCEEDED,
+                            f"directory traversal exceeds max_traversal_entries limit ({entry_cap})",
+                            limit_name="max_traversal_entries",
+                            maximum=entry_cap,
+                        )
+                    collected.append(_EntryMeta(child_rel, child_real, True, 0, st.st_mtime_ns))
                     if recursive and not os.path.islink(child):
-                        walk(child_real)
-                elif os.path.isfile(child_real):
-                    collected.append((child_rel, child_real, False))
+                        walk(child_real, child_rel)
+                elif stat.S_ISREG(st.st_mode):
+                    if len(collected) >= entry_cap:
+                        raise CustodiumError(
+                            BUDGET_EXCEEDED,
+                            f"directory traversal exceeds max_traversal_entries limit ({entry_cap})",
+                            limit_name="max_traversal_entries",
+                            maximum=entry_cap,
+                        )
+                    collected.append(_EntryMeta(child_rel, child_real, False, st.st_size, st.st_mtime_ns))
 
-        walk(dir_real)
-        collected.sort(key=lambda item: item[0])
+        start_rel = "" if dir_real == root_real else Path(os.path.relpath(dir_real, root_real)).as_posix()
+        walk(dir_real, start_rel)
+        collected.sort(key=lambda item: item.rel_path)
+        return collected
 
-        items: list[dict[str, Any]] = []
-        for rel, real, is_dir in collected:
-            if is_dir:
-                items.append(
-                    {
-                        "path": rel,
-                        "name": PurePosixPath(rel).name,
-                        "kind": "directory",
-                        "size_bytes": 0,
-                        "sha256": None,
-                        "mime_type": None,
-                    }
-                )
-            else:
-                raw = Path(real).read_bytes()
-                items.append(
-                    {
-                        "path": rel,
-                        "name": PurePosixPath(rel).name,
-                        "kind": "file",
-                        "size_bytes": len(raw),
-                        "sha256": _sha256_bytes(raw),
-                        "mime_type": _detect_mime(Path(real)),
-                    }
-                )
-        return items
+    def _materialize_list_entry(self, entry: _EntryMeta) -> dict[str, Any]:
+        """Compute content digest lazily only for entries in the returned page."""
+        if entry.is_dir:
+            return {
+                "path": entry.rel_path,
+                "name": PurePosixPath(entry.rel_path).name,
+                "kind": "directory",
+                "size_bytes": 0,
+                "sha256": None,
+                "mime_type": None,
+            }
+        digest_hex, byte_len = _hash_file_bytes(entry.real_path, entry.rel_path)
+        return {
+            "path": entry.rel_path,
+            "name": PurePosixPath(entry.rel_path).name,
+            "kind": "file",
+            "size_bytes": byte_len,
+            "sha256": digest_hex,
+            "mime_type": _detect_mime(Path(entry.real_path)),
+        }
 
     def _do_list(
         self,
@@ -358,23 +472,37 @@ class ScopedFileAdapter:
             raise _deny_resource()
 
         max_page_size = int(cfg.get("max_page_size", self._default_max_page_size))
+        max_traversal_entries = int(cfg.get("max_traversal_entries", self._default_max_traversal_entries))
         page_size = _positive_int_limit(args.get("page_size"), "page_size", max_page_size)
         offset = _parse_cursor(args.get("cursor"))
         recursive = bool(args.get("recursive", False))
 
-        all_items = self._collect_entries(root_real, real_dir, forbidden, recursive=recursive)
-        total_visible = len(all_items)
-        page = all_items[offset : offset + page_size]
+        all_entries = self._collect_entries(
+            root_real,
+            real_dir,
+            forbidden,
+            recursive=recursive,
+            max_entries=max_traversal_entries,
+        )
+        total_visible = len(all_entries)
+        page_entries = all_entries[offset : offset + page_size]
+        page = [self._materialize_list_entry(entry) for entry in page_entries]
         next_offset = offset + len(page)
         complete = next_offset >= total_visible
         next_cursor = None if complete else str(next_offset)
 
         snapshot_payload = json.dumps(
-            [(it["path"], it["kind"], it["sha256"]) for it in all_items],
+            [
+                (e.rel_path, "directory" if e.is_dir else "file", e.size_bytes, e.mtime_ns)
+                for e in all_entries
+            ],
             separators=(",", ":"),
         ).encode("utf-8")
         source_revision = _sha256_bytes(snapshot_payload)
-        limits = {"max_page_size": max_page_size}
+        limits = {
+            "max_page_size": max_page_size,
+            "max_traversal_entries": max_traversal_entries,
+        }
 
         return {
             "contract": "file.list/v1",
@@ -412,9 +540,22 @@ class ScopedFileAdapter:
             raise _deny_resource()
 
         allowed_mimes = tuple(sorted(set(cfg.get("allowed_export_mimes", self._allowed_export_mimes))))
+        max_traversal_entries = int(cfg.get("max_traversal_entries", self._default_max_traversal_entries))
         if os.path.isdir(real_path):
-            entries = self._collect_entries(root_real, real_path, forbidden, recursive=False)
-            snap = json.dumps([(e["path"], e["kind"], e["sha256"]) for e in entries], separators=(",", ":")).encode("utf-8")
+            entries = self._collect_entries(
+                root_real,
+                real_path,
+                forbidden,
+                recursive=False,
+                max_entries=max_traversal_entries,
+            )
+            snap = json.dumps(
+                [
+                    (e.rel_path, "directory" if e.is_dir else "file", e.size_bytes, e.mtime_ns)
+                    for e in entries
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
             rev = _sha256_bytes(snap)
             return {
                 "contract": "file.stat/v1",
@@ -439,8 +580,7 @@ class ScopedFileAdapter:
         if not os.path.isfile(real_path):
             raise _deny_resource()
 
-        raw = Path(real_path).read_bytes()
-        digest_hex = _sha256_bytes(raw)
+        digest_hex, byte_len = _hash_file_bytes(real_path, rel_path)
         mime = _detect_mime(Path(real_path))
         exportable = list(allowed_mimes) if _is_text_exportable_mime(mime) else []
 
@@ -449,7 +589,7 @@ class ScopedFileAdapter:
             "scope": scope_name,
             "path": rel_path,
             "kind": "file",
-            "size_bytes": len(raw),
+            "size_bytes": byte_len,
             "mime_type": mime,
             "sha256": digest_hex,
             "source_revision": digest_hex,
@@ -497,7 +637,7 @@ class ScopedFileAdapter:
                 allowed_blob_mimes=sorted(allowed_blob_mimes),
             )
 
-        raw = Path(real_path).read_bytes()
+        raw = _read_file_bytes(real_path, rel_path)
         total_bytes = len(raw)
         source_sha = _sha256_bytes(raw)
         chunk = raw[offset : offset + effective_max_bytes]
@@ -577,7 +717,7 @@ class ScopedFileAdapter:
         if not os.path.isfile(real_path):
             raise _deny_resource()
 
-        raw = Path(real_path).read_bytes()
+        raw = _read_file_bytes(real_path, rel_path)
         source_sha = _sha256_bytes(raw)
         source_mime = _detect_mime(Path(real_path))
         if not _is_text_exportable_mime(source_mime):
@@ -767,6 +907,7 @@ def build_file_project_card(
     max_page_size: int = DEFAULT_MAX_PAGE_SIZE,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_rows: int = DEFAULT_MAX_ROWS,
+    max_traversal_entries: int = DEFAULT_MAX_TRAVERSAL_ENTRIES,
     allowed_export_mimes: Iterable[str] = DEFAULT_ALLOWED_EXPORT_MIMES,
     direct_call: bool = True,
     owner_route: str = "arcana-swe",
@@ -847,8 +988,11 @@ def build_file_project_card(
                             "next_cursor": {"type": ["string", "null"]},
                             "limits": {
                                 "type": "object",
-                                "required": ["max_page_size"],
-                                "properties": {"max_page_size": {"type": "integer", "minimum": 1}},
+                                "required": ["max_page_size", "max_traversal_entries"],
+                                "properties": {
+                                    "max_page_size": {"type": "integer", "minimum": 1},
+                                    "max_traversal_entries": {"type": "integer", "minimum": 1},
+                                },
                                 "additionalProperties": False,
                             },
                             "receipt": _RECEIPT_SCHEMA,
@@ -860,6 +1004,7 @@ def build_file_project_card(
                         "config": {
                             "action": "list",
                             "max_page_size": max_page_size,
+                            "max_traversal_entries": max_traversal_entries,
                         },
                     },
                 },
@@ -922,6 +1067,7 @@ def build_file_project_card(
                         "config": {
                             "action": "stat",
                             "allowed_export_mimes": mimes,
+                            "max_traversal_entries": max_traversal_entries,
                         },
                     },
                 },
@@ -1104,5 +1250,616 @@ def build_file_project_card(
                     },
                 },
             },
+        ],
+    }
+
+
+# ------------------------------------------------------------------ Google Drive FILE-01-1 contracts
+
+
+def _drive_receipt_schema(limits_schema: dict[str, Any]) -> dict[str, Any]:
+    """Closed Draft 2020-12 receipt schema for Google Drive FILE-01-1 operations."""
+    return {
+        "type": "object",
+        "required": [
+            "principal",
+            "scope",
+            "invocation_id",
+            "call_key",
+            "provider",
+            "operation_kind",
+            "file_id",
+            "source_revision",
+            "limits_applied",
+        ],
+        "properties": {
+            "principal": {"type": "string", "minLength": 1},
+            "scope": {"type": "string", "minLength": 1},
+            "invocation_id": {"type": "string", "minLength": 1},
+            "call_key": {"type": "string", "minLength": 1},
+            "provider": {"const": "google_drive"},
+            "operation_kind": {"type": "string", "enum": list(FILE_ACTIONS)},
+            "file_id": {"type": ["string", "null"]},
+            "source_revision": {"type": "string", "minLength": 1},
+            "limits_applied": limits_schema,
+        },
+        "additionalProperties": False,
+    }
+
+
+def drive_list_contract(
+    *,
+    version: str = "1",
+    max_page_size: int = DRIVE_DEFAULT_MAX_PAGE_SIZE,
+    direct_call: bool = True,
+    owner_route: str = "arcana-swe",
+) -> dict[str, Any]:
+    """Build the FILE-01-1 typed Google Drive ``list`` contract descriptor.
+
+    Declares opaque ``nextPageToken`` pagination, explicit ``incompleteSearch`` honesty,
+    per-file ``capabilities.canDownload``, and bounded ``page_size``. Live Google Drive
+    API execution remains ``NOT_MEASURED`` pending Vault Drive OAuth provisioning.
+    """
+    cap = int(max_page_size)
+    if cap < 1 or cap > DRIVE_MAX_PAGE_SIZE_CAP:
+        raise ValueError(f"max_page_size must be between 1 and {DRIVE_MAX_PAGE_SIZE_CAP}")
+    limits_schema: dict[str, Any] = {
+        "type": "object",
+        "required": ["max_page_size"],
+        "properties": {
+            "max_page_size": {"type": "integer", "minimum": 1, "maximum": cap},
+        },
+        "additionalProperties": False,
+    }
+    return {
+        "operation_id": "drive.list",
+        "version": version,
+        "doc": {
+            "title": "List Google Drive files",
+            "purpose": "Bounded Google Drive listing with opaque nextPageToken continuation and incompleteSearch honesty",
+            "description": (
+                "Typed FILE-01-1 Google Drive v3 files.list contract. Surfaces opaque nextPageToken, "
+                "incompleteSearch, and per-file capabilities.canDownload. Live Google Drive API execution "
+                "remains NOT_MEASURED pending Vault Drive OAuth."
+            ),
+            "tags": ["file", "drive", "list", "google-drive"],
+            "use_cases": ["list files inside an authorized Google Drive scope"],
+            "owner_route": owner_route,
+        },
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "direct_call": direct_call,
+            "implements": "drive.list/v1",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "folder_id": {"type": ["string", "null"], "minLength": 1},
+                    "scope": {"type": "string", "minLength": 1},
+                    "page_size": {"type": "integer", "minimum": 1, "maximum": cap},
+                    "page_token": {"type": ["string", "null"], "minLength": 1},
+                    "corpora": {"type": "string", "enum": ["user", "drive", "allDrives"]},
+                    "drive_id": {"type": ["string", "null"], "minLength": 1},
+                    "include_items_from_all_drives": {"type": "boolean"},
+                    "q_filter": {"type": ["string", "null"], "maxLength": 512},
+                },
+                "additionalProperties": False,
+            },
+            "output_schema": {
+                "type": "object",
+                "required": [
+                    "contract",
+                    "scope",
+                    "folder_id",
+                    "files",
+                    "returned_count",
+                    "nextPageToken",
+                    "incompleteSearch",
+                    "complete",
+                    "limits",
+                    "receipt",
+                ],
+                "properties": {
+                    "contract": {"const": "drive.list/v1"},
+                    "scope": {"type": "string", "minLength": 1},
+                    "folder_id": {"type": ["string", "null"]},
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "file_id",
+                                "name",
+                                "mime_type",
+                                "is_workspace_document",
+                                "size_bytes",
+                                "md5_checksum",
+                                "sha256_checksum",
+                                "version",
+                                "head_revision_id",
+                                "modified_time",
+                                "capabilities",
+                            ],
+                            "properties": {
+                                "file_id": {"type": "string", "minLength": 1},
+                                "name": {"type": "string"},
+                                "mime_type": {"type": "string", "minLength": 1},
+                                "is_workspace_document": {"type": "boolean"},
+                                "size_bytes": {"type": ["integer", "null"], "minimum": 0},
+                                "md5_checksum": {"type": ["string", "null"]},
+                                "sha256_checksum": {"type": ["string", "null"]},
+                                "version": {"type": ["string", "null"]},
+                                "head_revision_id": {"type": ["string", "null"]},
+                                "modified_time": {"type": ["string", "null"]},
+                                "capabilities": {
+                                    "type": "object",
+                                    "required": ["canDownload", "canListChildren"],
+                                    "properties": {
+                                        "canDownload": {"type": "boolean"},
+                                        "canListChildren": {"type": "boolean"},
+                                    },
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                    "returned_count": {"type": "integer", "minimum": 0, "maximum": cap},
+                    "nextPageToken": {"type": ["string", "null"], "minLength": 1},
+                    "incompleteSearch": {"type": "boolean"},
+                    "complete": {"type": "boolean"},
+                    "limits": limits_schema,
+                    "receipt": _drive_receipt_schema(limits_schema),
+                },
+                "additionalProperties": False,
+            },
+            "adapter": {
+                "kind": "google_drive",
+                "config": {
+                    "action": "list",
+                    "max_page_size": cap,
+                    "live_execution_status": DRIVE_LIVE_EXECUTION_STATUS,
+                    "credential_ref": "vault:google-drive-oauth",
+                },
+            },
+        },
+    }
+
+
+def drive_stat_contract(
+    *,
+    version: str = "1",
+    allowed_export_mimes: Iterable[str] = DRIVE_ALLOWED_EXPORT_MIMES,
+    direct_call: bool = True,
+    owner_route: str = "arcana-swe",
+) -> dict[str, Any]:
+    """Build the FILE-01-1 typed Google Drive ``stat`` contract descriptor.
+
+    Distinguishes raw blobs, Google Workspace documents, and folders; surfaces exact revision
+    metadata, ``capabilities.canDownload``, admitted ``exportable_mimes``, and the 10 MB
+    Workspace export cap. Live Google Drive API execution remains ``NOT_MEASURED`` pending
+    Vault Drive OAuth provisioning.
+    """
+    mimes = sorted(set(allowed_export_mimes))
+    if not mimes:
+        raise ValueError("allowed_export_mimes must not be empty")
+    limits_schema: dict[str, Any] = {
+        "type": "object",
+        "required": ["allowed_export_mimes", "workspace_export_cap_bytes"],
+        "properties": {
+            "allowed_export_mimes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+            },
+            "workspace_export_cap_bytes": {"const": DRIVE_WORKSPACE_EXPORT_MAX_BYTES},
+        },
+        "additionalProperties": False,
+    }
+    return {
+        "operation_id": "drive.stat",
+        "version": version,
+        "doc": {
+            "title": "Stat Google Drive file",
+            "purpose": "Inspect Google Drive file metadata, revision identity, canDownload capability, and export eligibility",
+            "description": (
+                "Typed FILE-01-1 Google Drive v3 files.get metadata contract without body download. "
+                "Reports kind (blob, workspace_document, folder), capabilities.canDownload, and the "
+                "10 MB Workspace export cap. Live Google Drive API execution remains NOT_MEASURED "
+                "pending Vault Drive OAuth."
+            ),
+            "tags": ["file", "drive", "stat", "google-drive"],
+            "use_cases": ["inspect Google Drive file metadata and download/export capabilities"],
+            "owner_route": owner_route,
+        },
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "direct_call": direct_call,
+            "implements": "drive.stat/v1",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_id"],
+                "properties": {
+                    "file_id": {"type": "string", "minLength": 1},
+                    "scope": {"type": "string", "minLength": 1},
+                    "supports_all_drives": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+            "output_schema": {
+                "type": "object",
+                "required": [
+                    "contract",
+                    "scope",
+                    "file_id",
+                    "name",
+                    "mime_type",
+                    "kind",
+                    "size_bytes",
+                    "md5_checksum",
+                    "sha256_checksum",
+                    "version",
+                    "head_revision_id",
+                    "source_revision",
+                    "modified_time",
+                    "capabilities",
+                    "exportable_mimes",
+                    "export_max_bytes",
+                    "limits",
+                    "receipt",
+                ],
+                "properties": {
+                    "contract": {"const": "drive.stat/v1"},
+                    "scope": {"type": "string", "minLength": 1},
+                    "file_id": {"type": "string", "minLength": 1},
+                    "name": {"type": "string"},
+                    "mime_type": {"type": "string", "minLength": 1},
+                    "kind": {"type": "string", "enum": ["blob", "workspace_document", "folder"]},
+                    "size_bytes": {"type": ["integer", "null"], "minimum": 0},
+                    "md5_checksum": {"type": ["string", "null"]},
+                    "sha256_checksum": {"type": ["string", "null"]},
+                    "version": {"type": ["string", "null"]},
+                    "head_revision_id": {"type": ["string", "null"]},
+                    "source_revision": {"type": "string", "minLength": 1},
+                    "modified_time": {"type": ["string", "null"]},
+                    "capabilities": {
+                        "type": "object",
+                        "required": ["canDownload", "canCopy", "canListChildren"],
+                        "properties": {
+                            "canDownload": {"type": "boolean"},
+                            "canCopy": {"type": "boolean"},
+                            "canListChildren": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                    "exportable_mimes": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": mimes},
+                    },
+                    "export_max_bytes": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+                    },
+                    "limits": limits_schema,
+                    "receipt": _drive_receipt_schema(limits_schema),
+                },
+                "additionalProperties": False,
+            },
+            "adapter": {
+                "kind": "google_drive",
+                "config": {
+                    "action": "stat",
+                    "allowed_export_mimes": mimes,
+                    "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+                    "live_execution_status": DRIVE_LIVE_EXECUTION_STATUS,
+                    "credential_ref": "vault:google-drive-oauth",
+                },
+            },
+        },
+    }
+
+
+def drive_blob_read_contract(
+    *,
+    version: str = "1",
+    max_bytes: int = DRIVE_DEFAULT_BLOB_MAX_BYTES,
+    direct_call: bool = True,
+    owner_route: str = "arcana-swe",
+) -> dict[str, Any]:
+    """Build the FILE-01-1 typed Google Drive raw ``blob_read`` contract descriptor.
+
+    Distinct from ``drive.document_export``: downloads bounded byte ranges of non-Workspace
+    blobs (``alt=media``) only when ``capabilities.canDownload`` is true. Live Google Drive
+    API execution remains ``NOT_MEASURED`` pending Vault Drive OAuth provisioning.
+    """
+    cap = int(max_bytes)
+    if cap < 1:
+        raise ValueError("max_bytes must be >= 1")
+    limits_schema: dict[str, Any] = {
+        "type": "object",
+        "required": ["max_bytes", "require_can_download"],
+        "properties": {
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": cap},
+            "require_can_download": {"const": True},
+        },
+        "additionalProperties": False,
+    }
+    return {
+        "operation_id": "drive.blob_read",
+        "version": version,
+        "doc": {
+            "title": "Read Google Drive raw blob",
+            "purpose": "Bounded byte-range download of a non-Workspace Drive blob enforcing capabilities.canDownload",
+            "description": (
+                "Typed FILE-01-1 Google Drive v3 alt=media blob download contract. Distinct from "
+                "Workspace document export: rejects Google Workspace MIME types and requires "
+                "capabilities.canDownload=true. Live Google Drive API execution remains NOT_MEASURED "
+                "pending Vault Drive OAuth."
+            ),
+            "tags": ["file", "drive", "blob", "read", "google-drive"],
+            "use_cases": ["download bounded byte ranges from a Google Drive binary or raw file"],
+            "owner_route": owner_route,
+        },
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "direct_call": direct_call,
+            "implements": "drive.blob_read/v1",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_id"],
+                "properties": {
+                    "file_id": {"type": "string", "minLength": 1},
+                    "scope": {"type": "string", "minLength": 1},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": cap},
+                    "encoding": {"type": "string", "enum": ["base64", "utf-8"]},
+                    "supports_all_drives": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+            "output_schema": {
+                "type": "object",
+                "required": [
+                    "contract",
+                    "scope",
+                    "file_id",
+                    "mime_type",
+                    "canDownload",
+                    "encoding",
+                    "content",
+                    "offset",
+                    "bytes_returned",
+                    "total_bytes",
+                    "complete",
+                    "truncated",
+                    "next_offset",
+                    "source_revision",
+                    "source_sha256",
+                    "chunk_sha256",
+                    "limits",
+                    "receipt",
+                ],
+                "properties": {
+                    "contract": {"const": "drive.blob_read/v1"},
+                    "scope": {"type": "string", "minLength": 1},
+                    "file_id": {"type": "string", "minLength": 1},
+                    "mime_type": {"type": "string", "minLength": 1},
+                    "canDownload": {"const": True},
+                    "encoding": {"type": "string", "enum": ["base64", "utf-8"]},
+                    "content": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "bytes_returned": {"type": "integer", "minimum": 0, "maximum": cap},
+                    "total_bytes": {"type": "integer", "minimum": 0},
+                    "complete": {"type": "boolean"},
+                    "truncated": {"type": "boolean"},
+                    "next_offset": {"type": ["integer", "null"], "minimum": 0},
+                    "source_revision": {"type": "string", "minLength": 1},
+                    "source_sha256": {"type": ["string", "null"]},
+                    "chunk_sha256": {"type": "string", "minLength": 1},
+                    "limits": limits_schema,
+                    "receipt": _drive_receipt_schema(limits_schema),
+                },
+                "additionalProperties": False,
+            },
+            "adapter": {
+                "kind": "google_drive",
+                "config": {
+                    "action": "blob_read",
+                    "max_bytes": cap,
+                    "require_can_download": True,
+                    "disallow_workspace_mime_prefix": DRIVE_WORKSPACE_MIME_PREFIX,
+                    "live_execution_status": DRIVE_LIVE_EXECUTION_STATUS,
+                    "credential_ref": "vault:google-drive-oauth",
+                },
+            },
+        },
+    }
+
+
+def drive_document_export_contract(
+    *,
+    version: str = "1",
+    max_bytes: int = DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+    allowed_export_mimes: Iterable[str] = DRIVE_ALLOWED_EXPORT_MIMES,
+    direct_call: bool = True,
+    owner_route: str = "arcana-swe",
+) -> dict[str, Any]:
+    """Build the FILE-01-1 typed Google Workspace ``document_export`` contract descriptor.
+
+    Distinct from ``drive.blob_read``: exports Google Workspace documents
+    (``application/vnd.google-apps.*``) to an admitted export MIME type, enforcing
+    ``capabilities.canDownload`` and the hard 10 MB (10,485,760 bytes) Google Workspace
+    export ceiling. Live Google Drive API execution remains ``NOT_MEASURED`` pending
+    Vault Drive OAuth provisioning.
+    """
+    cap = int(max_bytes)
+    if cap < 1 or cap > DRIVE_WORKSPACE_EXPORT_MAX_BYTES:
+        raise ValueError(
+            f"max_bytes must be between 1 and {DRIVE_WORKSPACE_EXPORT_MAX_BYTES} (10 MB Workspace export cap)"
+        )
+    mimes = sorted(set(allowed_export_mimes))
+    if not mimes:
+        raise ValueError("allowed_export_mimes must not be empty")
+    limits_schema: dict[str, Any] = {
+        "type": "object",
+        "required": [
+            "max_bytes",
+            "workspace_export_cap_bytes",
+            "allowed_export_mimes",
+            "require_can_download",
+        ],
+        "properties": {
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": cap},
+            "workspace_export_cap_bytes": {"const": DRIVE_WORKSPACE_EXPORT_MAX_BYTES},
+            "allowed_export_mimes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+            },
+            "require_can_download": {"const": True},
+        },
+        "additionalProperties": False,
+    }
+    return {
+        "operation_id": "drive.document_export",
+        "version": version,
+        "doc": {
+            "title": "Export Google Workspace document",
+            "purpose": "Bounded Google Workspace document export enforcing MIME allowlist, canDownload, and 10 MB cap",
+            "description": (
+                "Typed FILE-01-1 Google Drive v3 files.export contract for Workspace documents "
+                "(application/vnd.google-apps.*). Enforces the 10 MB (10485760 bytes) Workspace "
+                "export limit, capabilities.canDownload=true, and explicit export_mime allowlist. "
+                "Live Google Drive API execution remains NOT_MEASURED pending Vault Drive OAuth."
+            ),
+            "tags": ["file", "drive", "document", "export", "workspace", "google-drive"],
+            "use_cases": ["export a Google Docs, Sheets, or Slides document to an admitted MIME format"],
+            "owner_route": owner_route,
+        },
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "direct_call": direct_call,
+            "implements": "drive.document_export/v1",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_id", "export_mime"],
+                "properties": {
+                    "file_id": {"type": "string", "minLength": 1},
+                    "scope": {"type": "string", "minLength": 1},
+                    "export_mime": {"type": "string", "enum": mimes},
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": cap},
+                    "encoding": {"type": "string", "enum": ["base64", "utf-8"]},
+                    "supports_all_drives": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+            "output_schema": {
+                "type": "object",
+                "required": [
+                    "contract",
+                    "scope",
+                    "file_id",
+                    "source_mime",
+                    "export_mime",
+                    "canDownload",
+                    "encoding",
+                    "exported_content",
+                    "bytes_returned",
+                    "complete",
+                    "truncated",
+                    "source_revision",
+                    "export_sha256",
+                    "limits",
+                    "receipt",
+                ],
+                "properties": {
+                    "contract": {"const": "drive.document_export/v1"},
+                    "scope": {"type": "string", "minLength": 1},
+                    "file_id": {"type": "string", "minLength": 1},
+                    "source_mime": {
+                        "type": "string",
+                        "pattern": r"^application/vnd\.google-apps\.",
+                    },
+                    "export_mime": {"type": "string", "enum": mimes},
+                    "canDownload": {"const": True},
+                    "encoding": {"type": "string", "enum": ["base64", "utf-8"]},
+                    "exported_content": {"type": "string"},
+                    "bytes_returned": {"type": "integer", "minimum": 0, "maximum": cap},
+                    "complete": {"type": "boolean"},
+                    "truncated": {"type": "boolean"},
+                    "source_revision": {"type": "string", "minLength": 1},
+                    "export_sha256": {"type": "string", "minLength": 1},
+                    "limits": limits_schema,
+                    "receipt": _drive_receipt_schema(limits_schema),
+                },
+                "additionalProperties": False,
+            },
+            "adapter": {
+                "kind": "google_drive",
+                "config": {
+                    "action": "document_export",
+                    "max_bytes": cap,
+                    "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+                    "allowed_export_mimes": mimes,
+                    "require_can_download": True,
+                    "require_workspace_mime_prefix": DRIVE_WORKSPACE_MIME_PREFIX,
+                    "live_execution_status": DRIVE_LIVE_EXECUTION_STATUS,
+                    "credential_ref": "vault:google-drive-oauth",
+                },
+            },
+        },
+    }
+
+
+def build_drive_project_card(
+    project_id: str = "google-drive-files",
+    *,
+    namespace: str = "arcana",
+    version: str = "1",
+    max_page_size: int = DRIVE_DEFAULT_MAX_PAGE_SIZE,
+    blob_max_bytes: int = DRIVE_DEFAULT_BLOB_MAX_BYTES,
+    export_max_bytes: int = DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+    allowed_export_mimes: Iterable[str] = DRIVE_ALLOWED_EXPORT_MIMES,
+    direct_call: bool = True,
+    owner_route: str = "arcana-swe",
+) -> dict[str, Any]:
+    """Build an admitted FILE-01-1 project card registering the four Google Drive contracts.
+
+    Registers typed ``drive.list``, ``drive.stat``, ``drive.blob_read``, and
+    ``drive.document_export`` contracts. Live Google Drive API execution remains
+    ``NOT_MEASURED`` until a Vault-backed Google Drive OAuth adapter is bound.
+    """
+    return {
+        "project_id": project_id,
+        "namespace": namespace,
+        "title": "Google Drive Scoped Access (FILE-01-1 Contracts)",
+        "operations": [
+            drive_list_contract(
+                version=version,
+                max_page_size=max_page_size,
+                direct_call=direct_call,
+                owner_route=owner_route,
+            ),
+            drive_stat_contract(
+                version=version,
+                allowed_export_mimes=allowed_export_mimes,
+                direct_call=direct_call,
+                owner_route=owner_route,
+            ),
+            drive_blob_read_contract(
+                version=version,
+                max_bytes=blob_max_bytes,
+                direct_call=direct_call,
+                owner_route=owner_route,
+            ),
+            drive_document_export_contract(
+                version=version,
+                max_bytes=export_max_bytes,
+                allowed_export_mimes=allowed_export_mimes,
+                direct_call=direct_call,
+                owner_route=owner_route,
+            ),
         ],
     }

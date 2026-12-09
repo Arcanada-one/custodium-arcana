@@ -1,0 +1,177 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcana",
+  "project_id": "talomnia",
+  "title": "Talomnia Public Roadmap",
+  "purpose": "Public Talomnia roadmap stage projection",
+  "owner_route": "talomnia:Talomnia-Brain",
+  "operations": [
+    {
+      "operation_id": "talomnia.roadmap.stage.get",
+      "version": "1",
+      "doc": {
+        "title": "Get Talomnia roadmap stage",
+        "purpose": "Read one published Talomnia roadmap stage revision and Russian title from the public projection",
+        "description": "Reads one currently published Talomnia roadmap stage (P1 through P5) with its integer revision and normalized Russian plain-text title from the public HTML projection, not the private knowledge source or Muneral. Read-only, public editorial data, no personal data, no upstream credentials. Serialized compact UTF-8 output is at most 2048 bytes.",
+        "tags": [
+          "talomnia",
+          "roadmap",
+          "read",
+          "public"
+        ],
+        "use_cases": [
+          "read published revision and Russian title for roadmap stage P1 through P5"
+        ],
+        "owner_route": "talomnia:Talomnia-Brain",
+        "status": "candidate",
+        "published_at": "2026-12-09T00:00:00Z",
+        "operation_epoch": 1,
+        "project_epoch": 1
+      },
+      "exec": {
+        "service_id": "talomnia-site-roadmap",
+        "semantic_revision": "1",
+        "response_policy_revision": "1",
+        "required_capabilities": [
+          "talomnia.roadmap.read"
+        ],
+        "environment": "production",
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "public",
+        "network_class": "provider_egress",
+        "target_binding_id": "talomnia-ru-roadmap-public",
+        "adapter_digest": "sha256:f88f014033776da3888535c90e392421dc028d9fd7d5bd93d5745285d6f5fdbc",
+        "schema_digest": "sha256:1aa5fed68654f263878315acc6315de7c095d114f23e4f3cdb95b5ab87279f74",
+        "descriptor_contract_digest": "sha256:335cf55464fcb62deb2c3f0ff957c6f5f57f027b22ecaa9656af6dcf02d9f10a",
+        "direct_call": true,
+        "input_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stage_id"
+          ],
+          "properties": {
+            "stage_id": {
+              "type": "string",
+              "enum": [
+                "P1",
+                "P2",
+                "P3",
+                "P4",
+                "P5"
+              ]
+            }
+          }
+        },
+        "output_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stage_id",
+            "revision",
+            "title_ru",
+            "source_url",
+            "observed_at"
+          ],
+          "properties": {
+            "stage_id": {
+              "type": "string",
+              "enum": [
+                "P1",
+                "P2",
+                "P3",
+                "P4",
+                "P5"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "title_ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "source_url": {
+              "type": "string",
+              "const": "https://talomnia.com/ru/roadmap/"
+            },
+            "observed_at": {
+              "type": "string",
+              "format": "date-time",
+              "maxLength": 32
+            }
+          }
+        },
+        "error_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_input",
+                "upstream_unavailable",
+                "upstream_redirect",
+                "upstream_oversize",
+                "upstream_malformed",
+                "result_too_large",
+                "denied"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "errors": [
+          "invalid_input",
+          "upstream_unavailable",
+          "upstream_redirect",
+          "upstream_oversize",
+          "upstream_malformed",
+          "result_too_large",
+          "denied"
+        ],
+        "adapter": {
+          "kind": "http_text",
+          "config": {
+            "base_url": "https://talomnia.com",
+            "path": "/ru/roadmap/",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 2048,
+            "allowed_content_types": [
+              "text/html"
+            ],
+            "user_agent": "custodium-talomnia-adapter/1",
+            "extractor": {
+              "kind": "talomnia_roadmap_stage",
+              "canonical_source_url": "https://talomnia.com/ru/roadmap/",
+              "allowed_stages": [
+                "P1",
+                "P2",
+                "P3",
+                "P4",
+                "P5"
+              ],
+              "max_input_bytes": 128
+            }
+          }
+        }
+      }
+    }
+  ]
+}

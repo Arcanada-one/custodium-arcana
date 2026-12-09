@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import hashlib
 import json
 import os
@@ -11,7 +12,18 @@ from pathlib import Path
 
 import pytest
 
-from custodium.adapters_file import ScopedFileAdapter, build_file_project_card
+import custodium.adapters_file as adapters_file_mod
+from custodium.adapters_file import (
+    DRIVE_LIVE_EXECUTION_STATUS,
+    DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+    ScopedFileAdapter,
+    build_drive_project_card,
+    build_file_project_card,
+    drive_blob_read_contract,
+    drive_document_export_contract,
+    drive_list_contract,
+    drive_stat_contract,
+)
 from custodium.auth_arcana_port import AuthArcanaAuthPort
 from custodium.catalog import Catalog
 from custodium.errors import (
@@ -19,10 +31,13 @@ from custodium.errors import (
     BUDGET_EXCEEDED,
     INVALID_ARGUMENTS,
     NOT_FOUND,
+    UNAVAILABLE,
+    UPSTREAM_ERROR,
     CustodiumError,
 )
 from custodium.gateway import Gateway
 from custodium.ports import FilePolicy, MemorySecrets
+from custodium.schemas import closed_validator, schema_problem
 
 
 def _direct_req(op: dict, args: dict | None = None, idem_key: str | None = None) -> dict:
@@ -604,3 +619,510 @@ def test_file01_4_protected_artifact_access_under_auth_revocation_and_cross_acto
 
     new_err = _err_of(lambda: gw.execute(alice, _direct_req(op_blob, {"path": "alpha.txt", "encoding": "utf-8"})))
     assert new_err.code in (NOT_FOUND, AUTHZ_DENIED)
+
+
+# =====================================================================
+# C144 regressions: bounded pagination work & fail-closed OSError handling
+# =====================================================================
+
+
+def test_c144_pagination_does_not_read_or_hash_unreturned_files(file01_env, monkeypatch):
+    """C144 regression: listing pagination must NOT read/hash unreturned files and must bound traversal."""
+    gw = file01_env["gw"]
+    cat = file01_env["cat"]
+    alice = file01_env["alice"]
+    alice_primary = file01_env["alice_primary"]
+    op_list = cat.operation("scoped-files", "files.list")
+    op_stat = cat.operation("scoped-files", "files.stat")
+
+    many_dir = alice_primary / "many"
+    many_dir.mkdir()
+    for idx in range(10):
+        (many_dir / f"f{idx:02d}.txt").write_text(f"payload-{idx:02d}\n", encoding="utf-8")
+    many_real = os.path.realpath(many_dir)
+
+    hashed_rel_paths: list[str] = []
+    opened_many_files: list[str] = []
+    orig_hash = adapters_file_mod._hash_file_bytes
+    orig_open = builtins.open
+
+    def spy_hash(real_path: str, rel_path: str) -> tuple[str, int]:
+        hashed_rel_paths.append(rel_path)
+        return orig_hash(real_path, rel_path)
+
+    def spy_open(file, *args, **kwargs):
+        try:
+            fspath = os.fspath(file)
+        except TypeError:
+            fspath = None
+        if isinstance(fspath, str) and os.path.realpath(fspath).startswith(many_real + os.sep):
+            opened_many_files.append(os.path.basename(fspath))
+        return orig_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(adapters_file_mod, "_hash_file_bytes", spy_hash)
+    monkeypatch.setattr(builtins, "open", spy_open)
+
+    # Page 1 (2 of 10 files): ONLY f00.txt and f01.txt may be opened/hashed
+    p1 = gw.execute(alice, _direct_req(op_list, {"path": "many", "page_size": 2}))
+    assert p1["state"] == "succeeded"
+    assert [it["path"] for it in p1["result"]["items"]] == ["many/f00.txt", "many/f01.txt"]
+    assert p1["result"]["total_visible"] == 10
+    assert p1["result"]["complete"] is False
+    assert p1["result"]["next_cursor"] == "2"
+    assert p1["result"]["items"][0]["sha256"] == _sha256(b"payload-00\n")
+    assert hashed_rel_paths == ["many/f00.txt", "many/f01.txt"]
+    assert opened_many_files == ["f00.txt", "f01.txt"]
+
+    # Tail page (cursor="8"): ONLY f08.txt and f09.txt may be opened/hashed
+    hashed_rel_paths.clear()
+    opened_many_files.clear()
+    p_tail = gw.execute(alice, _direct_req(op_list, {"path": "many", "page_size": 2, "cursor": "8"}))
+    assert p_tail["state"] == "succeeded"
+    assert [it["path"] for it in p_tail["result"]["items"]] == ["many/f08.txt", "many/f09.txt"]
+    assert p_tail["result"]["complete"] is True
+    assert p_tail["result"]["next_cursor"] is None
+    assert hashed_rel_paths == ["many/f08.txt", "many/f09.txt"]
+    assert opened_many_files == ["f08.txt", "f09.txt"]
+
+    # Past-end cursor: ZERO files opened or hashed
+    hashed_rel_paths.clear()
+    opened_many_files.clear()
+    p_past = gw.execute(alice, _direct_req(op_list, {"path": "many", "page_size": 2, "cursor": "999"}))
+    assert p_past["state"] == "succeeded"
+    assert p_past["result"]["items"] == []
+    assert p_past["result"]["complete"] is True
+    assert hashed_rel_paths == []
+    assert opened_many_files == []
+
+    # Directory stat: ZERO files opened or hashed
+    hashed_rel_paths.clear()
+    opened_many_files.clear()
+    d_stat = gw.execute(alice, _direct_req(op_stat, {"path": "many"}))
+    assert d_stat["state"] == "succeeded"
+    assert d_stat["result"]["kind"] == "directory"
+    assert d_stat["result"]["source_revision"].startswith("sha256:")
+    assert hashed_rel_paths == []
+    assert opened_many_files == []
+
+    # Bounded traversal cap: directory exceeding max_traversal_entries fails closed with BUDGET_EXCEEDED
+    hashed_rel_paths.clear()
+    opened_many_files.clear()
+    bounded_adapter = ScopedFileAdapter(
+        roots={"arcana/alice": {"default": alice_primary}},
+        default_max_page_size=4,
+        default_max_traversal_entries=5,
+    )
+    bounded_cat = Catalog(file01_env["tmp_path"] / "bounded_catalog.db")
+    bounded_cat.register_project(
+        build_file_project_card(
+            project_id="bounded-files",
+            namespace="arcana",
+            max_page_size=4,
+            max_traversal_entries=5,
+        )
+    )
+    bounded_policy = file01_env["auth"].wrap_policy(
+        FilePolicy(actors={"arcana/alice": {"projects": {"bounded-files": ["read"]}, "programs": []}})
+    )
+    bounded_gw = Gateway(bounded_cat, bounded_policy, MemorySecrets({}), {"file": bounded_adapter})
+    bounded_op = bounded_cat.operation("bounded-files", "files.list")
+
+    cap_err = _err_of(lambda: bounded_gw.execute(alice, _direct_req(bounded_op, {"path": "many", "page_size": 2})))
+    assert cap_err.code == BUDGET_EXCEEDED
+    assert cap_err.details["limit_name"] == "max_traversal_entries"
+    assert cap_err.details["maximum"] == 5
+    assert hashed_rel_paths == []
+    assert opened_many_files == []
+
+
+def test_c144_unreadable_dir_and_file_oserror_not_silently_dropped(file01_env, monkeypatch):
+    """C144 regression: OSError during traversal or page hashing fails closed and never masquerades as complete."""
+    gw = file01_env["gw"]
+    cat = file01_env["cat"]
+    alice = file01_env["alice"]
+    alice_primary = file01_env["alice_primary"]
+    host_prefix = str(file01_env["tmp_path"])
+
+    op_list = cat.operation("scoped-files", "files.list")
+    op_stat = cat.operation("scoped-files", "files.stat")
+    op_blob = cat.operation("scoped-files", "files.blob_read")
+    op_exp = cat.operation("scoped-files", "files.document_export")
+
+    locked_dir = alice_primary / "locked_dir"
+    locked_dir.mkdir()
+    (locked_dir / "hidden_by_perm.txt").write_text("cannot-read-parent\n", encoding="utf-8")
+
+    unreadable_case = alice_primary / "unreadable_case"
+    unreadable_case.mkdir()
+    (unreadable_case / "a_ok.txt").write_text("readable\n", encoding="utf-8")
+    locked_file = unreadable_case / "b_locked.txt"
+    locked_file.write_text("unreadable-content\n", encoding="utf-8")
+
+    broken_case = alice_primary / "z_broken_case"
+    broken_case.mkdir()
+    os.symlink(broken_case / "missing_in_root_target.txt", broken_case / "dangling.txt")
+
+    secret_dir = alice_primary / "secret"
+
+    locked_dir_real = os.path.realpath(locked_dir)
+    locked_file_real = os.path.realpath(locked_file)
+
+    try:
+        os.chmod(locked_dir, 0o000)
+        os.chmod(locked_file, 0o000)
+        os.chmod(secret_dir, 0o000)
+
+        # Fallback only if the test suite is ever executed as uid 0 (non-root dev hits kernel EACCES directly)
+        if os.geteuid() == 0:
+            orig_listdir = os.listdir
+            orig_open = builtins.open
+
+            def guarded_listdir(path="."):
+                if os.path.realpath(os.fspath(path)) == locked_dir_real:
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return orig_listdir(path)
+
+            def guarded_open(file, *args, **kwargs):
+                try:
+                    fspath = os.fspath(file)
+                except TypeError:
+                    fspath = None
+                if isinstance(fspath, str) and os.path.realpath(fspath) == locked_file_real:
+                    raise PermissionError(13, "Permission denied", fspath)
+                return orig_open(file, *args, **kwargs)
+
+            monkeypatch.setattr(os, "listdir", guarded_listdir)
+            monkeypatch.setattr(builtins, "open", guarded_open)
+
+        # 1. Listing an unreadable directory fails closed (never returns items=[], complete=True)
+        err_locked = _err_of(lambda: gw.execute(alice, _direct_req(op_list, {"path": "locked_dir"})))
+        assert err_locked.code == UPSTREAM_ERROR
+        assert err_locked.details.get("resource_path") == "locked_dir"
+        assert host_prefix not in err_locked.message
+        assert host_prefix not in json.dumps(err_locked.details)
+
+        # 2. Recursive listing hitting an unreadable subdirectory fails closed
+        err_rec = _err_of(lambda: gw.execute(alice, _direct_req(op_list, {"path": "", "recursive": True})))
+        assert err_rec.code == UPSTREAM_ERROR
+        assert err_rec.details.get("resource_path") == "locked_dir"
+        assert host_prefix not in json.dumps(err_rec.details)
+
+        # 3. Directory stat on unreadable directory fails closed
+        err_dstat = _err_of(lambda: gw.execute(alice, _direct_req(op_stat, {"path": "locked_dir"})))
+        assert err_dstat.code == UPSTREAM_ERROR
+
+        # 4. Unreadable file: page 1 (a_ok.txt only) succeeds without touching b_locked.txt;
+        #    page 2 (reaching b_locked.txt) fails closed rather than silently dropping it
+        p1 = gw.execute(alice, _direct_req(op_list, {"path": "unreadable_case", "page_size": 1}))
+        assert p1["state"] == "succeeded"
+        assert [it["path"] for it in p1["result"]["items"]] == ["unreadable_case/a_ok.txt"]
+        assert p1["result"]["complete"] is False
+        assert p1["result"]["next_cursor"] == "1"
+
+        err_p2 = _err_of(
+            lambda: gw.execute(alice, _direct_req(op_list, {"path": "unreadable_case", "page_size": 1, "cursor": "1"}))
+        )
+        assert err_p2.code == UPSTREAM_ERROR
+        assert err_p2.details.get("resource_path") == "unreadable_case/b_locked.txt"
+        assert host_prefix not in json.dumps(err_p2.details)
+
+        # 5. Direct stat/blob_read/document_export on unreadable file fail closed with zero host path leakage
+        for op_target, req_args in (
+            (op_stat, {"path": "unreadable_case/b_locked.txt"}),
+            (op_blob, {"path": "unreadable_case/b_locked.txt", "encoding": "utf-8"}),
+            (op_exp, {"path": "unreadable_case/b_locked.txt", "export_mime": "text/plain"}),
+        ):
+            io_err = _err_of(lambda: gw.execute(alice, _direct_req(op_target, req_args)))
+            assert io_err.code == UPSTREAM_ERROR
+            assert io_err.details.get("resource_path") == "unreadable_case/b_locked.txt"
+            assert host_prefix not in io_err.message
+            assert host_prefix not in json.dumps(io_err.details)
+
+        # 6. Broken in-root visible symlink (os.stat OSError) is NOT silently dropped as complete
+        err_broken = _err_of(lambda: gw.execute(alice, _direct_req(op_list, {"path": "z_broken_case"})))
+        assert err_broken.code == UPSTREAM_ERROR
+        assert err_broken.details.get("resource_path") == "z_broken_case/dangling.txt"
+        assert host_prefix not in json.dumps(err_broken.details)
+
+        # 7. Forbidden unreadable directory stays silently omitted (non-disclosing) once visible errors are removed
+        os.chmod(locked_dir, 0o755)
+        (broken_case / "dangling.txt").unlink()
+        ok_rec = gw.execute(alice, _direct_req(op_list, {"path": "", "recursive": True, "page_size": 4}))
+        assert ok_rec["state"] == "succeeded"
+        assert "secret" not in [it["path"] for it in ok_rec["result"]["items"]]
+    finally:
+        for p, mode in ((locked_dir, 0o755), (locked_file, 0o644), (secret_dir, 0o755)):
+            if p.exists():
+                os.chmod(p, mode)
+
+
+# =====================================================================
+# FILE-01-1: Explicit typed Google Drive contracts (live Drive NOT_MEASURED)
+# =====================================================================
+
+
+def _assert_all_objects_closed(schema: dict, path: str = "$") -> None:
+    if isinstance(schema, dict):
+        typ = schema.get("type")
+        if typ == "object" or (isinstance(typ, list) and "object" in typ):
+            assert schema.get("additionalProperties") is False, f"open object schema at {path}"
+        for k, v in schema.items():
+            if isinstance(v, dict):
+                _assert_all_objects_closed(v, f"{path}.{k}")
+            elif isinstance(v, list):
+                for idx, item in enumerate(v):
+                    if isinstance(item, dict):
+                        _assert_all_objects_closed(item, f"{path}.{k}[{idx}]")
+
+
+def test_file01_1_google_drive_contracts_validate_and_register_cleanly(tmp_path: Path):
+    """FILE-01-1: Drive list/stat/blob_read/document_export contracts validate under Draft 2020-12."""
+    assert DRIVE_WORKSPACE_EXPORT_MAX_BYTES == 10 * 1024 * 1024 == 10_485_760
+    assert DRIVE_LIVE_EXECUTION_STATUS == "NOT_MEASURED"
+
+    # Workspace export helper refuses caps above Google Drive's hard 10 MB export ceiling
+    with pytest.raises(ValueError, match="10 MB"):
+        drive_document_export_contract(max_bytes=DRIVE_WORKSPACE_EXPORT_MAX_BYTES + 1)
+
+    contracts = [
+        drive_list_contract(),
+        drive_stat_contract(),
+        drive_blob_read_contract(),
+        drive_document_export_contract(),
+    ]
+
+    for op in contracts:
+        ex = op["exec"]
+        assert ex["risk_class"] == "read"
+        assert ex["idempotency"] == "read_only"
+        assert ex["adapter"]["kind"] == "google_drive"
+        assert ex["adapter"]["config"]["live_execution_status"] == "NOT_MEASURED"
+        assert schema_problem(ex["input_schema"]) is None
+        assert schema_problem(ex["output_schema"]) is None
+        _assert_all_objects_closed(ex["input_schema"], f"{op['operation_id']}.input")
+        _assert_all_objects_closed(ex["output_schema"], f"{op['operation_id']}.output")
+
+    # Register full Google Drive project card in Catalog and inspect via Gateway search/describe
+    cat = Catalog(tmp_path / "drive_catalog.db")
+    card = build_drive_project_card(project_id="google-drive-files", namespace="arcana")
+    cat.register_project(card)
+
+    auth = AuthArcanaAuthPort(default_namespace="arcana")
+    tok = "tok-drive-contract-alice"
+    auth.register_binding(tok, actor_id="alice", namespace="arcana")
+    alice = auth.authenticate(tok)
+    assert alice is not None
+    policy = auth.wrap_policy(
+        FilePolicy(actors={"arcana/alice": {"projects": {"google-drive-files": ["read"]}, "programs": []}})
+    )
+    gw = Gateway(cat, policy, MemorySecrets({}), {})
+
+    found = gw.search(alice, "Google Drive", kinds=["operation"], project_ids=["google-drive-files"])
+    assert {item["id"] for item in found["items"]} == {
+        "google-drive-files:drive.list",
+        "google-drive-files:drive.stat",
+        "google-drive-files:drive.blob_read",
+        "google-drive-files:drive.document_export",
+    }
+
+    desc_list = gw.describe(alice, "google-drive-files:drive.list", ["summary", "input", "output"])["object"]
+    desc_stat = gw.describe(alice, "google-drive-files:drive.stat", ["summary", "input", "output"])["object"]
+    desc_blob = gw.describe(alice, "google-drive-files:drive.blob_read", ["summary", "input", "output"])["object"]
+    desc_exp = gw.describe(alice, "google-drive-files:drive.document_export", ["summary", "input", "output"])["object"]
+
+    # Distinct blob vs Workspace export contracts
+    assert desc_list["summary"]["interface"] == "drive.list/v1"
+    assert desc_stat["summary"]["interface"] == "drive.stat/v1"
+    assert desc_blob["summary"]["interface"] == "drive.blob_read/v1"
+    assert desc_exp["summary"]["interface"] == "drive.document_export/v1"
+    assert "offset" in desc_blob["input_schema"]["properties"]
+    assert "export_mime" not in desc_blob["input_schema"]["properties"]
+    assert "export_mime" in desc_exp["input_schema"]["properties"]
+    assert "offset" not in desc_exp["input_schema"]["properties"]
+
+    # Validate explicit Drive v3 semantics with closed Draft 2020-12 validators
+    v_list_out = closed_validator(desc_list["output_schema"])
+    v_stat_out = closed_validator(desc_stat["output_schema"])
+    v_blob_in = closed_validator(desc_blob["input_schema"])
+    v_blob_out = closed_validator(desc_blob["output_schema"])
+    v_exp_in = closed_validator(desc_exp["input_schema"])
+    v_exp_out = closed_validator(desc_exp["output_schema"])
+
+    # 1. drive.list output: opaque nextPageToken + incompleteSearch + capabilities.canDownload
+    list_sample = {
+        "contract": "drive.list/v1",
+        "scope": "drive-default",
+        "folder_id": "1FolderIdExample",
+        "files": [
+            {
+                "file_id": "1FileIdExample",
+                "name": "Q4 Plan",
+                "mime_type": "application/vnd.google-apps.document",
+                "is_workspace_document": True,
+                "size_bytes": None,
+                "md5_checksum": None,
+                "sha256_checksum": None,
+                "version": "12",
+                "head_revision_id": "rev-12",
+                "modified_time": "2026-12-09T12:00:00Z",
+                "capabilities": {"canDownload": True, "canListChildren": False},
+            }
+        ],
+        "returned_count": 1,
+        "nextPageToken": "opaque-token-abc123",
+        "incompleteSearch": True,
+        "complete": False,
+        "limits": {"max_page_size": 100},
+        "receipt": {
+            "principal": "arcana/alice",
+            "scope": "drive-default",
+            "invocation_id": "inv-1",
+            "call_key": "ck-1",
+            "provider": "google_drive",
+            "operation_kind": "list",
+            "file_id": "1FolderIdExample",
+            "source_revision": "drive-list-rev-1",
+            "limits_applied": {"max_page_size": 100},
+        },
+    }
+    assert list(v_list_out.iter_errors(list_sample)) == []
+    assert list(v_list_out.iter_errors({**list_sample, "undeclared_field": True})) != []
+    bad_list_missing_incomplete = {k: v for k, v in list_sample.items() if k != "incompleteSearch"}
+    assert list(v_list_out.iter_errors(bad_list_missing_incomplete)) != []
+
+    # 2. drive.stat output: canDownload + 10 MB Workspace export cap enforced
+    stat_sample = {
+        "contract": "drive.stat/v1",
+        "scope": "drive-default",
+        "file_id": "1FileIdExample",
+        "name": "Q4 Plan",
+        "mime_type": "application/vnd.google-apps.document",
+        "kind": "workspace_document",
+        "size_bytes": None,
+        "md5_checksum": None,
+        "sha256_checksum": None,
+        "version": "12",
+        "head_revision_id": "rev-12",
+        "source_revision": "rev-12",
+        "modified_time": "2026-12-09T12:00:00Z",
+        "capabilities": {"canDownload": False, "canCopy": False, "canListChildren": False},
+        "exportable_mimes": ["text/plain", "application/pdf"],
+        "export_max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+        "limits": {
+            "allowed_export_mimes": ["text/plain", "application/pdf"],
+            "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+        },
+        "receipt": {
+            "principal": "arcana/alice",
+            "scope": "drive-default",
+            "invocation_id": "inv-2",
+            "call_key": "ck-2",
+            "provider": "google_drive",
+            "operation_kind": "stat",
+            "file_id": "1FileIdExample",
+            "source_revision": "rev-12",
+            "limits_applied": {
+                "allowed_export_mimes": ["text/plain", "application/pdf"],
+                "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+            },
+        },
+    }
+    assert list(v_stat_out.iter_errors(stat_sample)) == []
+    assert list(v_stat_out.iter_errors({**stat_sample, "export_max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES + 1})) != []
+
+    # 3. drive.blob_read: requires canDownload=True and closed input rejects export_mime
+    assert list(v_blob_in.iter_errors({"file_id": "1BlobId", "offset": 0, "max_bytes": 4096})) == []
+    assert list(v_blob_in.iter_errors({"file_id": "1BlobId", "export_mime": "text/plain"})) != []
+    blob_sample = {
+        "contract": "drive.blob_read/v1",
+        "scope": "drive-default",
+        "file_id": "1BlobId",
+        "mime_type": "application/pdf",
+        "canDownload": True,
+        "encoding": "base64",
+        "content": "JVBERi0=",
+        "offset": 0,
+        "bytes_returned": 5,
+        "total_bytes": 5,
+        "complete": True,
+        "truncated": False,
+        "next_offset": None,
+        "source_revision": "rev-blob-1",
+        "source_sha256": _sha256(b"%PDF-"),
+        "chunk_sha256": _sha256(b"%PDF-"),
+        "limits": {"max_bytes": 1_048_576, "require_can_download": True},
+        "receipt": {
+            "principal": "arcana/alice",
+            "scope": "drive-default",
+            "invocation_id": "inv-3",
+            "call_key": "ck-3",
+            "provider": "google_drive",
+            "operation_kind": "blob_read",
+            "file_id": "1BlobId",
+            "source_revision": "rev-blob-1",
+            "limits_applied": {"max_bytes": 1_048_576, "require_can_download": True},
+        },
+    }
+    assert list(v_blob_out.iter_errors(blob_sample)) == []
+    assert list(v_blob_out.iter_errors({**blob_sample, "canDownload": False})) != []
+
+    # 4. drive.document_export: enforces 10 MB cap, Workspace source_mime, and canDownload=True
+    assert list(
+        v_exp_in.iter_errors(
+            {"file_id": "1DocId", "export_mime": "text/plain", "max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES}
+        )
+    ) == []
+    assert (
+        list(
+            v_exp_in.iter_errors(
+                {"file_id": "1DocId", "export_mime": "text/plain", "max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES + 1}
+            )
+        )
+        != []
+    )
+    exp_sample = {
+        "contract": "drive.document_export/v1",
+        "scope": "drive-default",
+        "file_id": "1DocId",
+        "source_mime": "application/vnd.google-apps.document",
+        "export_mime": "text/plain",
+        "canDownload": True,
+        "encoding": "utf-8",
+        "exported_content": "hello workspace",
+        "bytes_returned": 15,
+        "complete": True,
+        "truncated": False,
+        "source_revision": "rev-doc-9",
+        "export_sha256": _sha256(b"hello workspace"),
+        "limits": {
+            "max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+            "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+            "allowed_export_mimes": ["text/plain"],
+            "require_can_download": True,
+        },
+        "receipt": {
+            "principal": "arcana/alice",
+            "scope": "drive-default",
+            "invocation_id": "inv-4",
+            "call_key": "ck-4",
+            "provider": "google_drive",
+            "operation_kind": "document_export",
+            "file_id": "1DocId",
+            "source_revision": "rev-doc-9",
+            "limits_applied": {
+                "max_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+                "workspace_export_cap_bytes": DRIVE_WORKSPACE_EXPORT_MAX_BYTES,
+                "allowed_export_mimes": ["text/plain"],
+                "require_can_download": True,
+            },
+        },
+    }
+    assert list(v_exp_out.iter_errors(exp_sample)) == []
+    assert list(v_exp_out.iter_errors({**exp_sample, "source_mime": "application/pdf"})) != []
+    assert list(v_exp_out.iter_errors({**exp_sample, "canDownload": False})) != []
+    assert list(v_exp_out.iter_errors({**exp_sample, "bytes_returned": DRIVE_WORKSPACE_EXPORT_MAX_BYTES + 1})) != []
+
+    # 5. Live Drive execution remains honestly unbound/NOT_MEASURED until Vault Drive OAuth adapter is provisioned
+    op_drive_list = cat.operation("google-drive-files", "drive.list")
+    unavail = _err_of(lambda: gw.execute(alice, _direct_req(op_drive_list, {"page_size": 10})))
+    assert unavail.code == UNAVAILABLE

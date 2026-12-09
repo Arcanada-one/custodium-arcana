@@ -1,0 +1,292 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcana",
+  "project_id": "contract-place",
+  "title": "Knowledge Collective Journal",
+  "purpose": "Public Knowledge Collective Journal Atom feed issues",
+  "owner_route": "knowledge-collective:KC-SWE",
+  "operations": [
+    {
+      "operation_id": "kc.journal.list_published",
+      "version": "1",
+      "doc": {
+        "title": "List published Journal issues",
+        "purpose": "List latest published Journal issues in one interface locale",
+        "description": "Returns a bounded prefix of the latest published Knowledge Collective Journal issues in one interface locale (en, ru, or zh-Hans) from the public Atom 1.0 feed. Read-only, public editorial data, no personal data, no upstream credentials. At most 20 items and at most 40960 UTF-8 bytes; complete is always false.",
+        "tags": [
+          "knowledge-collective",
+          "journal",
+          "atom",
+          "read",
+          "public"
+        ],
+        "use_cases": [
+          "list latest published Journal issues in en, ru, or zh-Hans"
+        ],
+        "owner_route": "knowledge-collective:KC-SWE",
+        "status": "candidate",
+        "published_at": "2026-12-09T00:00:00Z",
+        "operation_epoch": 1,
+        "project_epoch": 1
+      },
+      "exec": {
+        "service_id": "contract-place-journal-feed",
+        "semantic_revision": "2",
+        "response_policy_revision": "2",
+        "required_capabilities": [
+          "kc.journal:read"
+        ],
+        "environment": "production",
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "public",
+        "network_class": "provider_egress",
+        "target_binding_id": "contract-place-journal-atom-public",
+        "adapter_digest": "sha256:4fb3d6c81b4fa106513141888a9a54d7913f1f21b4ccaa6d1438a98202011ba2",
+        "schema_digest": "sha256:40f7dfdc3a918650f8da75aa8a583a8ce1e94bb8fa5fe9734bcfec37300679fb",
+        "descriptor_contract_digest": "sha256:f55062c9f08f3baab44bd33003ccae14a0560a41cfdd8971a417ae7554d78852",
+        "direct_call": true,
+        "input_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "locale"
+          ],
+          "properties": {
+            "locale": {
+              "type": "string",
+              "enum": [
+                "en",
+                "ru",
+                "zh-Hans"
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 10
+            }
+          }
+        },
+        "output_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "locale",
+            "source_url",
+            "retrieved_at",
+            "order",
+            "complete",
+            "items"
+          ],
+          "properties": {
+            "locale": {
+              "type": "string",
+              "enum": [
+                "en",
+                "ru",
+                "zh-Hans"
+              ]
+            },
+            "source_url": {
+              "type": "string",
+              "pattern": "^https://contract\\.place/(en|ru|zh-Hans)/journal/atom\\.xml$"
+            },
+            "retrieved_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "url",
+                  "title",
+                  "published",
+                  "summary"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^https://contract\\.place/(en|ru|zh-Hans)/journal/[a-z0-9-]+/$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "published": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 1200
+                  },
+                  "cover_url": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^https://contract\\.place/assets/[a-z0-9-]+\\.webp$"
+                  }
+                }
+              }
+            },
+            "order": {
+              "const": "feed order, newest published first"
+            },
+            "complete": {
+              "const": false
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "locale": {
+                    "const": "en"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "source_url": {
+                    "const": "https://contract.place/en/journal/atom.xml"
+                  },
+                  "items": {
+                    "items": {
+                      "properties": {
+                        "url": {
+                          "pattern": "^https://contract\\.place/en/journal/[a-z0-9-]+/$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "locale": {
+                    "const": "ru"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "source_url": {
+                    "const": "https://contract.place/ru/journal/atom.xml"
+                  },
+                  "items": {
+                    "items": {
+                      "properties": {
+                        "url": {
+                          "pattern": "^https://contract\\.place/ru/journal/[a-z0-9-]+/$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "locale": {
+                    "const": "zh-Hans"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "source_url": {
+                    "const": "https://contract.place/zh-Hans/journal/atom.xml"
+                  },
+                  "items": {
+                    "items": {
+                      "properties": {
+                        "url": {
+                          "pattern": "^https://contract\\.place/zh-Hans/journal/[a-z0-9-]+/$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "error_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_input",
+                "upstream_unavailable",
+                "upstream_redirect",
+                "upstream_oversize",
+                "upstream_malformed",
+                "result_too_large",
+                "denied"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "errors": [
+          "invalid_input",
+          "upstream_unavailable",
+          "upstream_redirect",
+          "upstream_oversize",
+          "upstream_malformed",
+          "result_too_large",
+          "denied"
+        ],
+        "adapter": {
+          "kind": "http_text",
+          "config": {
+            "base_url": "https://contract.place",
+            "path": "/{locale}/journal/atom.xml",
+            "timeout_s": 10,
+            "max_retries": 0,
+            "max_upstream_bytes": 262144,
+            "max_output_bytes": 40960,
+            "allowed_content_types": [
+              "application/atom+xml",
+              "application/xml",
+              "text/xml"
+            ],
+            "user_agent": "custodium-kc-adapter/2",
+            "extractor": {
+              "kind": "kc_atom_journal",
+              "canonical_origin": "https://contract.place",
+              "allowed_locales": [
+                "en",
+                "ru",
+                "zh-Hans"
+              ],
+              "default_limit": 10,
+              "max_limit": 20
+            }
+          }
+        }
+      }
+    }
+  ]
+}

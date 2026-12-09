@@ -1,0 +1,191 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcana",
+  "project_id": "foodammo",
+  "title": "FoodAmmo Public Catalog",
+  "purpose": "Public FoodAmmo canonical site route catalog",
+  "owner_route": "foodammo:FA-SWE",
+  "operations": [
+    {
+      "operation_id": "foodammo.catalog.list_routes",
+      "version": "1",
+      "doc": {
+        "title": "List FoodAmmo public catalog routes",
+        "purpose": "Return a deterministic bounded list of canonical public site routes from the XML sitemap",
+        "description": "Returns deduplicated, lexicographically sorted canonical routes from the public XML sitemap filtered by an optional literal path prefix. Read-only, public metadata, no personal data, no upstream credentials. Returns the greatest sorted prefix of at most min(limit, 50, total_count) routes whose compact UTF-8 JSON payload fits within 8192 bytes.",
+        "tags": [
+          "foodammo",
+          "catalog",
+          "sitemap",
+          "read",
+          "public"
+        ],
+        "use_cases": [
+          "list canonical public catalog routes with optional path prefix and limit"
+        ],
+        "owner_route": "foodammo:FA-SWE",
+        "status": "candidate",
+        "published_at": "2026-12-09T00:00:00Z",
+        "operation_epoch": 1,
+        "project_epoch": 1
+      },
+      "exec": {
+        "service_id": "foodammo-site-sitemap",
+        "semantic_revision": "3",
+        "response_policy_revision": "3",
+        "required_capabilities": [
+          "foodammo:catalog:read"
+        ],
+        "environment": "production",
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "public",
+        "network_class": "provider_egress",
+        "target_binding_id": "foodammo-sitemap-xml-public",
+        "adapter_digest": "sha256:15cd4c663287ef0e8dfcafff875594603a801a173753cbc67c61759c2e8f78ac",
+        "schema_digest": "sha256:78a31256175fbfa52e869e5629d0490c26866b45bdb65499e1b98b8a3873a7a4",
+        "descriptor_contract_digest": "sha256:765ce9c159e54123afcc66925ac3933d38134e6981a1f88b4c091d8b6a3a0a29",
+        "direct_call": true,
+        "input_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "pattern": "^/[a-z0-9/-]{0,64}$",
+              "default": "/",
+              "description": "Optional path prefix filter (e.g. '/projects')."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 50,
+              "description": "Maximum number of route entries to return (hard cap 50)."
+            }
+          }
+        },
+        "output_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_url",
+            "http_status",
+            "total_count",
+            "returned_count",
+            "truncated",
+            "routes"
+          ],
+          "properties": {
+            "source_url": {
+              "type": "string",
+              "const": "https://foodamunition.group/sitemap.xml"
+            },
+            "http_status": {
+              "type": "integer",
+              "const": 200
+            },
+            "total_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "routes": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path",
+                  "url"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "^/[a-z0-9/-]{0,127}$",
+                    "maxLength": 128
+                  },
+                  "url": {
+                    "type": "string",
+                    "pattern": "^https://foodamunition\\.group(/[a-z0-9/-]{0,127})?$",
+                    "maxLength": 256
+                  }
+                }
+              }
+            }
+          }
+        },
+        "error_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_input",
+                "upstream_unavailable",
+                "upstream_redirect",
+                "upstream_oversize",
+                "upstream_malformed",
+                "result_too_large",
+                "denied"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "errors": [
+          "invalid_input",
+          "upstream_unavailable",
+          "upstream_redirect",
+          "upstream_oversize",
+          "upstream_malformed",
+          "result_too_large",
+          "denied"
+        ],
+        "adapter": {
+          "kind": "http_text",
+          "config": {
+            "base_url": "https://foodamunition.group",
+            "path": "/sitemap.xml",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 16384,
+            "max_output_bytes": 8192,
+            "allowed_content_types": [
+              "application/xml",
+              "text/xml"
+            ],
+            "user_agent": "custodium-foodammo-adapter/3",
+            "extractor": {
+              "kind": "sitemap_routes",
+              "canonical_origin": "https://foodamunition.group",
+              "canonical_source_url": "https://foodamunition.group/sitemap.xml",
+              "default_prefix": "/",
+              "default_limit": 50,
+              "max_limit": 50
+            }
+          }
+        }
+      }
+    }
+  ]
+}
