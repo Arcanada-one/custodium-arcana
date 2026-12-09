@@ -15,6 +15,7 @@ Covers frozen C137 DoD criteria:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -975,4 +976,65 @@ def test_data01_2_cursor_rejects_snapshot_drift_and_adapter_protocol(env):
     assert op is not None
     ctx = CallContext(actor=alpha, invocation_id="inv-rec", call_key="k-rec", secrets=MemorySecrets({}))
     assert adapter.reconcile(op, {}, ctx) == (False, None)
+
+
+def test_data01_2_wal_snapshot_oracle_rejects_uncheckpointed_wal_commit_and_allows_unchanged_pages(env):
+    """C153 WAL snapshot oracle:
+    - Unchanged WAL-mode page 1 -> page 2 pagination succeeds with identical snapshot_digest.
+    - A retained writer committing an ordering-affecting change in WAL mode WITHOUT checkpointing
+      leaves the main DB file byte-identical, changes snapshot_digest, and causes page 2 with
+      page 1's cursor to fail closed with snapshot_mismatch.
+    """
+    gw: Gateway = env["gateway"]
+    cat: Catalog = env["catalog"]
+    auth: AuthArcanaAuthPort = env["auth"]
+    db_path: Path = env["db_path"]
+
+    alpha = auth.authenticate("tok-alpha")
+    assert alpha is not None
+
+    writer = sqlite3.connect(db_path)
+    try:
+        mode = str(writer.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+        assert mode == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.commit()
+
+        # 1. Unchanged WAL-mode pagination (page 1 -> page 2) MUST still pass with identical snapshot_digest.
+        page1 = gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))["result"]
+        assert [r["order_id"] for r in page1["rows"]] == ["ord-a-01", "ord-a-02"]
+        cursor1 = page1["pagination"]["next_cursor"]
+        assert isinstance(cursor1, str) and cursor1
+        snap1 = page1["snapshot"]["snapshot_digest"]
+
+        page2_unchanged = gw.execute(
+            alpha, _direct_req(cat, "list_orders", {"limit": 2, "cursor": cursor1})
+        )["result"]
+        assert [r["order_id"] for r in page2_unchanged["rows"]] == ["ord-a-03", "ord-a-04"]
+        assert page2_unchanged["snapshot"]["snapshot_digest"] == snap1
+
+        # 2. Retained writer commits an ordering-affecting change in WAL WITHOUT checkpointing.
+        main_sha_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+        writer.execute(
+            "INSERT INTO orders VALUES ('ord-a-00', 'tenant-alpha', 'cust-0', 'open', 100, 50, 'alpha-secret-0')"
+        )
+        writer.commit()
+
+        # Confirm the main DB file is unchanged and the commit resides solely in -wal.
+        assert hashlib.sha256(db_path.read_bytes()).hexdigest() == main_sha_before
+        wal_path = Path(f"{db_path}-wal")
+        assert wal_path.is_file() and wal_path.stat().st_size > 0
+
+        # 3. Fetching page 2 with page 1's stale cursor MUST fail closed with snapshot_mismatch.
+        with pytest.raises(CustodiumError) as exc_wal:
+            gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2, "cursor": cursor1}))
+        assert exc_wal.value.code == INVALID_ARGUMENTS
+        assert exc_wal.value.details.get("reason") == "snapshot_mismatch"
+
+        # 4. A fresh read after the WAL commit sees the new row under a strictly different snapshot_digest.
+        fresh_page1 = gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))["result"]
+        assert [r["order_id"] for r in fresh_page1["rows"]] == ["ord-a-00", "ord-a-01"]
+        assert fresh_page1["snapshot"]["snapshot_digest"] != snap1
+    finally:
+        writer.close()
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -502,7 +503,6 @@ class SqlReadAdapter:
         self._progress_steps = max(1, int(progress_steps))
         self._lock = threading.Lock()
         self._db_executions = 0
-        self._file_hash_cache: dict[tuple[str, int, int], str] = {}
 
     @property
     def db_executions(self) -> int:
@@ -514,21 +514,45 @@ class SqlReadAdapter:
         with self._lock:
             self._db_executions = 0
 
-    def _file_sha256(self, path: Path) -> str:
-        st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size)
-        with self._lock:
-            cached = self._file_hash_cache.get(key)
-        if cached is not None:
-            return cached
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        digest_hex = h.hexdigest()
-        with self._lock:
-            self._file_hash_cache[key] = digest_hex
-        return digest_hex
+    def _optional_file_fingerprint(
+        self, path: Path, *, header_bytes: int | None = None
+    ) -> dict[str, Any]:
+        try:
+            with path.open("rb") as fh:
+                st_size = os.fstat(fh.fileno()).st_size
+                h = hashlib.sha256()
+                if header_bytes is None:
+                    actual_size = 0
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                        actual_size += len(chunk)
+                    st_size = actual_size
+                else:
+                    remaining = header_bytes
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        remaining -= len(chunk)
+        except FileNotFoundError:
+            return {"present": False, "size": 0, "sha256": None}
+        return {"present": True, "size": st_size, "sha256": h.hexdigest()}
+
+    def _snapshot_file_fingerprint(self, resolved_path: Path) -> dict[str, Any]:
+        main_fp = self._optional_file_fingerprint(resolved_path)
+        if not main_fp["present"]:
+            raise CustodiumError(UNAVAILABLE, f"SQL source file {resolved_path.name!r} is unavailable")
+        wal_fp = self._optional_file_fingerprint(Path(f"{resolved_path}-wal"))
+        # Hash only the first 96 bytes of -shm (WAL-index header copies 1 & 2: mxFrame,
+        # nPage, aFrameCksum, aSalt, aCksum), excluding bytes 96+ where SQLite updates
+        # per-reader aReadMark slots during read-only queries.
+        shm_fp = self._optional_file_fingerprint(Path(f"{resolved_path}-shm"), header_bytes=96)
+        return {
+            "main": main_fp,
+            "wal": wal_fp,
+            "shm_header": shm_fp,
+        }
 
     def _reject_forbidden_args(self, args: dict[str, Any]) -> None:
         if not isinstance(args, dict):
@@ -778,7 +802,6 @@ class SqlReadAdapter:
 
         # 10. Open SQLite strictly read-only (mode=ro + PRAGMA query_only=ON) and enforce time/cardinality/byte bounds.
         uri = f"file:{quote(str(resolved_path), safe='/')}?mode=ro"
-        file_sha256 = self._file_sha256(resolved_path)
 
         with self._lock:
             self._db_executions += 1
@@ -801,15 +824,27 @@ class SqlReadAdapter:
             if not qo or int(qo[0]) != 1:
                 raise CustodiumError(UNAVAILABLE, "failed to enforce SQLite read-only mode")
 
+            conn.execute("BEGIN")
+
             sqlite_schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             sqlite_data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+            sqlite_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            sqlite_page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            sqlite_freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+            fp_before = self._snapshot_file_fingerprint(resolved_path)
             snapshot_digest = digest(
                 {
                     "source_id": source.source_id,
                     "schema_version": source.schema_version,
                     "sqlite_schema_version": sqlite_schema_version,
                     "sqlite_data_version": sqlite_data_version,
-                    "file_sha256": file_sha256,
+                    "sqlite_journal_mode": sqlite_journal_mode,
+                    "sqlite_page_count": sqlite_page_count,
+                    "sqlite_freelist_count": sqlite_freelist_count,
+                    "file_sha256": fp_before["main"]["sha256"],
+                    "file_size": fp_before["main"]["size"],
+                    "wal": fp_before["wal"],
+                    "shm_header": fp_before["shm_header"],
                 }
             )
             snapshot_id = source.snapshot_id or f"{source.source_id}:v{source.schema_version}:{snapshot_digest[:16]}"
@@ -852,6 +887,14 @@ class SqlReadAdapter:
                     f"query exceeded time limit of {max_time_ms} ms",
                     limit_kind="time_ms",
                     max_time_ms=max_time_ms,
+                )
+
+            fp_after = self._snapshot_file_fingerprint(resolved_path)
+            if fp_after != fp_before:
+                raise CustodiumError(
+                    INVALID_ARGUMENTS,
+                    "source snapshot changed during query execution",
+                    reason="snapshot_mismatch",
                 )
         except CustodiumError:
             raise
