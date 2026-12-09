@@ -514,6 +514,13 @@ class SqlReadAdapter:
         with self._lock:
             self._db_executions = 0
 
+    def _monotonic(self) -> float:
+        return time.monotonic()
+
+    def _after_begin_hook(self, resolved_path: Path) -> None:
+        """Internal hook invoked after BEGIN and metadata reads (used by concurrency tests)."""
+        return None
+
     def _optional_file_fingerprint(
         self, path: Path, *, header_bytes: int | None = None
     ) -> dict[str, Any]:
@@ -803,18 +810,27 @@ class SqlReadAdapter:
         # 10. Open SQLite strictly read-only (mode=ro + PRAGMA query_only=ON) and enforce time/cardinality/byte bounds.
         uri = f"file:{quote(str(resolved_path), safe='/')}?mode=ro"
 
-        with self._lock:
-            self._db_executions += 1
-
-        deadline = time.monotonic() + (max_time_ms / 1000.0)
+        deadline = self._monotonic() + (max_time_ms / 1000.0)
         timed_out = False
+
+        def _check_deadline() -> None:
+            if timed_out or self._monotonic() >= deadline:
+                raise CustodiumError(
+                    BUDGET_EXCEEDED,
+                    f"query exceeded time limit of {max_time_ms} ms",
+                    limit_kind="time_ms",
+                    max_time_ms=max_time_ms,
+                )
 
         def _progress() -> int:
             nonlocal timed_out
-            if time.monotonic() >= deadline:
+            if self._monotonic() >= deadline:
                 timed_out = True
                 return 1
             return 0
+
+        with self._lock:
+            self._db_executions += 1
 
         conn: sqlite3.Connection | None = None
         try:
@@ -823,6 +839,13 @@ class SqlReadAdapter:
             qo = conn.execute("PRAGMA query_only").fetchone()
             if not qo or int(qo[0]) != 1:
                 raise CustodiumError(UNAVAILABLE, "failed to enforce SQLite read-only mode")
+            # Warm WAL-index (-shm) initialization in autocommit mode before capturing fp_before,
+            # while still keeping fp_before strictly BEFORE BEGIN so the read transaction cannot
+            # acquire an older snapshot than fp_before (C154 Residual A).
+            conn.execute("PRAGMA journal_mode").fetchone()
+
+            fp_before = self._snapshot_file_fingerprint(resolved_path)
+            _check_deadline()
 
             conn.execute("BEGIN")
 
@@ -831,7 +854,8 @@ class SqlReadAdapter:
             sqlite_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             sqlite_page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
             sqlite_freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-            fp_before = self._snapshot_file_fingerprint(resolved_path)
+            self._after_begin_hook(resolved_path)
+
             snapshot_digest = digest(
                 {
                     "source_id": source.source_id,
@@ -881,15 +905,11 @@ class SqlReadAdapter:
             cur = conn.execute(paginated_sql, page_params)
             raw_cols = [desc[0] for desc in (cur.description or ())]
             raw_rows = cur.fetchall()
-            if timed_out or time.monotonic() >= deadline:
-                raise CustodiumError(
-                    BUDGET_EXCEEDED,
-                    f"query exceeded time limit of {max_time_ms} ms",
-                    limit_kind="time_ms",
-                    max_time_ms=max_time_ms,
-                )
+            conn.execute("COMMIT")
+            _check_deadline()
 
             fp_after = self._snapshot_file_fingerprint(resolved_path)
+            _check_deadline()
             if fp_after != fp_before:
                 raise CustodiumError(
                     INVALID_ARGUMENTS,

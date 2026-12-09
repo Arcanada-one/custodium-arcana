@@ -1038,3 +1038,130 @@ def test_data01_2_wal_snapshot_oracle_rejects_uncheckpointed_wal_commit_and_allo
     finally:
         writer.close()
 
+
+def test_data01_2_wal_commit_after_begin_refuses_snapshot_mismatch(env, monkeypatch):
+    """C154 Residual A oracle:
+    A retained WAL writer committing a same-page ordering-key UPDATE (ord-a-05 -> ord-a-00)
+    immediately after BEGIN/metadata acquisition MUST be refused with snapshot_mismatch,
+    never returning snapshot A rows labeled with snapshot B's digest.
+    """
+    gw: Gateway = env["gateway"]
+    cat: Catalog = env["catalog"]
+    auth: AuthArcanaAuthPort = env["auth"]
+    adapter: SqlReadAdapter = env["adapter"]
+    db_path: Path = env["db_path"]
+
+    alpha = auth.authenticate("tok-alpha")
+    assert alpha is not None
+
+    writer = sqlite3.connect(db_path)
+    try:
+        mode = str(writer.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+        assert mode == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.commit()
+
+        # Baseline snapshot A
+        base_page1 = gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))["result"]
+        assert [r["order_id"] for r in base_page1["rows"]] == ["ord-a-01", "ord-a-02"]
+        snap_a = base_page1["snapshot"]["snapshot_digest"]
+
+        # Inject a same-length ordering-key UPDATE immediately after BEGIN/metadata acquisition.
+        injected = False
+
+        def _commit_after_begin(_resolved_path: Path) -> None:
+            nonlocal injected
+            if not injected:
+                injected = True
+                writer.execute(
+                    "UPDATE orders SET order_id = 'ord-a-00' "
+                    "WHERE tenant_id = 'tenant-alpha' AND order_id = 'ord-a-05'"
+                )
+                writer.commit()
+
+        monkeypatch.setattr(adapter, "_after_begin_hook", _commit_after_begin)
+
+        with pytest.raises(CustodiumError) as exc_race:
+            gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))
+        assert injected is True
+        assert exc_race.value.code == INVALID_ARGUMENTS
+        assert exc_race.value.details.get("reason") == "snapshot_mismatch"
+
+        # Subsequent fresh read sees coherent snapshot B rows under snapshot B's digest,
+        # and continuation with B's cursor produces the exact next page without duplication.
+        page1_b = gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))["result"]
+        assert [r["order_id"] for r in page1_b["rows"]] == ["ord-a-00", "ord-a-01"]
+        snap_b = page1_b["snapshot"]["snapshot_digest"]
+        assert snap_b != snap_a
+
+        page2_b = gw.execute(
+            alpha,
+            _direct_req(cat, "list_orders", {"limit": 2, "cursor": page1_b["pagination"]["next_cursor"]}),
+        )["result"]
+        assert [r["order_id"] for r in page2_b["rows"]] == ["ord-a-02", "ord-a-03"]
+        assert page2_b["snapshot"]["snapshot_digest"] == snap_b
+    finally:
+        writer.close()
+
+
+def test_data01_3_final_fingerprint_enforces_cumulative_time_budget(env, monkeypatch):
+    """C154 Residual B oracle:
+    Both fp_before and fp_after I/O are charged to the cumulative max_time_ms budget,
+    and exceeding the deadline during fp_after refuses with BUDGET_EXCEEDED (time_ms)
+    before releasing any rows, while a fast control succeeds cleanly.
+    """
+    gw: Gateway = env["gateway"]
+    cat: Catalog = env["catalog"]
+    auth: AuthArcanaAuthPort = env["auth"]
+    adapter: SqlReadAdapter = env["adapter"]
+
+    alpha = auth.authenticate("tok-alpha")
+    assert alpha is not None
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(adapter, "_monotonic", lambda: clock["now"])
+
+    real_fp = adapter._snapshot_file_fingerprint
+    fp_delays: list[float] = []
+
+    def _timed_fp(resolved_path: Path) -> dict[str, Any]:
+        fp = real_fp(resolved_path)
+        if fp_delays:
+            clock["now"] += fp_delays.pop(0)
+        return fp
+
+    monkeypatch.setattr(adapter, "_snapshot_file_fingerprint", _timed_fp)
+
+    # 1. Ordinary fast control: fp_before (50ms) + fp_after (50ms) = 100ms < 1000ms -> passes.
+    fp_delays[:] = [0.05, 0.05]
+    fast_res = gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))["result"]
+    assert [r["order_id"] for r in fast_res["rows"]] == ["ord-a-01", "ord-a-02"]
+    assert fp_delays == []
+
+    # 2. Slow final fingerprint: fp_before (50ms) + fp_after (1000ms) = 1050ms >= 1000ms -> refused.
+    fp_delays[:] = [0.05, 1.0]
+    with pytest.raises(CustodiumError) as exc_after:
+        gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))
+    assert exc_after.value.code == BUDGET_EXCEEDED
+    assert exc_after.value.details.get("limit_kind") == "time_ms"
+    assert exc_after.value.details.get("max_time_ms") == 1000
+    assert fp_delays == []
+
+    # 3. Slow initial fingerprint: fp_before (1100ms) >= 1000ms -> refused before BEGIN/query execution.
+    begin_called = False
+
+    def _fail_if_begin(_resolved_path: Path) -> None:
+        nonlocal begin_called
+        begin_called = True
+
+    monkeypatch.setattr(adapter, "_after_begin_hook", _fail_if_begin)
+    fp_delays[:] = [1.1]
+    with pytest.raises(CustodiumError) as exc_before:
+        gw.execute(alpha, _direct_req(cat, "list_orders", {"limit": 2}))
+    assert exc_before.value.code == BUDGET_EXCEEDED
+    assert exc_before.value.details.get("limit_kind") == "time_ms"
+    assert exc_before.value.details.get("max_time_ms") == 1000
+    assert begin_called is False
+    assert fp_delays == []
+
+
