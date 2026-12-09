@@ -112,9 +112,11 @@ class FilePolicy:
     namespace gets nothing. A project the actor may not see behaves exactly like a project that does not exist. A
     visible project without the needed effect returns AUTHZ_DENIED.
 
-    When an operation declares non-empty ``required_capabilities``, named-capability grants are enforced
-    fail-closed whenever ``enforce_capabilities`` is True, the actor's grant defines ``"capabilities"``,
-    or the actor carries attached capabilities/scopes in ``actor.attributes``.
+    When an operation declares non-empty ``required_capabilities``, named-capability checks are always
+    enforced fail-closed by default (default-deny when the required capability is absent from both the
+    actor's grant ``"capabilities"`` and attached ``actor.attributes`` scopes/capabilities), regardless of
+    ``enforce_capabilities``. Legacy fallback without capability fields applies only to operations with
+    empty ``required_capabilities``.
     """
 
     actors: dict[str, dict] = field(default_factory=dict)
@@ -154,14 +156,17 @@ class FilePolicy:
             req = tuple(required_capabilities)
             if any(not isinstance(c, str) or not c for c in req):
                 return False
-            if self.enforce_capabilities or "capabilities" in grant:
+            has_grant_caps = "capabilities" in grant
+            actor_caps = actor_capabilities(actor)
+            if not has_grant_caps and actor_caps is None:
+                return False
+            if self.enforce_capabilities or has_grant_caps:
                 raw_caps = grant.get("capabilities")
                 if not isinstance(raw_caps, (list, tuple, set, frozenset)):
                     return False
                 granted_caps = {c for c in raw_caps if isinstance(c, str) and c}
                 if not all(cap in granted_caps for cap in req):
                     return False
-            actor_caps = actor_capabilities(actor)
             if actor_caps is not None and not all(cap in actor_caps for cap in req):
                 return False
         return True

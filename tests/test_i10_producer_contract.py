@@ -447,7 +447,11 @@ def test_served_mcp_positive_execution_revoked_grant_denial_and_invalid_inputs(t
 
     policy = FilePolicy(
         {
-            "arcana/alice": {"projects": {"initiative10": ["read"]}, "programs": []},
+            "arcana/alice": {
+                "projects": {"initiative10": ["read"]},
+                "programs": [],
+                "capabilities": ["i10.atlas.read"],
+            },
             "arcana/revoked-visible": {"visible": ["initiative10"], "projects": {}, "programs": []},
             "arcana/outsider": {"projects": {}, "programs": []},
         }
@@ -610,7 +614,11 @@ def test_served_mcp_positive_execution_revoked_grant_denial_and_invalid_inputs(t
         assert len(upstream_state["requests"]) == 0
 
         # Restore Alice's grant for invalid-input checks.
-        policy.actors["arcana/alice"] = {"projects": {"initiative10": ["read"]}, "programs": []}
+        policy.actors["arcana/alice"] = {
+            "projects": {"initiative10": ["read"]},
+            "programs": [],
+            "capabilities": ["i10.atlas.read"],
+        }
 
         # 2d. Invalid node_id, extra arg, invalid locale, and missing required arg -> pre-fetch refusal (0 fetches).
         bad_inputs = [
@@ -650,7 +658,15 @@ def test_exact_8192_utf8_byte_output_cap_boundary(tmp_path, i10_upstream):
     alice = Actor("alice", "arcana")
     gw = Gateway(
         cat,
-        FilePolicy({"arcana/alice": {"projects": {"initiative10": ["read"]}, "programs": []}}),
+        FilePolicy(
+            {
+                "arcana/alice": {
+                    "projects": {"initiative10": ["read"]},
+                    "programs": [],
+                    "capabilities": ["i10.atlas.read"],
+                }
+            }
+        ),
         MemorySecrets({}),
         {HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter()},
     )

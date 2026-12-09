@@ -538,9 +538,14 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
     }
 
     all_pids = [pid for _, pid, _ in PRODUCER_CARDS]
+    all_caps = [cap for op in ops.values() for cap in op["exec"].get("required_capabilities", [])]
     policy = FilePolicy(
         {
-            "arcana/alice": {"projects": {pid: ["read"] for pid in all_pids}, "programs": []},
+            "arcana/alice": {
+                "projects": {pid: ["read"] for pid in all_pids},
+                "programs": [],
+                "capabilities": all_caps,
+            },
             "arcana/revoked-visible": {"visible": all_pids, "projects": {}, "programs": []},
             "arcana/outsider": {"projects": {}, "programs": []},
         }
@@ -805,7 +810,11 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
         assert len(upstream_state["requests"]) == 0
 
         # 2d. Invalid-input pre-fetch refusal across all 4 producers (0 upstream fetches).
-        policy.actors["arcana/alice"] = {"projects": {pid: ["read"] for pid in all_pids}, "programs": []}
+        policy.actors["arcana/alice"] = {
+            "projects": {pid: ["read"] for pid in all_pids},
+            "programs": [],
+            "capabilities": all_caps,
+        }
         invalid_cases = [
             ("contract-place", {"locale": "de"}, INVALID_ARGUMENTS),
             ("contract-place", {"locale": "en", "limit": 21}, INVALID_ARGUMENTS),
@@ -1477,7 +1486,8 @@ def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj
     assert op is not None
     assert op["exec"]["required_capabilities"] == ["cubrim.benchmark.read"]
 
-    # Part 1: FilePolicy named-capability enforcement (grant, missing, revoked)
+    # Part 1: Default FilePolicy (no enforce_capabilities=True) named-capability enforcement
+    # (grant, missing, legacy grant without "capabilities" field, and revocation)
     actors_cfg = {
         "arcana/granted": {
             "projects": {"cubrim": ["read"]},
@@ -1494,7 +1504,8 @@ def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj
             "programs": [],
         },
     }
-    policy = FilePolicy(actors_cfg, enforce_capabilities=True)
+    policy = FilePolicy(actors_cfg)
+    assert policy.enforce_capabilities is False
     gw = Gateway(cat, policy, MemorySecrets({}), {HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter()})
 
     granted = Actor("granted", "arcana")
@@ -1509,7 +1520,9 @@ def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj
     assert len(upstream_state["requests"]) == before_calls + 1
     inv_id = res["invocation_id"]
 
-    # (b) Actor with project/read grant but missing cubrim.benchmark.read fails closed with AUTHZ_DENIED & 0 provider calls
+    # (b) Actor with project/read grant but missing cubrim.benchmark.read OR legacy grant lacking
+    #     "capabilities" field (and actor without attached scopes) fails closed with AUTHZ_DENIED,
+    #     0 provider attempts, and no status disclosure
     for idx, denied_actor in enumerate((missing_cap, no_caps_field)):
         calls_before = len(upstream_state["requests"])
         with pytest.raises(CustodiumError) as ei:
@@ -1517,21 +1530,30 @@ def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj
         assert ei.value.code == AUTHZ_DENIED
         assert ei.value.details.get("required_capabilities") == ["cubrim.benchmark.read"]
         assert len(upstream_state["requests"]) == calls_before
+        with pytest.raises(CustodiumError) as ei_stat:
+            gw.execute(denied_actor, {"mode": "status", "invocation_id": inv_id})
+        assert ei_stat.value.code == NOT_FOUND
+        assert len(upstream_state["requests"]) == calls_before
 
-    # (c) Revoking cubrim.benchmark.read from previously granted actor denies new execute (0 provider calls)
-    #     AND denies status/release of the prior invocation
-    actors_cfg["arcana/granted"]["capabilities"] = []
-    calls_before = len(upstream_state["requests"])
-    with pytest.raises(CustodiumError) as ei_rev:
-        gw.execute(granted, _direct_request(op, {}, request_id="req-c227-revoked"))
-    assert ei_rev.value.code == AUTHZ_DENIED
-    assert ei_rev.value.details.get("required_capabilities") == ["cubrim.benchmark.read"]
-    assert len(upstream_state["requests"]) == calls_before
+    # (c) Revoking cubrim.benchmark.read from previously granted actor (both empty list and removing
+    #     "capabilities" field altogether) denies new execute (0 provider calls) AND denies status/release
+    #     of the prior invocation with AUTHZ_DENIED (no status disclosure)
+    for revoked_caps in ([], None):
+        if revoked_caps is None:
+            actors_cfg["arcana/granted"].pop("capabilities", None)
+        else:
+            actors_cfg["arcana/granted"]["capabilities"] = revoked_caps
+        calls_before = len(upstream_state["requests"])
+        with pytest.raises(CustodiumError) as ei_rev:
+            gw.execute(granted, _direct_request(op, {}, request_id=f"req-c227-revoked-{revoked_caps}"))
+        assert ei_rev.value.code == AUTHZ_DENIED
+        assert ei_rev.value.details.get("required_capabilities") == ["cubrim.benchmark.read"]
+        assert len(upstream_state["requests"]) == calls_before
 
-    with pytest.raises(CustodiumError) as ei_rel:
-        gw.execute(granted, {"mode": "status", "invocation_id": inv_id})
-    assert ei_rel.value.code == AUTHZ_DENIED
-    assert len(upstream_state["requests"]) == calls_before
+        with pytest.raises(CustodiumError) as ei_rel:
+            gw.execute(granted, {"mode": "status", "invocation_id": inv_id})
+        assert ei_rel.value.code == AUTHZ_DENIED
+        assert len(upstream_state["requests"]) == calls_before
 
     # Part 2: AuthArcanaAuthPort + AuthBackedPolicy scopes/attributes capability enforcement & live revocation
     auth = AuthArcanaAuthPort()
@@ -1580,6 +1602,38 @@ def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj
     assert len(upstream_state["requests"]) == calls_before
 
 
+    # Part 3: Operations without required_capabilities continue to work under default FilePolicy with legacy grants
+    legacy_card = _card_for_base("cubrim.json", upstream_url)
+    legacy_card["project_id"] = "cubrim-legacy"
+    legacy_card["operations"][0]["operation_id"] = "cubrim.benchmark.legacy_read"
+    legacy_card["operations"][0]["exec"].pop("required_capabilities", None)
+    cat.register_project(legacy_card)
+    legacy_op = cat.operation("cubrim-legacy", "cubrim.benchmark.legacy_read")
+    assert legacy_op is not None
+    assert not legacy_op["exec"].get("required_capabilities")
+
+    legacy_policy = FilePolicy(
+        {
+            "arcana/legacy-reader": {
+                "projects": {"cubrim-legacy": ["read"]},
+                "programs": [],
+            }
+        }
+    )
+    gw_legacy = Gateway(
+        cat,
+        legacy_policy,
+        MemorySecrets({}),
+        {HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter()},
+    )
+    legacy_actor = Actor("legacy-reader", "arcana")
+    calls_before = len(upstream_state["requests"])
+    res_legacy = gw_legacy.execute(legacy_actor, _direct_request(legacy_op, {}, request_id="req-c227-legacy-ok"))
+    assert res_legacy["state"] == "succeeded"
+    assert "cubrim" in res_legacy["result"]["aggregate_overall"]
+    assert len(upstream_state["requests"]) == calls_before + 1
+
+
 def test_talomnia_c164_c455_error_schema_emitted_instance_boundary(tmp_path, xproj_upstream):
     """Talomnia C164/C455: Gateway emits the core CustodiumError.to_dict() envelope preserving uppercase
     code, details.upstream_code, and invocation/effect metadata, while the producer-domain projection
@@ -1588,7 +1642,15 @@ def test_talomnia_c164_c455_error_schema_emitted_instance_boundary(tmp_path, xpr
     card_template = _load_card("talomnia.json")
     error_schema = card_template["operations"][0]["exec"]["error_schema"]
     actor = Actor("alice", "arcana")
-    policy = FilePolicy({"arcana/alice": {"projects": {"talomnia": ["read"]}, "programs": []}})
+    policy = FilePolicy(
+        {
+            "arcana/alice": {
+                "projects": {"talomnia": ["read"]},
+                "programs": [],
+                "capabilities": ["talomnia.roadmap.read"],
+            }
+        }
+    )
 
     fault_cases = [
         ("/fault/status-503", None, "upstream_unavailable"),
