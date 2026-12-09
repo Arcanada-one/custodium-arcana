@@ -628,6 +628,13 @@ class ScopedFileAdapter:
             next_cursor = None if complete else str(next_row)
 
         export_bytes = exported_text.encode("utf-8")
+        if len(export_bytes) > effective_max_bytes:
+            raise CustodiumError(
+                BUDGET_EXCEEDED,
+                f"exported content ({len(export_bytes)} bytes) exceeds max_bytes limit ({effective_max_bytes})",
+                limit_name="max_bytes",
+                maximum=effective_max_bytes,
+            )
         export_sha = _sha256_bytes(export_bytes)
         limits = {
             "max_rows": max_rows_cap,

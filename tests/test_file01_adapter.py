@@ -513,6 +513,72 @@ def test_file01_4_blob_chunking_export_row_byte_limits_and_unsupported_mime(file
     assert byte_capped["result"]["next_cursor"] == str(byte_capped["result"]["rows_returned"])
 
 
+def test_file01_4_empty_export_enforces_max_bytes_boundary(file01_env):
+    """C157 regression: empty/past-end document_export enforces effective max_bytes on UTF-8 output."""
+    gw = file01_env["gw"]
+    cat = file01_env["cat"]
+    alice = file01_env["alice"]
+    op_exp = cat.operation("scoped-files", "files.document_export")
+
+    (file01_env["alice_primary"] / "c157.csv").write_text("id,name\n1,A\n", encoding="utf-8")
+
+    # json_empty_under_budget: "[]" is 2 UTF-8 bytes > max_bytes=1 -> BUDGET_EXCEEDED
+    json_under = _err_of(
+        lambda: gw.execute(
+            alice,
+            _direct_req(
+                op_exp,
+                {"path": "c157.csv", "cursor": "50", "export_mime": "application/json", "max_bytes": 1},
+            ),
+        )
+    )
+    assert json_under.code == BUDGET_EXCEEDED
+
+    # json_empty_exact_budget: "[]" is 2 UTF-8 bytes == max_bytes=2 -> success
+    json_exact = gw.execute(
+        alice,
+        _direct_req(
+            op_exp,
+            {"path": "c157.csv", "cursor": "50", "export_mime": "application/json", "max_bytes": 2},
+        ),
+    )
+    assert json_exact["state"] == "succeeded"
+    assert json_exact["result"]["bytes_returned"] == 2
+    assert json_exact["result"]["rows_returned"] == 0
+    assert json_exact["result"]["complete"] is True
+    assert json_exact["result"]["truncated"] is False
+    assert json_exact["result"]["next_cursor"] is None
+    assert json_exact["result"]["exported_content"] == "[]"
+
+    # csv_empty_under_budget: "id,name\n" is 8 UTF-8 bytes > max_bytes=7 -> BUDGET_EXCEEDED
+    csv_under = _err_of(
+        lambda: gw.execute(
+            alice,
+            _direct_req(
+                op_exp,
+                {"path": "c157.csv", "cursor": "50", "export_mime": "text/csv", "max_bytes": 7},
+            ),
+        )
+    )
+    assert csv_under.code == BUDGET_EXCEEDED
+
+    # csv_empty_exact_budget: "id,name\n" is 8 UTF-8 bytes == max_bytes=8 -> success
+    csv_exact = gw.execute(
+        alice,
+        _direct_req(
+            op_exp,
+            {"path": "c157.csv", "cursor": "50", "export_mime": "text/csv", "max_bytes": 8},
+        ),
+    )
+    assert csv_exact["state"] == "succeeded"
+    assert csv_exact["result"]["bytes_returned"] == 8
+    assert csv_exact["result"]["rows_returned"] == 0
+    assert csv_exact["result"]["complete"] is True
+    assert csv_exact["result"]["truncated"] is False
+    assert csv_exact["result"]["next_cursor"] is None
+    assert csv_exact["result"]["exported_content"] == "id,name\n"
+
+
 def test_file01_4_protected_artifact_access_under_auth_revocation_and_cross_actor_status(file01_env):
     gw = file01_env["gw"]
     cat = file01_env["cat"]
