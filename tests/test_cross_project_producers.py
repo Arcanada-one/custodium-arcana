@@ -1246,6 +1246,130 @@ def test_cubrim_c224_projection_nullable_positive_and_malformed_negative_cases(x
         assert ei.value.details["upstream_code"] == "upstream_malformed", payload
 
 
+def test_cubrim_c225_large_int_overflow_and_lone_surrogate_fail_closed(xproj_upstream):
+    """Cubrim-Brain C225 regressions: 310-digit int and isolated UTF-16 surrogates fail closed cleanly."""
+    upstream_url, upstream_state = xproj_upstream
+    card = _card_for_base("cubrim.json", upstream_url, path="/fault/cubrim-raw")
+    op = card["operations"][0]
+    out_validator = jsonschema.Draft202012Validator(op["exec"]["output_schema"])
+    ctx = CallContext(actor=Actor("alice", "arcana"), invocation_id="inv-c225", call_key="k-c225", secrets=MemorySecrets({}))
+    adapter = HttpProjectedReadAdapter()
+    upstream_state["cubrim_raw_status"] = 200
+
+    # 1. 310-digit JSON integers under a valid aggregate key -> typed UPSTREAM_ERROR / upstream_malformed (no OverflowError).
+    overflow_raw_bodies = [
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":' + (b"9" * 310) + b"}}",
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":1' + (b"0" * 309) + b"}}",
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":-' + (b"9" * 310) + b"}}",
+    ]
+    for raw_body in overflow_raw_bodies:
+        upstream_state["cubrim_raw_body"] = raw_body
+        with pytest.raises(CustodiumError) as ei:
+            adapter.invoke(op, {}, ctx)
+        assert ei.value.code == UPSTREAM_ERROR
+        assert ei.value.details["upstream_code"] == "upstream_malformed"
+
+    for huge_val in (10**309, int("9" * 310), -int("9" * 310), 2**1024):
+        with pytest.raises(CustodiumError) as ei:
+            project_cubrim_overall(
+                {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": huge_val}},
+                {},
+                {"kind": "cubrim_overall"},
+            )
+        assert ei.value.code == UPSTREAM_ERROR
+        assert ei.value.details["upstream_code"] == "upstream_malformed"
+
+    # Zero coercion / zero truncation positive control: valid finite int and float ratios stay untouched.
+    upstream_state["cubrim_raw_body"] = (
+        b'{"archiver_order":["cubrim","gzip","rar"],"aggregate_overall":{"cubrim":0.189,"gzip":0,"rar":1}}'
+    )
+    res = adapter.invoke(op, {}, ctx)
+    out_validator.validate(res)
+    assert res == {"aggregate_overall": {"cubrim": 0.189, "gzip": 0, "rar": 1}}
+    assert type(res["aggregate_overall"]["cubrim"]) is float
+    assert type(res["aggregate_overall"]["gzip"]) is int
+    assert type(res["aggregate_overall"]["rar"]) is int
+
+    # 2. Isolated UTF-16 surrogates (\uD800..\uDFFF) -> typed UPSTREAM_ERROR / upstream_malformed (no UnicodeEncodeError).
+    surrogate_raw_bodies = [
+        rb'{"archiver_order":["\uD800"],"aggregate_overall":{"\uD800":0.19}}',
+        rb'{"archiver_order":["cubrim\uD800"],"aggregate_overall":{"cubrim\uD800":0.19}}',
+        rb'{"archiver_order":["\uDFFF"],"aggregate_overall":{"\uDFFF":0.19}}',
+        rb'{"archiver_order":["cubrim","\uD800"],"aggregate_overall":{"cubrim":0.19}}',
+        rb'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":0.19,"\uD800":0.2}}',
+        rb'{"archiver_order":["\uDC00\uD800"],"aggregate_overall":{"\uDC00\uD800":0.19}}',
+    ]
+    for raw_body in surrogate_raw_bodies:
+        upstream_state["cubrim_raw_body"] = raw_body
+        with pytest.raises(CustodiumError) as ei:
+            adapter.invoke(op, {}, ctx)
+        assert ei.value.code == UPSTREAM_ERROR, raw_body
+        assert ei.value.details["upstream_code"] == "upstream_malformed", raw_body
+
+    for bad_name in ("\ud800", "cubrim\ud800", "\udfff", "\udc00\ud800"):
+        with pytest.raises(CustodiumError) as ei:
+            project_cubrim_overall(
+                {"archiver_order": [bad_name], "aggregate_overall": {bad_name: 0.19}},
+                {},
+                {"kind": "cubrim_overall"},
+            )
+        assert ei.value.code == UPSTREAM_ERROR
+        assert ei.value.details["upstream_code"] == "upstream_malformed"
+
+    # 3. Adapter-level UTF-8 serialization and collection_aggregate guards catch malformed upstream across all projections.
+    select_op = {
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "adapter": {
+                "kind": HTTP_PROJECTED_ADAPTER_KIND,
+                "config": {
+                    "base_url": upstream_url,
+                    "path": "/fault/cubrim-raw",
+                    "timeout_s": 5,
+                    "max_retries": 0,
+                    "max_upstream_bytes": 4096,
+                    "max_output_bytes": 4096,
+                    "projection": {"kind": "select_fields", "fields": {"label": "label"}},
+                },
+            },
+        }
+    }
+    upstream_state["cubrim_raw_body"] = rb'{"label":"bad-\uD800-value"}'
+    with pytest.raises(CustodiumError) as ei_sel:
+        adapter.invoke(select_op, {}, ctx)
+    assert ei_sel.value.code == UPSTREAM_ERROR
+    assert ei_sel.value.details["upstream_code"] == "upstream_malformed"
+
+    agg_op = {
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "adapter": {
+                "kind": HTTP_PROJECTED_ADAPTER_KIND,
+                "config": {
+                    "base_url": upstream_url,
+                    "path": "/fault/cubrim-raw",
+                    "timeout_s": 5,
+                    "max_retries": 0,
+                    "max_upstream_bytes": 4096,
+                    "max_output_bytes": 4096,
+                    "projection": {
+                        "kind": "collection_aggregate",
+                        "collection_path": "rows",
+                        "metrics": [{"as": "max_v", "op": "max", "field": "v"}],
+                    },
+                },
+            },
+        }
+    }
+    upstream_state["cubrim_raw_body"] = b'{"rows":[{"v":' + (b"9" * 310) + b"}]}"
+    with pytest.raises(CustodiumError) as ei_agg:
+        adapter.invoke(agg_op, {}, ctx)
+    assert ei_agg.value.code == UPSTREAM_ERROR
+    assert ei_agg.value.details["upstream_code"] == "upstream_malformed"
+
+
 def test_cubrim_c224_output_over_4096_bytes_fails_closed(xproj_upstream):
     """Projected aggregate_overall > 4096 UTF-8 bytes fails closed with BUDGET_EXCEEDED / result_too_large."""
     upstream_url, upstream_state = xproj_upstream

@@ -31,6 +31,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Protocol
@@ -67,11 +68,20 @@ from .ports import Actor, CallContext, FilePolicy, MemorySecrets, PolicyPort, Se
 from .server import create_app
 
 KB_PROJECTION_DOC_SCHEMA = "custodium.kb-projection-document/1"
+KB_PROJECTION_GEN_SCHEMA = "custodium.kb-projection-generation/1"
 KB_QUAL_RECEIPT_SCHEMA = "custodium.kb01-qualification-receipt/1"
 KB_SEARCH_INTERFACE_ID = "kb.projection.search/1"
 KB_PUBLISH_SCOPE = "custodium.kb.projection:publish"
 KB_WORK_ITEM_ID = "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
 NOT_MEASURED = "NOT_MEASURED"
+DEFAULT_SCRUTATOR_SOURCE_PREFIX = "custodium/projections"
+SCRUTATOR_WRITE_MODES: tuple[str, ...] = ("feeder", "project")
+SCRUTATOR_MAX_SEARCH_LIMIT = 50
+_SCRUTATOR_DOC_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_SCRUTATOR_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SCRUTATOR_SCORE_KINDS: tuple[str, ...] = ("rrf", "colbert_rerank")
+_PROJECTION_JSON_START = "<!-- custodium-projection-json:start -->"
+_PROJECTION_JSON_END = "<!-- custodium-projection-json:end -->"
 
 VALID_KINDS: tuple[str, ...] = ("project", "operation", "program", "reference")
 VALID_VISIBILITIES: tuple[str, ...] = ("public", "workspace", "scoped")
@@ -768,13 +778,285 @@ class InMemorySearchIndexClient:
             )
 
 
-class HttpScrutatorIndexClient:
-    """Fail-closed HTTP SearchIndexClient ready for live Scrutator HTTP wiring.
+def compute_scrutator_doc_id(namespace: str, source_path: str) -> str:
+    """Compute Scrutator v0.3.0 opaque 16-hex document ID: sha256(f'{namespace}|{source_path}')[:16]."""
+    return hashlib.sha256(f"{namespace}|{source_path}".encode("utf-8")).hexdigest()[:16]
 
-    - Validates base_url via custodium.adapters.check_base_url (HTTPS or loopback HTTP only).
-    - Disables HTTP redirects (3xx refused fail-closed).
-    - Resolves API key / bearer token strictly via SecretsPort at request time (zero hardcoded secrets).
-    - Enforces bounded payload and response sizes.
+
+def compute_scrutator_content_hash(content: str) -> str:
+    """Compute Scrutator v0.3.0 whole-document ingest content hash: 'sha256:<64-hex>'."""
+    return "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def compute_scrutator_index_snapshot_id(doc_key: str, indexed_at: str) -> str:
+    """Compute Scrutator v0.3.0 index_snapshot_id: sha256(f'{doc_key}|{indexed_at}')[:16]."""
+    return hashlib.sha256(f"{doc_key}|{indexed_at}".encode("utf-8")).hexdigest()[:16]
+
+
+def _check_scrutator_namespace(namespace: str) -> str:
+    if (
+        not isinstance(namespace, str)
+        or not namespace.strip()
+        or len(namespace) > 128
+        or "/" in namespace
+        or "\\" in namespace
+        or ".." in namespace
+        or "?" in namespace
+        or "#" in namespace
+    ):
+        raise CustodiumError(INVALID_REQUEST, "invalid scrutator namespace")
+    return namespace.strip()
+
+
+def _normalize_source_prefix(prefix: str) -> str:
+    if not isinstance(prefix, str) or not prefix.strip():
+        raise ValueError("source_prefix must be a non-empty string")
+    cleaned = prefix.strip().strip("/")
+    if not cleaned or ".." in cleaned or "\\" in cleaned:
+        raise ValueError("source_prefix must be a clean relative path")
+    return cleaned
+
+
+def projection_doc_source_path(
+    namespace: str,
+    doc_id: str,
+    *,
+    prefix: str = DEFAULT_SCRUTATOR_SOURCE_PREFIX,
+) -> str:
+    """Deterministic Scrutator source_path for a Custodium projection document."""
+    ns = _check_scrutator_namespace(namespace)
+    pref = _normalize_source_prefix(prefix)
+    did = _check_non_empty_str(doc_id, "doc_id", 256)
+    safe_id = urllib.parse.quote(did, safe="._-@")
+    return f"{pref}/{ns}/docs/{safe_id}.md"
+
+
+def projection_generation_source_path(
+    namespace: str,
+    *,
+    prefix: str = DEFAULT_SCRUTATOR_SOURCE_PREFIX,
+) -> str:
+    """Deterministic Scrutator source_path for a namespace's generation manifest."""
+    ns = _check_scrutator_namespace(namespace)
+    pref = _normalize_source_prefix(prefix)
+    return f"{pref}/{ns}/_generation.md"
+
+
+def _sanitize_prose(value: str) -> str:
+    return (
+        str(value)
+        .replace(_PROJECTION_JSON_START, "")
+        .replace(_PROJECTION_JSON_END, "")
+        .replace("\r", " ")
+        .strip()
+    )
+
+
+def _render_projection_markdown(doc: Mapping[str, Any]) -> str:
+    """Render a Custodium projection doc as a Scrutator markdown document with heading + canonical JSON."""
+    _validate_projection_doc(doc)
+    doc_id = _sanitize_prose(str(doc["id"]))
+    title = _sanitize_prose(str(doc.get("title", "")))
+    purpose = _sanitize_prose(str(doc.get("purpose", "")))
+    tags = " ".join(_sanitize_prose(str(t)) for t in (doc.get("tags") or []))
+    searchable = _sanitize_prose(str(doc.get("searchable_text", "")))
+    lines = [
+        f"# {doc_id}",
+        "",
+        f"{title} -- {purpose}".strip(),
+        (
+            f"namespace: {doc['namespace']} kind: {doc['kind']} revision: {doc['revision']} "
+            f"owner: {doc['owner']} visibility: {doc['visibility']}"
+        ),
+    ]
+    if tags:
+        lines.append(f"tags: {tags}")
+    if searchable:
+        lines.append(searchable)
+    lines.extend(
+        [
+            "",
+            _PROJECTION_JSON_START,
+            "```json",
+            _canonical_json(doc),
+            "```",
+            _PROJECTION_JSON_END,
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_generation_markdown(state: IndexGenerationState) -> str:
+    """Render namespace generation state as a Scrutator markdown manifest document."""
+    payload = {
+        "schema": KB_PROJECTION_GEN_SCHEMA,
+        "namespace": state.namespace,
+        "generation": state.generation,
+        "catalog_seq": int(state.catalog_seq),
+        "ref_seq": int(state.ref_seq),
+        "snapshot_digest": state.snapshot_digest,
+        "doc_count": int(state.doc_count),
+        "updated_at": state.updated_at,
+        "admitted_for_execution": False,
+    }
+    return "\n".join(
+        [
+            f"# custodium-generation:{state.namespace}",
+            "",
+            f"generation: {state.generation}",
+            "",
+            _PROJECTION_JSON_START,
+            "```json",
+            _canonical_json(payload),
+            "```",
+            _PROJECTION_JSON_END,
+            "",
+        ]
+    )
+
+
+def _extract_embedded_json(content: str) -> dict[str, Any] | None:
+    """Extract the canonical JSON object embedded inside a Custodium Scrutator markdown document."""
+    if not isinstance(content, str):
+        return None
+    start_idx = content.rfind(_PROJECTION_JSON_START)
+    if start_idx == -1:
+        return None
+    end_idx = content.find(_PROJECTION_JSON_END, start_idx + len(_PROJECTION_JSON_START))
+    if end_idx == -1:
+        return None
+    block = content[start_idx + len(_PROJECTION_JSON_START) : end_idx].strip()
+    if block.startswith("```json"):
+        block = block[len("```json") :].strip()
+    elif block.startswith("```"):
+        block = block[3:].strip()
+    if block.endswith("```"):
+        block = block[:-3].strip()
+    try:
+        parsed = json.loads(block)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+@dataclass(frozen=True)
+class ScrutatorIndexReceipt:
+    """Typed response for Scrutator POST /v1/index or POST /v1/project/index."""
+
+    chunks_indexed: int
+    source_path: str
+    namespace: str
+    strategy_used: str
+    source_id: str
+    content_hash: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chunks_indexed": self.chunks_indexed,
+            "source_path": self.source_path,
+            "namespace": self.namespace,
+            "strategy_used": self.strategy_used,
+            "source_id": self.source_id,
+            "content_hash": self.content_hash,
+        }
+
+
+@dataclass(frozen=True)
+class ScrutatorDeleteReceipt:
+    """Typed response for Scrutator DELETE /v1/index or DELETE /v1/project/index."""
+
+    namespace: str
+    source_path: str
+    chunks_deleted: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "namespace": self.namespace,
+            "source_path": self.source_path,
+            "chunks_deleted": self.chunks_deleted,
+        }
+
+
+@dataclass(frozen=True)
+class ScrutatorSearchHit:
+    """Typed hit from Scrutator POST /v1/search (non-authorizing by construction)."""
+
+    chunk_id: str
+    source_path: str
+    source_type: str
+    chunk_index: int
+    score: float
+    namespace: str
+    source_id: str
+    content_hash: str
+    content: str = ""
+    project: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    heading_hierarchy: list[str] = field(default_factory=list)
+    citation: dict[str, Any] | None = None
+    trust_tier: str = "curated"
+    admitted_for_execution: bool = False
+
+    def __post_init__(self) -> None:
+        if self.admitted_for_execution is not False:
+            raise ValueError("ScrutatorSearchHit must never set admitted_for_execution=True")
+
+
+@dataclass(frozen=True)
+class ScrutatorSearchResponse:
+    """Typed response for Scrutator POST /v1/search."""
+
+    results: list[ScrutatorSearchHit]
+    total: int
+    query: str
+    search_time_ms: float
+
+
+@dataclass(frozen=True)
+class ScrutatorFetchResult:
+    """Typed verified response for Scrutator POST /v1/fetch (non-authorizing by construction)."""
+
+    source_id: str
+    path: str
+    content: str
+    content_len_tokens: int
+    content_hash: str
+    index_snapshot_id: str
+    indexed_at: str
+    embedding_model_id: str
+    namespace: str
+    trust_class: str
+    content_exact: bool
+    stale: bool = False
+    trust_tier: str = "curated"
+    chunk_manifest: list[dict[str, Any]] = field(default_factory=list)
+    admitted_for_execution: bool = False
+
+    def __post_init__(self) -> None:
+        if self.admitted_for_execution is not False:
+            raise ValueError("ScrutatorFetchResult must never set admitted_for_execution=True")
+
+
+class ScrutatorV03Client:
+    """Fail-closed HTTP client speaking the exact live Arcanada-one/scrutator v0.3.0 wire API.
+
+    Real Scrutator v0.3.0 routes (zero mock-only routes):
+    - Write/ingest: POST /v1/index (X-KB-Feeder-Token) when write_mode='feeder',
+      or POST /v1/project/index (Authorization: Bearer) when write_mode='project'.
+    - Delete: DELETE /v1/index (X-KB-Rollback-Token) when write_mode='feeder',
+      or DELETE /v1/project/index (Authorization: Bearer) when write_mode='project'.
+    - Search: POST /v1/search (Authorization: Bearer).
+    - Fetch/readback: POST /v1/fetch (Authorization: Bearer).
+    - Chunks: GET /v1/chunks (Authorization: Bearer).
+
+    Security invariants:
+    - Validates base_url via custodium.adapters.check_base_url (https:// or loopback http:// only)
+      at construction and again before every secret resolution.
+    - Enforces follow_redirects=False and transport retries=0 (3xx refused fail-closed).
+    - Resolves every credential strictly via SecretsPort at request time; missing or empty
+      secrets raise CustodiumError(UNAVAILABLE) with zero HTTP requests sent.
+    - Strictly enforces admitted_for_execution=False on every search/fetch hit and projection doc.
     """
 
     def __init__(
@@ -782,53 +1064,128 @@ class HttpScrutatorIndexClient:
         base_url: str,
         *,
         secrets: SecretsPort,
-        api_key_secret_ref: str,
+        bearer_secret_ref: str | None = None,
+        api_key_secret_ref: str | None = None,
+        feeder_secret_ref: str | None = None,
+        rollback_secret_ref: str | None = None,
+        write_mode: str | None = None,
         auth_header: str = "Authorization",
         auth_scheme: str | None = "Bearer",
+        source_prefix: str = DEFAULT_SCRUTATOR_SOURCE_PREFIX,
         timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
         http_client: httpx.Client | None = None,
     ) -> None:
-        check_base_url(base_url, "scrutator_base_url")
-        if not isinstance(api_key_secret_ref, str) or not api_key_secret_ref.strip():
-            raise ValueError("api_key_secret_ref must be a non-empty string")
-        self._base_url = base_url.rstrip("/")
+        self._base_url = check_base_url(base_url, "scrutator_base_url")
         self._secrets = secrets
-        self._api_key_secret_ref = api_key_secret_ref.strip()
+
+        effective_bearer = bearer_secret_ref if bearer_secret_ref is not None else api_key_secret_ref
+        if effective_bearer is not None:
+            if not isinstance(effective_bearer, str) or not effective_bearer.strip():
+                raise ValueError("api_key_secret_ref / bearer_secret_ref must be a non-empty string")
+            effective_bearer = effective_bearer.strip()
+        if feeder_secret_ref is not None:
+            if not isinstance(feeder_secret_ref, str) or not feeder_secret_ref.strip():
+                raise ValueError("feeder_secret_ref must be a non-empty string")
+            feeder_secret_ref = feeder_secret_ref.strip()
+        if rollback_secret_ref is not None:
+            if not isinstance(rollback_secret_ref, str) or not rollback_secret_ref.strip():
+                raise ValueError("rollback_secret_ref must be a non-empty string")
+            rollback_secret_ref = rollback_secret_ref.strip()
+
+        if effective_bearer is None and feeder_secret_ref is None and rollback_secret_ref is None:
+            raise ValueError("at least one secret reference must be configured")
+
+        if write_mode is None:
+            write_mode = "feeder" if (feeder_secret_ref is not None or rollback_secret_ref is not None) else "project"
+        if write_mode not in SCRUTATOR_WRITE_MODES:
+            raise ValueError(f"write_mode must be one of {SCRUTATOR_WRITE_MODES}")
+
+        self._bearer_secret_ref = effective_bearer
+        self._feeder_secret_ref = feeder_secret_ref
+        self._rollback_secret_ref = rollback_secret_ref
+        self._write_mode = write_mode
         self._auth_header = auth_header
         self._auth_scheme = auth_scheme
+        self._source_prefix = _normalize_source_prefix(source_prefix)
         self._timeout_s = float(timeout_s)
-        self._client = http_client or httpx.Client(follow_redirects=False, timeout=self._timeout_s)
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(
+            follow_redirects=False,
+            timeout=self._timeout_s,
+            transport=httpx.HTTPTransport(retries=0),
+        )
+        self._tracked_doc_ids: dict[str, set[str]] = {}
 
-    def _headers(self) -> dict[str, str]:
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> "ScrutatorV03Client":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _resolve_secret(self, secret_ref: str | None, purpose: str) -> str:
+        # Re-verify base_url before resolving any credential.
+        check_base_url(self._base_url, "scrutator_base_url")
+        if not secret_ref:
+            raise CustodiumError(UNAVAILABLE, f"scrutator {purpose} secret reference is not configured")
         try:
-            secret = self._secrets.resolve(self._api_key_secret_ref)
+            secret = self._secrets.resolve(secret_ref)
         except KeyError:
             raise CustodiumError(
                 UNAVAILABLE,
-                f"scrutator secret reference {self._api_key_secret_ref!r} is not mapped",
+                f"scrutator {purpose} secret reference {secret_ref!r} is not mapped",
             ) from None
         if not isinstance(secret, str) or not secret:
-            raise CustodiumError(UNAVAILABLE, "scrutator secret resolved to an empty value")
-        val = f"{self._auth_scheme} {secret}" if self._auth_scheme else secret
-        return {
-            self._auth_header: val,
-            "Content-Type": "application/json",
+            raise CustodiumError(UNAVAILABLE, f"scrutator {purpose} secret resolved to an empty value")
+        return secret
+
+    def _auth_headers(self, kind: str) -> dict[str, str]:
+        headers: dict[str, str] = {
             "Accept": "application/json",
             "User-Agent": f"custodium-kb-projector/{__version__}",
         }
+        if kind == "bearer":
+            secret = self._resolve_secret(self._bearer_secret_ref, "bearer")
+            headers[self._auth_header] = f"{self._auth_scheme} {secret}" if self._auth_scheme else secret
+        elif kind == "feeder":
+            secret = self._resolve_secret(self._feeder_secret_ref, "feeder")
+            headers["X-KB-Feeder-Token"] = secret
+        elif kind == "rollback":
+            secret = self._resolve_secret(self._rollback_secret_ref, "rollback")
+            headers["X-KB-Rollback-Token"] = secret
+        else:
+            raise ValueError(f"unsupported scrutator auth kind: {kind!r}")
+        return headers
 
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        headers = self._headers()
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        auth_kind: str,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+        allow_404: bool = False,
+        expect_list: bool = False,
+    ) -> Any:
+        headers = self._auth_headers(auth_kind)
+        body_bytes: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body_bytes = _canonical_json(payload).encode("utf-8")
+            if len(body_bytes) > MAX_BATCH_BYTES:
+                raise CustodiumError(INVALID_REQUEST, f"scrutator request exceeds {MAX_BATCH_BYTES} bytes")
         url = f"{self._base_url}{path}"
-        body_bytes = _canonical_json(payload).encode("utf-8") if payload is not None else None
-        if body_bytes is not None and len(body_bytes) > MAX_BATCH_BYTES:
-            raise CustodiumError(INVALID_REQUEST, f"scrutator request exceeds {MAX_BATCH_BYTES} bytes")
         try:
             resp = self._client.request(
                 method,
                 url,
                 headers=headers,
                 content=body_bytes,
+                params=params,
                 follow_redirects=False,
                 timeout=self._timeout_s,
             )
@@ -836,8 +1193,8 @@ class HttpScrutatorIndexClient:
             raise SearchIndexUnavailableError(f"scrutator transport error: {type(exc).__name__}") from None
         if 300 <= resp.status_code < 400:
             raise SearchIndexUnavailableError(f"scrutator redirect refused: HTTP {resp.status_code}")
-        if resp.status_code == 404:
-            return {"_not_found": True}
+        if resp.status_code == 404 and allow_404:
+            return None
         if resp.status_code < 200 or resp.status_code >= 300:
             raise SearchIndexUnavailableError(f"scrutator HTTP error: {resp.status_code}")
         raw = resp.content
@@ -847,9 +1204,329 @@ class HttpScrutatorIndexClient:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise SearchIndexUnavailableError("scrutator returned malformed JSON") from None
-        if not isinstance(data, dict):
+        if expect_list:
+            if not isinstance(data, list):
+                raise SearchIndexUnavailableError("scrutator returned non-list JSON")
+        elif not isinstance(data, dict):
             raise SearchIndexUnavailableError("scrutator returned non-object JSON")
         return data
+
+    # ------------------------------------------------------------------
+    # Native Scrutator v0.3.0 HTTP API methods
+    # ------------------------------------------------------------------
+
+    def index_document(
+        self,
+        *,
+        content: str,
+        source_path: str,
+        namespace: str,
+        project: str | None = None,
+        source_type: str | None = None,
+        max_tokens: int = 512,
+        overlap_tokens: int = 50,
+    ) -> ScrutatorIndexReceipt:
+        """Index one document via POST /v1/index (feeder) or POST /v1/project/index (project)."""
+        ns = _check_scrutator_namespace(namespace)
+        sp = _check_non_empty_str(source_path, "source_path", 512)
+        if not isinstance(content, str) or not content.strip():
+            raise CustodiumError(INVALID_REQUEST, "scrutator index content must be non-empty")
+
+        payload: dict[str, Any] = {
+            "content": content,
+            "source_path": sp,
+            "namespace": ns,
+            "max_tokens": int(max_tokens),
+            "overlap_tokens": int(overlap_tokens),
+        }
+        if source_type is not None:
+            payload["source_type"] = source_type
+        if self._write_mode == "project":
+            # Scrutator POST /v1/project/index refuses project != namespace with 403.
+            payload["project"] = ns
+            path = "/v1/project/index"
+            auth_kind = "bearer"
+        else:
+            if project is not None:
+                payload["project"] = project
+            path = "/v1/index"
+            auth_kind = "feeder"
+
+        data = self._request_json("POST", path, auth_kind=auth_kind, payload=payload)
+        resp_sp = str(data.get("source_path") or "")
+        resp_ns = str(data.get("namespace") or "")
+        if resp_sp != sp or resp_ns != ns:
+            raise SearchIndexUnavailableError("scrutator index response scope mismatch")
+        if "chunks_indexed" not in data or not isinstance(data["chunks_indexed"], int):
+            raise SearchIndexUnavailableError("scrutator index response missing integer chunks_indexed")
+        strategy = str(data.get("strategy_used") or "")
+        if not strategy:
+            raise SearchIndexUnavailableError("scrutator index response missing strategy_used")
+        return ScrutatorIndexReceipt(
+            chunks_indexed=int(data["chunks_indexed"]),
+            source_path=resp_sp,
+            namespace=resp_ns,
+            strategy_used=strategy,
+            source_id=compute_scrutator_doc_id(resp_ns, resp_sp),
+            content_hash=compute_scrutator_content_hash(content),
+        )
+
+    def delete_source(self, *, namespace: str, source_path: str) -> ScrutatorDeleteReceipt:
+        """Delete one indexed source via DELETE /v1/index (rollback) or DELETE /v1/project/index (project)."""
+        ns = _check_scrutator_namespace(namespace)
+        sp = _check_non_empty_str(source_path, "source_path", 512)
+        payload = {"namespace": ns, "source_path": sp}
+        if self._write_mode == "project":
+            path = "/v1/project/index"
+            auth_kind = "bearer"
+        else:
+            path = "/v1/index"
+            auth_kind = "rollback"
+
+        data = self._request_json("DELETE", path, auth_kind=auth_kind, payload=payload)
+        resp_sp = str(data.get("source_path") or "")
+        resp_ns = str(data.get("namespace") or "")
+        if resp_sp != sp or resp_ns != ns:
+            raise SearchIndexUnavailableError("scrutator delete response scope mismatch")
+        if "chunks_deleted" not in data or not isinstance(data["chunks_deleted"], int):
+            raise SearchIndexUnavailableError("scrutator delete response missing integer chunks_deleted")
+        return ScrutatorDeleteReceipt(
+            namespace=resp_ns,
+            source_path=resp_sp,
+            chunks_deleted=int(data["chunks_deleted"]),
+        )
+
+    def search_raw(
+        self,
+        *,
+        query: str,
+        namespace: str | None = None,
+        project: str | None = None,
+        source_type: str | None = None,
+        limit: int = 10,
+        min_score: float = 0.0,
+        include_content: bool = True,
+    ) -> ScrutatorSearchResponse:
+        """Run hybrid retrieval via POST /v1/search and parse exact Scrutator v0.3.0 hits."""
+        if not isinstance(query, str) or not query.strip():
+            raise CustodiumError(INVALID_REQUEST, "scrutator search query must be a non-empty string")
+        payload: dict[str, Any] = {
+            "query": query.strip(),
+            "limit": max(1, min(int(limit), SCRUTATOR_MAX_SEARCH_LIMIT)),
+            "min_score": float(min_score),
+            "include_content": bool(include_content),
+        }
+        if namespace is not None:
+            payload["namespace"] = _check_scrutator_namespace(namespace)
+        if project is not None:
+            payload["project"] = project
+        if source_type is not None:
+            payload["source_type"] = source_type
+
+        data = self._request_json("POST", "/v1/search", auth_kind="bearer", payload=payload)
+        raw_results = data.get("results")
+        if not isinstance(raw_results, list):
+            raise SearchIndexUnavailableError("scrutator search response missing results list")
+
+        hits: list[ScrutatorSearchHit] = []
+        for entry in raw_results:
+            if not isinstance(entry, dict):
+                raise SearchIndexUnavailableError("scrutator search result entry is not an object")
+            if "admitted_for_execution" in entry and entry["admitted_for_execution"] is not False:
+                raise SearchIndexUnavailableError("scrutator search hit attempted execution admission")
+            source_id = str(entry.get("source_id") or "")
+            if source_id and not _SCRUTATOR_DOC_ID_RE.fullmatch(source_id):
+                raise SearchIndexUnavailableError("scrutator search hit has malformed source_id")
+            content_hash = str(entry.get("content_hash") or "")
+            if content_hash and not _SCRUTATOR_SHA256_RE.fullmatch(content_hash):
+                raise SearchIndexUnavailableError("scrutator search hit has malformed content_hash")
+            citation = entry.get("citation")
+            parsed_citation: dict[str, Any] | None = None
+            if citation is not None:
+                if not isinstance(citation, dict):
+                    raise SearchIndexUnavailableError("scrutator search hit citation must be an object")
+                score_kind = citation.get("score_kind")
+                rel_score = citation.get("relevance_score")
+                if score_kind not in _SCRUTATOR_SCORE_KINDS:
+                    raise SearchIndexUnavailableError("scrutator search citation has unsupported score_kind")
+                if not isinstance(rel_score, (int, float)) or isinstance(rel_score, bool):
+                    raise SearchIndexUnavailableError("scrutator search citation missing numeric relevance_score")
+                parsed_citation = dict(citation)
+                parsed_citation["relevance_score"] = float(rel_score)
+            raw_meta = entry.get("metadata")
+            metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            raw_headings = entry.get("heading_hierarchy")
+            headings = [str(h) for h in raw_headings] if isinstance(raw_headings, list) else []
+            hits.append(
+                ScrutatorSearchHit(
+                    chunk_id=str(entry.get("chunk_id") or ""),
+                    source_path=str(entry.get("source_path") or ""),
+                    source_type=str(entry.get("source_type") or ""),
+                    chunk_index=int(entry.get("chunk_index", 0)),
+                    score=float(entry.get("score", 0.0)),
+                    namespace=str(entry.get("namespace") or ""),
+                    source_id=source_id,
+                    content_hash=content_hash,
+                    content=str(entry.get("content") or ""),
+                    project=entry.get("project") if isinstance(entry.get("project"), str) else None,
+                    metadata=metadata,
+                    heading_hierarchy=headings,
+                    citation=parsed_citation,
+                    trust_tier=str(entry.get("trust_tier") or "curated"),
+                    admitted_for_execution=False,
+                )
+            )
+        return ScrutatorSearchResponse(
+            results=hits,
+            total=int(data.get("total", len(hits))),
+            query=str(data.get("query", query)),
+            search_time_ms=float(data.get("search_time_ms", 0.0)),
+        )
+
+    def fetch_document(
+        self,
+        *,
+        doc_id: str,
+        by: str = "source_id",
+        range_spec: str | dict[str, Any] = "full",
+        include: list[str] | None = None,
+        expected_namespace: str | None = None,
+        expected_path: str | None = None,
+    ) -> ScrutatorFetchResult | None:
+        """Fetch and verify one document via POST /v1/fetch."""
+        if by not in ("source_id", "document_id", "chunk_id"):
+            raise CustodiumError(INVALID_REQUEST, "scrutator fetch 'by' must be source_id, document_id, or chunk_id")
+        if by in ("source_id", "document_id"):
+            if not isinstance(doc_id, str) or not _SCRUTATOR_DOC_ID_RE.fullmatch(doc_id):
+                raise CustodiumError(INVALID_REQUEST, "scrutator fetch id must be a 16-hex opaque doc id")
+        else:
+            try:
+                uuid.UUID(str(doc_id))
+            except (ValueError, AttributeError, TypeError):
+                raise CustodiumError(INVALID_REQUEST, "scrutator fetch chunk_id must be a valid UUID") from None
+
+        payload: dict[str, Any] = {
+            "by": by,
+            "id": doc_id,
+            "range": range_spec,
+        }
+        if include is not None:
+            payload["include"] = list(include)
+
+        data = self._request_json("POST", "/v1/fetch", auth_kind="bearer", payload=payload, allow_404=True)
+        if data is None:
+            return None
+        if "admitted_for_execution" in data and data["admitted_for_execution"] is not False:
+            raise SearchIndexUnavailableError("scrutator fetch response attempted execution admission")
+
+        source_id = data.get("source_id")
+        path = data.get("path")
+        content = data.get("content")
+        content_hash = data.get("content_hash")
+        index_snapshot_id = data.get("index_snapshot_id")
+        indexed_at = data.get("indexed_at")
+        namespace = data.get("namespace")
+        content_exact = data.get("content_exact")
+
+        if not isinstance(source_id, str) or not _SCRUTATOR_DOC_ID_RE.fullmatch(source_id):
+            raise SearchIndexUnavailableError("scrutator fetch response has invalid source_id")
+        if by in ("source_id", "document_id") and source_id != doc_id:
+            raise SearchIndexUnavailableError("scrutator fetch response source_id mismatch")
+        if not isinstance(path, str) or not path:
+            raise SearchIndexUnavailableError("scrutator fetch response missing path")
+        if expected_path is not None and path != expected_path:
+            raise SearchIndexUnavailableError("scrutator fetch response path mismatch")
+        if not isinstance(namespace, str) or not namespace:
+            raise SearchIndexUnavailableError("scrutator fetch response missing namespace")
+        if expected_namespace is not None and namespace != expected_namespace:
+            raise SearchIndexUnavailableError("scrutator fetch response namespace mismatch")
+        if not isinstance(content, str):
+            raise SearchIndexUnavailableError("scrutator fetch response missing content string")
+        if not isinstance(content_hash, str) or (content_hash and not _SCRUTATOR_SHA256_RE.fullmatch(content_hash)):
+            raise SearchIndexUnavailableError("scrutator fetch response has invalid content_hash")
+        if not isinstance(index_snapshot_id, str) or not index_snapshot_id:
+            raise SearchIndexUnavailableError("scrutator fetch response missing index_snapshot_id")
+        if not isinstance(indexed_at, str):
+            raise SearchIndexUnavailableError("scrutator fetch response missing indexed_at")
+        if not isinstance(content_exact, bool):
+            raise SearchIndexUnavailableError("scrutator fetch response missing boolean content_exact")
+        if content_exact and range_spec == "full":
+            if compute_scrutator_content_hash(content) != content_hash:
+                raise SearchIndexUnavailableError("scrutator fetch content_hash mismatch on content_exact=True")
+
+        raw_manifest = data.get("chunk_manifest")
+        manifest = [dict(e) for e in raw_manifest if isinstance(e, dict)] if isinstance(raw_manifest, list) else []
+        return ScrutatorFetchResult(
+            source_id=source_id,
+            path=path,
+            content=content,
+            content_len_tokens=int(data.get("content_len_tokens", 0)),
+            content_hash=content_hash,
+            index_snapshot_id=index_snapshot_id,
+            indexed_at=indexed_at,
+            embedding_model_id=str(data.get("embedding_model_id") or ""),
+            namespace=namespace,
+            trust_class=str(data.get("trust_class") or "evidence"),
+            content_exact=content_exact,
+            stale=bool(data.get("stale", False)),
+            trust_tier=str(data.get("trust_tier") or "curated"),
+            chunk_manifest=manifest,
+            admitted_for_execution=False,
+        )
+
+    def get_chunks(self, *, source_path: str, namespace: str | None = None) -> list[dict[str, Any]]:
+        """Look up chunks by source_path via GET /v1/chunks."""
+        sp = _check_non_empty_str(source_path, "source_path", 512)
+        params: dict[str, str] = {"source_path": sp}
+        if namespace is not None:
+            params["namespace"] = _check_scrutator_namespace(namespace)
+        data = self._request_json(
+            "GET",
+            "/v1/chunks",
+            auth_kind="bearer",
+            params=params,
+            expect_list=True,
+        )
+        chunks: list[dict[str, Any]] = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                raise SearchIndexUnavailableError("scrutator chunks response entry is not an object")
+            if "admitted_for_execution" in entry and entry["admitted_for_execution"] is not False:
+                raise SearchIndexUnavailableError("scrutator chunk entry attempted execution admission")
+            normalized = dict(entry)
+            normalized["admitted_for_execution"] = False
+            chunks.append(normalized)
+        return chunks
+
+    # ------------------------------------------------------------------
+    # SearchIndexClient protocol built purely on real Scrutator v0.3.0
+    # ------------------------------------------------------------------
+
+    def _write_generation_marker(
+        self,
+        namespace: str,
+        generation: str,
+        catalog_seq: int,
+        ref_seq: int,
+        snapshot_digest: str,
+    ) -> None:
+        state = IndexGenerationState(
+            namespace=namespace,
+            generation=generation,
+            catalog_seq=int(catalog_seq),
+            ref_seq=int(ref_seq),
+            snapshot_digest=snapshot_digest,
+            doc_count=len(self._tracked_doc_ids.get(namespace, set())),
+            updated_at=now(),
+        )
+        gen_path = projection_generation_source_path(namespace, prefix=self._source_prefix)
+        self.index_document(
+            content=_render_generation_markdown(state),
+            source_path=gen_path,
+            namespace=namespace,
+            project=namespace if self._write_mode == "project" else None,
+            source_type="markdown",
+        )
 
     def upsert_batch(
         self,
@@ -860,28 +1537,33 @@ class HttpScrutatorIndexClient:
         snapshot_digest: str,
         documents: list[dict[str, Any]],
     ) -> IndexWriteReceipt:
+        ns = _check_scrutator_namespace(namespace)
+        raw_bytes = _canonical_json(documents).encode("utf-8")
+        if len(raw_bytes) > MAX_BATCH_BYTES:
+            raise CustodiumError(INVALID_REQUEST, f"projection batch exceeds {MAX_BATCH_BYTES} bytes")
+        tracked = self._tracked_doc_ids.setdefault(ns, set())
         for doc in documents:
             _validate_projection_doc(doc)
-        ns_q = urllib.parse.quote(namespace, safe="")
-        payload = {
-            "namespace": namespace,
-            "generation": generation,
-            "catalog_seq": catalog_seq,
-            "ref_seq": ref_seq,
-            "snapshot_digest": snapshot_digest,
-            "documents": documents,
-        }
-        raw_len = len(_canonical_json(payload).encode("utf-8"))
-        data = self._request("POST", f"/v1/projections/{ns_q}/batch", payload)
+            sp = projection_doc_source_path(ns, doc["id"], prefix=self._source_prefix)
+            md = _render_projection_markdown(doc)
+            self.index_document(
+                content=md,
+                source_path=sp,
+                namespace=ns,
+                project=ns if self._write_mode == "project" else doc.get("project_id"),
+                source_type="markdown",
+            )
+            tracked.add(doc["id"])
+        self._write_generation_marker(ns, generation, catalog_seq, ref_seq, snapshot_digest)
         return IndexWriteReceipt(
-            namespace=namespace,
-            generation=str(data.get("generation", generation)),
-            catalog_seq=int(data.get("catalog_seq", catalog_seq)),
-            ref_seq=int(data.get("ref_seq", ref_seq)),
-            snapshot_digest=str(data.get("snapshot_digest", snapshot_digest)),
-            upserted=int(data.get("upserted", len(documents))),
-            deleted=int(data.get("deleted", 0)),
-            batch_bytes=raw_len,
+            namespace=ns,
+            generation=generation,
+            catalog_seq=int(catalog_seq),
+            ref_seq=int(ref_seq),
+            snapshot_digest=snapshot_digest,
+            upserted=len(documents),
+            deleted=0,
+            batch_bytes=len(raw_bytes),
         )
 
     def delete_batch(
@@ -893,50 +1575,80 @@ class HttpScrutatorIndexClient:
         snapshot_digest: str,
         doc_ids: list[str],
     ) -> IndexWriteReceipt:
-        ns_q = urllib.parse.quote(namespace, safe="")
-        payload = {
-            "namespace": namespace,
-            "generation": generation,
-            "catalog_seq": catalog_seq,
-            "ref_seq": ref_seq,
-            "snapshot_digest": snapshot_digest,
-            "doc_ids": doc_ids,
-        }
-        raw_len = len(_canonical_json(payload).encode("utf-8"))
-        data = self._request("POST", f"/v1/projections/{ns_q}/delete", payload)
+        ns = _check_scrutator_namespace(namespace)
+        raw_bytes = _canonical_json(doc_ids).encode("utf-8")
+        tracked = self._tracked_doc_ids.setdefault(ns, set())
+        deleted = 0
+        for did in doc_ids:
+            sp = projection_doc_source_path(ns, did, prefix=self._source_prefix)
+            rcpt = self.delete_source(namespace=ns, source_path=sp)
+            if rcpt.chunks_deleted > 0:
+                deleted += 1
+            tracked.discard(did)
+        self._write_generation_marker(ns, generation, catalog_seq, ref_seq, snapshot_digest)
         return IndexWriteReceipt(
-            namespace=namespace,
-            generation=str(data.get("generation", generation)),
-            catalog_seq=int(data.get("catalog_seq", catalog_seq)),
-            ref_seq=int(data.get("ref_seq", ref_seq)),
-            snapshot_digest=str(data.get("snapshot_digest", snapshot_digest)),
+            namespace=ns,
+            generation=generation,
+            catalog_seq=int(catalog_seq),
+            ref_seq=int(ref_seq),
+            snapshot_digest=snapshot_digest,
             upserted=0,
-            deleted=int(data.get("deleted", len(doc_ids))),
-            batch_bytes=raw_len,
+            deleted=deleted,
+            batch_bytes=len(raw_bytes),
         )
 
     def readback_generation(self, namespace: str) -> IndexGenerationState | None:
-        ns_q = urllib.parse.quote(namespace, safe="")
-        data = self._request("GET", f"/v1/projections/{ns_q}/generation")
-        if data.get("_not_found"):
+        ns = _check_scrutator_namespace(namespace)
+        gen_path = projection_generation_source_path(ns, prefix=self._source_prefix)
+        gen_doc_id = compute_scrutator_doc_id(ns, gen_path)
+        fetched = self.fetch_document(
+            by="source_id",
+            doc_id=gen_doc_id,
+            range_spec="full",
+            expected_namespace=ns,
+            expected_path=gen_path,
+        )
+        if fetched is None:
             return None
+        payload = _extract_embedded_json(fetched.content)
+        if payload is None or payload.get("schema") != KB_PROJECTION_GEN_SCHEMA:
+            raise SearchIndexUnavailableError("scrutator generation manifest is malformed")
+        if payload.get("admitted_for_execution") is not False or payload.get("namespace") != ns:
+            raise SearchIndexUnavailableError("scrutator generation manifest failed integrity check")
         return IndexGenerationState(
-            namespace=str(data["namespace"]),
-            generation=str(data["generation"]),
-            catalog_seq=int(data["catalog_seq"]),
-            ref_seq=int(data["ref_seq"]),
-            snapshot_digest=str(data["snapshot_digest"]),
-            doc_count=int(data.get("doc_count", 0)),
-            updated_at=str(data.get("updated_at", "")),
+            namespace=ns,
+            generation=str(payload["generation"]),
+            catalog_seq=int(payload["catalog_seq"]),
+            ref_seq=int(payload["ref_seq"]),
+            snapshot_digest=str(payload["snapshot_digest"]),
+            doc_count=int(payload.get("doc_count", 0)),
+            updated_at=str(payload.get("updated_at") or fetched.indexed_at),
         )
 
     def get_document(self, namespace: str, doc_id: str) -> dict[str, Any] | None:
-        ns_q = urllib.parse.quote(namespace, safe="")
-        did_q = urllib.parse.quote(doc_id, safe="")
-        data = self._request("GET", f"/v1/projections/{ns_q}/documents/{did_q}")
-        if data.get("_not_found"):
+        ns = _check_scrutator_namespace(namespace)
+        sp = projection_doc_source_path(ns, doc_id, prefix=self._source_prefix)
+        scrutator_id = compute_scrutator_doc_id(ns, sp)
+        fetched = self.fetch_document(
+            by="source_id",
+            doc_id=scrutator_id,
+            range_spec="full",
+            expected_namespace=ns,
+            expected_path=sp,
+        )
+        if fetched is None:
             return None
-        return data.get("document") if isinstance(data.get("document"), dict) else data
+        doc = _extract_embedded_json(fetched.content)
+        if doc is None:
+            raise SearchIndexUnavailableError("scrutator projection document missing canonical JSON payload")
+        try:
+            _validate_projection_doc(doc)
+        except ValueError as exc:
+            raise SearchIndexUnavailableError(f"scrutator projection document invalid: {exc}") from None
+        if doc["id"] != doc_id or doc["namespace"] != ns:
+            raise SearchIndexUnavailableError("scrutator projection document identity mismatch")
+        doc["admitted_for_execution"] = False
+        return doc
 
     def search(
         self,
@@ -947,27 +1659,82 @@ class HttpScrutatorIndexClient:
         limit: int = 10,
         project_ids: set[str] | None = None,
     ) -> IndexSearchResponse:
-        ns_q = urllib.parse.quote(namespace, safe="")
-        payload: dict[str, Any] = {
-            "namespace": namespace,
-            "query": query,
-            "kind": kind,
-            "limit": max(1, min(int(limit), MAX_SEARCH_LIMIT)),
-        }
-        if project_ids is not None:
-            payload["project_ids"] = sorted(project_ids)
-        data = self._request("POST", f"/v1/projections/{ns_q}/search", payload)
-        items = data.get("items")
-        if not isinstance(items, list):
-            raise SearchIndexUnavailableError("scrutator search response missing items list")
+        ns = _check_scrutator_namespace(namespace)
+        state = self.readback_generation(ns)
+        if state is None:
+            return IndexSearchResponse(
+                namespace=ns,
+                generation="",
+                catalog_seq=0,
+                ref_seq=0,
+                snapshot_digest="",
+                items=[],
+            )
+        lim = max(1, min(int(limit), MAX_SEARCH_LIMIT))
+        raw_resp = self.search_raw(
+            query=query,
+            namespace=ns,
+            limit=min(SCRUTATOR_MAX_SEARCH_LIMIT, max(lim * 4, 20)),
+            include_content=True,
+        )
+        gen_path = projection_generation_source_path(ns, prefix=self._source_prefix)
+        items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for hit in raw_resp.results:
+            if hit.source_path == gen_path:
+                continue
+            doc = _extract_embedded_json(hit.content)
+            if doc is None and hit.source_id:
+                fetched = self.fetch_document(
+                    by="source_id",
+                    doc_id=hit.source_id,
+                    range_spec="full",
+                    expected_namespace=ns,
+                )
+                if fetched is not None:
+                    doc = _extract_embedded_json(fetched.content)
+            if doc is None:
+                continue
+            if doc.get("admitted_for_execution") is not False:
+                raise SearchIndexUnavailableError("scrutator search returned document attempting execution admission")
+            try:
+                _validate_projection_doc(doc)
+            except ValueError:
+                continue
+            if doc["namespace"] != ns:
+                continue
+            if kind is not None and doc.get("kind") != kind:
+                continue
+            if project_ids is not None:
+                doc_pid = doc.get("project_id")
+                doc_pids = set(doc.get("project_ids") or [])
+                if doc_pid is not None:
+                    if doc_pid not in project_ids:
+                        continue
+                elif doc_pids:
+                    if not (doc_pids & project_ids):
+                        continue
+            did = doc["id"]
+            if did in seen_ids:
+                continue
+            seen_ids.add(did)
+            doc["admitted_for_execution"] = False
+            items.append(doc)
+            if len(items) >= lim:
+                break
         return IndexSearchResponse(
-            namespace=str(data.get("namespace", namespace)),
-            generation=str(data.get("generation", "")),
-            catalog_seq=int(data.get("catalog_seq", 0)),
-            ref_seq=int(data.get("ref_seq", 0)),
-            snapshot_digest=str(data.get("snapshot_digest", "")),
+            namespace=ns,
+            generation=state.generation,
+            catalog_seq=state.catalog_seq,
+            ref_seq=state.ref_seq,
+            snapshot_digest=state.snapshot_digest,
             items=items,
         )
+
+
+class HttpScrutatorIndexClient(ScrutatorV03Client):
+    """Fail-closed HTTP SearchIndexClient speaking the exact live Scrutator v0.3.0 wire API."""
+
 
 
 # ---------------------------------------------------------------------------
@@ -2336,24 +3103,156 @@ class _ServedMcpFixture:
 
 
 class _LoopbackScrutatorServer:
-    """Minimal loopback HTTP server wrapping InMemorySearchIndexClient to qualify HttpScrutatorIndexClient."""
+    """Faithful loopback Scrutator v0.3.0 HTTP server speaking ONLY real Scrutator routes.
 
-    def __init__(self, expected_token: str) -> None:
-        self.backend = InMemorySearchIndexClient()
+    Implements:
+    - GET /health
+    - POST /v1/index (X-KB-Feeder-Token)
+    - DELETE /v1/index (X-KB-Rollback-Token)
+    - POST /v1/project/index (Authorization: Bearer)
+    - DELETE /v1/project/index (Authorization: Bearer)
+    - POST /v1/search (Authorization: Bearer)
+    - POST /v1/fetch (Authorization: Bearer)
+    - GET /v1/chunks (Authorization: Bearer)
+    """
+
+    def __init__(
+        self,
+        expected_token: str,
+        *,
+        feeder_token: str | None = None,
+        rollback_token: str | None = None,
+        content_exact: bool = True,
+        source_prefix: str = DEFAULT_SCRUTATOR_SOURCE_PREFIX,
+    ) -> None:
         self.expected_token = expected_token
+        self.feeder_token = feeder_token
+        self.rollback_token = rollback_token
+        self.content_exact = bool(content_exact)
+        self.source_prefix = _normalize_source_prefix(source_prefix)
         self.requests_seen: list[tuple[str, str]] = []
+        self.headers_seen: list[tuple[str, str, dict[str, str]]] = []
+        self._lock = threading.RLock()
+        self._by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        self._by_source_id: dict[str, tuple[str, str]] = {}
+        self._by_chunk_id: dict[str, tuple[str, str]] = {}
+        self._tick = 0
+        self._tamper_hash_ids: set[str] = set()
+        self._inject_admitted_ids: set[str] = set()
+        self._redirect_doc_id = compute_scrutator_doc_id(
+            "redirect-test",
+            projection_generation_source_path("redirect-test", prefix=self.source_prefix),
+        )
         self._srv: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.base_url = ""
+
+    def _next_indexed_at(self) -> str:
+        self._tick += 1
+        base = datetime.now(timezone.utc)
+        # Ensure strict monotonic progression even within the same microsecond.
+        micro = (base.microsecond + self._tick) % 1_000_000
+        return base.replace(microsecond=micro).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def _upsert_doc(
+        self,
+        *,
+        namespace: str,
+        source_path: str,
+        content: str,
+        project: str | None = None,
+        source_type: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            source_id = compute_scrutator_doc_id(namespace, source_path)
+            content_hash = compute_scrutator_content_hash(content)
+            indexed_at = self._next_indexed_at()
+            snapshot_id = compute_scrutator_index_snapshot_id(source_id, indexed_at)
+            key = (namespace, source_path)
+            prev = self._by_key.get(key)
+            if prev is not None:
+                self._by_chunk_id.pop(prev["chunk_id"], None)
+            chunk_id = str(uuid.uuid4())
+            headings = [line.strip() for line in content.splitlines() if line.startswith("#")][:4]
+            rec = {
+                "source_id": source_id,
+                "source_path": source_path,
+                "namespace": namespace,
+                "project": project,
+                "source_type": source_type or ("markdown" if source_path.endswith(".md") else "text"),
+                "content": content,
+                "content_hash": content_hash,
+                "indexed_at": indexed_at,
+                "index_snapshot_id": snapshot_id,
+                "chunk_id": chunk_id,
+                "heading_hierarchy": headings,
+            }
+            self._by_key[key] = rec
+            self._by_source_id[source_id] = key
+            self._by_chunk_id[chunk_id] = key
+            return rec
+
+    def _delete_doc(self, *, namespace: str, source_path: str) -> int:
+        with self._lock:
+            key = (namespace, source_path)
+            rec = self._by_key.pop(key, None)
+            if rec is None:
+                return 0
+            self._by_source_id.pop(rec["source_id"], None)
+            self._by_chunk_id.pop(rec["chunk_id"], None)
+            return 1
+
+    def inject_stale_projection_document(self, namespace: str, doc: Mapping[str, Any]) -> str:
+        """Test hook: inject a stale projection document directly into the loopback index."""
+        sp = projection_doc_source_path(namespace, str(doc["id"]), prefix=self.source_prefix)
+        rec = self._upsert_doc(
+            namespace=namespace,
+            source_path=sp,
+            content=_render_projection_markdown(doc),
+            project=doc.get("project_id") if isinstance(doc.get("project_id"), str) else None,
+            source_type="markdown",
+        )
+        return str(rec["source_id"])
+
+    def set_tampered_content_hash(self, source_id: str, enabled: bool = True) -> None:
+        with self._lock:
+            if enabled:
+                self._tamper_hash_ids.add(source_id)
+            else:
+                self._tamper_hash_ids.discard(source_id)
+
+    def set_injected_admitted_flag(self, source_id: str, enabled: bool = True) -> None:
+        with self._lock:
+            if enabled:
+                self._inject_admitted_ids.add(source_id)
+            else:
+                self._inject_admitted_ids.discard(source_id)
 
     def __enter__(self) -> "_LoopbackScrutatorServer":
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def _auth_ok(self) -> bool:
+            def _record(self, method: str) -> None:
+                outer.requests_seen.append((method, self.path))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                outer.headers_seen.append((method, self.path, hdrs))
+
+            def _bearer_ok(self) -> bool:
                 return self.headers.get("Authorization") == f"Bearer {outer.expected_token}"
 
-            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+            def _feeder_ok(self) -> bool:
+                return bool(outer.feeder_token) and self.headers.get("X-KB-Feeder-Token") == outer.feeder_token
+
+            def _rollback_ok(self) -> bool:
+                return bool(outer.rollback_token) and self.headers.get("X-KB-Rollback-Token") == outer.rollback_token
+
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+
+            def _send_json(self, code: int, body: Any) -> None:
                 raw = _canonical_json(body).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
@@ -2362,85 +3261,304 @@ class _LoopbackScrutatorServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                outer.requests_seen.append(("GET", self.path))
-                if self.path.startswith("/v1/projections/redirect-test"):
-                    self.send_response(302)
-                    self.send_header("Location", "/v1/projections/other/generation")
-                    self.end_headers()
+                self._record("GET")
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    self._send_json(200, {"status": "ok", "service": "Scrutator", "version": "0.3.0"})
                     return
-                if not self._auth_ok():
-                    self._send_json(401, {"error": "unauthorized"})
+                if parsed.path == "/v1/chunks":
+                    if not self._bearer_ok():
+                        self._send_json(403, {"detail": "authentication required"})
+                        return
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sp = (qs.get("source_path") or [""])[0]
+                    ns = (qs.get("namespace") or [None])[0]
+                    if not sp:
+                        self._send_json(422, {"detail": "source_path is required"})
+                        return
+                    with outer._lock:
+                        matches = [
+                            rec
+                            for (rns, rsp), rec in outer._by_key.items()
+                            if rsp == sp and (ns is None or rns == ns)
+                        ]
+                    out = [
+                        {
+                            "chunk_id": rec["chunk_id"],
+                            "chunk_index": 0,
+                            "source_path": rec["source_path"],
+                            "source_type": rec["source_type"],
+                            "content_preview": rec["content"][:200],
+                            "metadata": {
+                                "section": {
+                                    "doc_id": rec["source_id"],
+                                    "doc_content_hash": rec["content_hash"],
+                                }
+                            },
+                        }
+                        for rec in matches
+                    ]
+                    self._send_json(200, out)
                     return
-                parts = [urllib.parse.unquote(p) for p in self.path.strip("/").split("/")]
-                if len(parts) == 4 and parts[0] == "v1" and parts[1] == "projections" and parts[3] == "generation":
-                    st = outer.backend.readback_generation(parts[2])
-                    if st is None:
-                        self._send_json(404, {"error": "not_found"})
-                    else:
-                        self._send_json(200, st.to_dict())
+                self._send_json(404, {"detail": "Not Found"})
+
+            def do_DELETE(self) -> None:
+                self._record("DELETE")
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/v1/index":
+                    if not self._rollback_ok():
+                        self._send_json(401, {"detail": "rollback credential required"})
+                        return
+                    body = self._read_json()
+                    deleted = outer._delete_doc(
+                        namespace=str(body["namespace"]),
+                        source_path=str(body["source_path"]),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "namespace": str(body["namespace"]),
+                            "source_path": str(body["source_path"]),
+                            "chunks_deleted": deleted,
+                        },
+                    )
                     return
-                if len(parts) == 5 and parts[0] == "v1" and parts[1] == "projections" and parts[3] == "documents":
-                    doc = outer.backend.get_document(parts[2], parts[4])
-                    if doc is None:
-                        self._send_json(404, {"error": "not_found"})
-                    else:
-                        self._send_json(200, {"document": doc})
+                if parsed.path == "/v1/project/index":
+                    if not self._bearer_ok():
+                        self._send_json(403, {"detail": "authentication required"})
+                        return
+                    body = self._read_json()
+                    deleted = outer._delete_doc(
+                        namespace=str(body["namespace"]),
+                        source_path=str(body["source_path"]),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "namespace": str(body["namespace"]),
+                            "source_path": str(body["source_path"]),
+                            "chunks_deleted": deleted,
+                        },
+                    )
                     return
-                self._send_json(404, {"error": "unknown_route"})
+                self._send_json(404, {"detail": "Not Found"})
 
             def do_POST(self) -> None:
-                outer.requests_seen.append(("POST", self.path))
-                if not self._auth_ok():
-                    self._send_json(401, {"error": "unauthorized"})
+                self._record("POST")
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/v1/index":
+                    if not self._feeder_ok():
+                        self._send_json(401, {"detail": "feeder credential required"})
+                        return
+                    body = self._read_json()
+                    content = str(body.get("content") or "")
+                    if not content.strip():
+                        self._send_json(422, {"detail": "content must not be empty"})
+                        return
+                    rec = outer._upsert_doc(
+                        namespace=str(body["namespace"]),
+                        source_path=str(body["source_path"]),
+                        content=content,
+                        project=body.get("project"),
+                        source_type=body.get("source_type"),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "chunks_indexed": 1,
+                            "source_path": rec["source_path"],
+                            "namespace": rec["namespace"],
+                            "strategy_used": "markdown_headers",
+                        },
+                    )
                     return
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                parts = [urllib.parse.unquote(p) for p in self.path.strip("/").split("/")]
-                if len(parts) == 4 and parts[0] == "v1" and parts[1] == "projections":
-                    ns, action = parts[2], parts[3]
-                    if action == "batch":
-                        rcpt = outer.backend.upsert_batch(
-                            ns,
-                            body["generation"],
-                            body["catalog_seq"],
-                            body["ref_seq"],
-                            body["snapshot_digest"],
-                            body["documents"],
-                        )
-                        self._send_json(200, rcpt.to_dict())
+
+                if parsed.path == "/v1/project/index":
+                    if not self._bearer_ok():
+                        self._send_json(403, {"detail": "authentication required"})
                         return
-                    if action == "delete":
-                        rcpt = outer.backend.delete_batch(
-                            ns,
-                            body["generation"],
-                            body["catalog_seq"],
-                            body["ref_seq"],
-                            body["snapshot_digest"],
-                            body["doc_ids"],
-                        )
-                        self._send_json(200, rcpt.to_dict())
+                    body = self._read_json()
+                    ns = str(body["namespace"])
+                    proj = body.get("project")
+                    if proj is not None and proj != ns:
+                        self._send_json(403, {"detail": "project outside write scope"})
                         return
-                    if action == "search":
-                        resp = outer.backend.search(
-                            ns,
-                            body["query"],
-                            kind=body.get("kind"),
-                            limit=body.get("limit", 10),
-                            project_ids=set(body["project_ids"]) if body.get("project_ids") else None,
-                        )
-                        self._send_json(
-                            200,
-                            {
-                                "namespace": resp.namespace,
-                                "generation": resp.generation,
-                                "catalog_seq": resp.catalog_seq,
-                                "ref_seq": resp.ref_seq,
-                                "snapshot_digest": resp.snapshot_digest,
-                                "items": resp.items,
+                    content = str(body.get("content") or "")
+                    if not content.strip():
+                        self._send_json(422, {"detail": "content must not be empty"})
+                        return
+                    rec = outer._upsert_doc(
+                        namespace=ns,
+                        source_path=str(body["source_path"]),
+                        content=content,
+                        project=ns,
+                        source_type=body.get("source_type"),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "chunks_indexed": 1,
+                            "source_path": rec["source_path"],
+                            "namespace": rec["namespace"],
+                            "strategy_used": "markdown_headers",
+                        },
+                    )
+                    return
+
+                if parsed.path == "/v1/search":
+                    if not self._bearer_ok():
+                        self._send_json(403, {"detail": "authentication required"})
+                        return
+                    body = self._read_json()
+                    ns = body.get("namespace")
+                    if ns == "redirect-test":
+                        self.send_response(302)
+                        self.send_header("Location", "/v1/search")
+                        self.end_headers()
+                        return
+                    query = str(body.get("query") or "").strip()
+                    if not query:
+                        self._send_json(422, {"detail": "query must not be empty"})
+                        return
+                    limit = max(1, min(int(body.get("limit", 10)), SCRUTATOR_MAX_SEARCH_LIMIT))
+                    min_score = float(body.get("min_score", 0.0))
+                    include_content = bool(body.get("include_content", True))
+                    proj_filter = body.get("project")
+                    stype_filter = body.get("source_type")
+                    q_tokens = _tokens(query)
+                    scored: list[tuple[float, str, dict[str, Any]]] = []
+                    with outer._lock:
+                        records = list(outer._by_key.values())
+                    for rec in records:
+                        if ns is not None and rec["namespace"] != ns:
+                            continue
+                        if proj_filter is not None and rec["project"] != proj_filter:
+                            continue
+                        if stype_filter is not None and rec["source_type"] != stype_filter:
+                            continue
+                        if query == "*":
+                            score = 0.016
+                        elif query in (rec["source_path"], rec["source_id"]):
+                            score = 0.05
+                        else:
+                            overlap = len(q_tokens & _tokens(rec["content"] + " " + rec["source_path"]))
+                            score = round(min(0.049, 0.01 * overlap), 6) if overlap > 0 else 0.0
+                        if score > 0.0 and score >= min_score:
+                            scored.append((score, rec["source_path"], rec))
+                    scored.sort(key=lambda item: (-item[0], item[1]))
+                    results: list[dict[str, Any]] = []
+                    for score, _, rec in scored[:limit]:
+                        item: dict[str, Any] = {
+                            "chunk_id": rec["chunk_id"],
+                            "content": rec["content"] if include_content else "",
+                            "source_path": rec["source_path"],
+                            "source_type": rec["source_type"],
+                            "chunk_index": 0,
+                            "score": score,
+                            "namespace": rec["namespace"],
+                            "project": rec["project"],
+                            "metadata": {
+                                "section": {
+                                    "doc_id": rec["source_id"],
+                                    "doc_content_hash": rec["content_hash"],
+                                }
                             },
-                        )
+                            "heading_hierarchy": list(rec["heading_hierarchy"]),
+                            "citation": {
+                                "schema_version": 1,
+                                "chunk_id": rec["chunk_id"],
+                                "source_path": rec["source_path"],
+                                "source_type": rec["source_type"],
+                                "chunk_index": 0,
+                                "heading_hierarchy": list(rec["heading_hierarchy"]),
+                                "relevance_score": score,
+                                "score_kind": "rrf",
+                            },
+                            "content_hash": rec["content_hash"],
+                            "source_id": rec["source_id"],
+                            "trust_tier": "curated",
+                        }
+                        if rec["source_id"] in outer._inject_admitted_ids:
+                            item["admitted_for_execution"] = True
+                        results.append(item)
+                    self._send_json(
+                        200,
+                        {
+                            "results": results,
+                            "total": len(results),
+                            "query": query,
+                            "search_time_ms": 0.5,
+                        },
+                    )
+                    return
+
+                if parsed.path == "/v1/fetch":
+                    if not self._bearer_ok():
+                        self._send_json(403, {"detail": "authentication required"})
                         return
-                self._send_json(404, {"error": "unknown_route"})
+                    body = self._read_json()
+                    by = body.get("by")
+                    req_id = str(body.get("id") or "")
+                    if by in ("source_id", "document_id") and req_id == outer._redirect_doc_id:
+                        self.send_response(302)
+                        self.send_header("Location", "/v1/fetch")
+                        self.end_headers()
+                        return
+                    if by in ("source_id", "document_id"):
+                        if not _SCRUTATOR_DOC_ID_RE.fullmatch(req_id):
+                            self._send_json(422, {"detail": "id must be a 16-character lowercase-hex opaque document id"})
+                            return
+                        with outer._lock:
+                            key = outer._by_source_id.get(req_id)
+                            rec = outer._by_key.get(key) if key is not None else None
+                    elif by == "chunk_id":
+                        with outer._lock:
+                            key = outer._by_chunk_id.get(req_id)
+                            rec = outer._by_key.get(key) if key is not None else None
+                    else:
+                        self._send_json(422, {"detail": "invalid selector"})
+                        return
+                    if rec is None:
+                        self._send_json(404, {"detail": "document not found"})
+                        return
+                    full_content = rec["content"]
+                    rng = body.get("range", "full")
+                    if isinstance(rng, dict) and "offset_start" in rng and "offset_end" in rng:
+                        out_content = full_content[int(rng["offset_start"]) : int(rng["offset_end"])]
+                    else:
+                        out_content = full_content
+                    chash = rec["content_hash"]
+                    if rec["source_id"] in outer._tamper_hash_ids:
+                        chash = "sha256:" + ("0" * 64)
+                    resp_body: dict[str, Any] = {
+                        "source_id": rec["source_id"],
+                        "path": rec["source_path"],
+                        "content": out_content,
+                        "content_len_tokens": max(1, len(out_content.split())),
+                        "content_hash": chash,
+                        "index_snapshot_id": rec["index_snapshot_id"],
+                        "indexed_at": rec["indexed_at"],
+                        "embedding_model_id": "bge-m3",
+                        "namespace": rec["namespace"],
+                        "trust_class": "skill" if rec["namespace"] == "skills" else "evidence",
+                        "chunk_manifest": [
+                            {
+                                "chunk_id": rec["chunk_id"],
+                                "offset_start": 0,
+                                "offset_end": len(full_content),
+                            }
+                        ],
+                        "stale": False,
+                        "trust_tier": "curated",
+                        "injection": {"flag": False, "risk_score": 0, "patterns": []},
+                        "content_exact": outer.content_exact,
+                    }
+                    if rec["source_id"] in outer._inject_admitted_ids:
+                        resp_body["admitted_for_execution"] = True
+                    self._send_json(200, resp_body)
+                    return
+
+                self._send_json(404, {"detail": "Not Found"})
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -2451,7 +3569,7 @@ class _LoopbackScrutatorServer:
         self._thread.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._srv is not None:
             self._srv.shutdown()
             self._srv.server_close()

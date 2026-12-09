@@ -87,6 +87,7 @@ FLOW_COMPOSITE_RECEIPT_SCHEMA = "custodium.flow-composite-receipt/1"
 FLOW_WATCH_SUGGESTION_SCHEMA = "custodium.watch-suggestion/1"
 FLOW_WATCH_RECEIPT_SCHEMA = "custodium.flow-watch-receipt/1"
 FLOW_QUAL_RECEIPT_SCHEMA = "custodium.flow01-qualification-receipt/1"
+SCHEDULER_BINDING_RECORD_SCHEMA = "custodium.scheduler-authority-binding/1"
 
 SUPPORTED_RESOLVER_CONTRACTS = (FLOW_RESOLVER_CONTRACT,)
 RESOLVER_OUTCOMES = (
@@ -120,6 +121,9 @@ _RFC3339_AWARE_RE = re.compile(
 )
 _SAFE_DESTINATION_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,23}://[A-Za-z0-9._:/@-]{1,240}\Z", re.ASCII)
 _SAFE_STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z", re.ASCII)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_SHA256_PREF_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z", re.ASCII)
+_MAX_BINDING_RECORD_BYTES = 1024 * 1024
 _CONDITION_OPS = frozenset({"equals", "not_equals", "gt", "lt", "in", "exists"})
 _ACTIVE_WATCH_STATE = "active"
 _TERMINAL_WATCH_STATES = frozenset(
@@ -434,6 +438,234 @@ class SchedulerAuthority:
     max_allowed_check_budget: int = 100
     max_allowed_ttl_seconds: int = 7 * 86400
     scheduler_mode: str = ADMITTED_SCHEDULER_MODE
+    binding_id: str | None = None
+    binding_digest: str | None = None
+    binding_record_path: str | None = None
+    owner_roles: tuple[str, ...] = ()
+    provenance_digests: tuple[str, ...] = ()
+
+    @classmethod
+    def from_binding_record(
+        cls,
+        path: str | Path,
+        *,
+        expected_digest: str | None = None,
+        required_scope: str = SCHEDULER_WATCH_SCOPE,
+        now_utc: datetime | None = None,
+    ) -> "SchedulerAuthority":
+        """Load and fail-closed validate an authoritative Scheduler binding JSON record.
+
+        Refuses missing files, schema mismatches, tampered/forged digests, missing
+        immutable source-document provenance, revoked/expired bindings, missing scopes,
+        unbounded destinations, or invalid check/TTL ceilings. Never trusts a bare
+        ``verified=True`` flag from input JSON.
+        """
+        record_path = Path(path)
+        try:
+            if not record_path.is_file():
+                raise CustodiumError(AUTHZ_DENIED, "scheduler binding record file does not exist")
+            raw_bytes = record_path.read_bytes()
+        except CustodiumError:
+            raise
+        except OSError:
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record cannot be read") from None
+
+        if len(raw_bytes) == 0 or len(raw_bytes) > _MAX_BINDING_RECORD_BYTES:
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record size is out of bounds")
+
+        def _reject_non_finite(token: str) -> Any:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+            data = json.loads(raw_text, parse_constant=_reject_non_finite)
+        except (UnicodeDecodeError, ValueError):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record is not valid strict UTF-8 JSON") from None
+
+        if not isinstance(data, dict):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record must be a JSON object")
+
+        if data.get("schema") != SCHEDULER_BINDING_RECORD_SCHEMA:
+            raise CustodiumError(
+                AUTHZ_DENIED,
+                f"scheduler binding record schema must be {SCHEDULER_BINDING_RECORD_SCHEMA!r}",
+            )
+
+        binding_id = data.get("binding_id")
+        if not isinstance(binding_id, str) or not binding_id.strip() or not binding_id.isascii():
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record binding_id is missing or invalid")
+
+        _parse_utc_instant(
+            data.get("issued_at"),
+            field_name="scheduler_binding.issued_at",
+            error_code=AUTHZ_DENIED,
+        )
+
+        # Cryptographic self-integrity verification over canonical JSON (excluding binding_digest)
+        binding_digest = data.get("binding_digest")
+        if not isinstance(binding_digest, str) or not _SHA256_PREF_RE.match(binding_digest):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record binding_digest is missing or malformed")
+        without_digest = {k: v for k, v in data.items() if k != "binding_digest"}
+        computed_digest = digest(without_digest)
+        if binding_digest != computed_digest:
+            raise CustodiumError(
+                AUTHZ_DENIED,
+                "scheduler binding record digest mismatch (tampered or forged)",
+            )
+        if expected_digest is not None:
+            if not isinstance(expected_digest, str) or binding_digest != expected_digest:
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "scheduler binding record digest does not match pinned expected_digest",
+                )
+
+        boundaries = data.get("honest_boundaries")
+        if boundaries is not None:
+            if not isinstance(boundaries, dict):
+                raise CustodiumError(AUTHZ_DENIED, "scheduler binding honest_boundaries must be an object")
+            if boundaries.get("secrets_present") is True:
+                raise CustodiumError(AUTHZ_DENIED, "scheduler binding record must not contain secrets")
+            if boundaries.get("duplicate_scheduler_created") is True:
+                raise CustodiumError(INVALID_REQUEST, "duplicate schedulers are forbidden in binding record")
+
+        # Validate owner metadata
+        owner = data.get("owner")
+        if not isinstance(owner, dict):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record owner section is missing")
+        raw_roles = owner.get("authority_owner_roles")
+        if (
+            not isinstance(raw_roles, list)
+            or not raw_roles
+            or not all(isinstance(r, str) and r.strip() for r in raw_roles)
+        ):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record authority_owner_roles is missing or invalid")
+        owner_roles = tuple(r.strip() for r in raw_roles)
+        exec_host = owner.get("execution_host")
+        if not isinstance(exec_host, str) or not exec_host.strip():
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record owner.execution_host is missing")
+        mechanisms = owner.get("scheduler_mechanisms")
+        if not isinstance(mechanisms, list) or not mechanisms:
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record owner.scheduler_mechanisms is missing")
+        for mech in mechanisms:
+            if not isinstance(mech, dict):
+                raise CustodiumError(AUTHZ_DENIED, "scheduler mechanism entry must be an object")
+            for req_key in ("kind", "host", "owner_role"):
+                val = mech.get(req_key)
+                if not isinstance(val, str) or not val.strip():
+                    raise CustodiumError(
+                        AUTHZ_DENIED,
+                        f"scheduler mechanism entry missing required field {req_key}",
+                    )
+
+        # Validate immutable source-document provenance
+        provenance = data.get("provenance")
+        if not isinstance(provenance, dict):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record provenance section is missing")
+        source_docs = provenance.get("source_documents")
+        if not isinstance(source_docs, list) or not source_docs:
+            raise CustodiumError(
+                AUTHZ_DENIED,
+                "scheduler binding record must include at least one immutable provenance source document",
+            )
+        prov_digests: list[str] = []
+        for doc in source_docs:
+            if not isinstance(doc, dict):
+                raise CustodiumError(AUTHZ_DENIED, "provenance source document entry must be an object")
+            for req_key in ("repo", "path", "role"):
+                val = doc.get(req_key)
+                if not isinstance(val, str) or not val.strip():
+                    raise CustodiumError(
+                        AUTHZ_DENIED,
+                        f"provenance source document missing required field {req_key}",
+                    )
+            doc_sha = doc.get("sha256")
+            if not isinstance(doc_sha, str) or not _SHA256_HEX_RE.match(doc_sha):
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "provenance source document sha256 is missing or malformed",
+                )
+            prov_digests.append(doc_sha)
+
+        # Validate authority specification (never trusting any bare verified=True input flag)
+        auth_spec = data.get("authority")
+        if not isinstance(auth_spec, dict):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding record authority section is missing")
+
+        subject = auth_spec.get("subject")
+        scheduler_id = auth_spec.get("scheduler_id")
+        scheduler_mode = auth_spec.get("scheduler_mode")
+        revoked = auth_spec.get("revoked")
+        scopes_raw = auth_spec.get("scopes")
+        destinations_raw = auth_spec.get("allowed_destinations")
+        expires_at = auth_spec.get("expires_at")
+        max_budget = auth_spec.get("max_allowed_check_budget")
+        max_ttl = auth_spec.get("max_allowed_ttl_seconds")
+
+        if not isinstance(subject, str) or not subject.strip():
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority.subject is missing")
+        if not isinstance(scheduler_id, str) or not scheduler_id.strip():
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority.scheduler_id is missing")
+        if scheduler_mode != ADMITTED_SCHEDULER_MODE:
+            raise CustodiumError(
+                INVALID_REQUEST,
+                f"duplicate schedulers are forbidden; scheduler_mode must be {ADMITTED_SCHEDULER_MODE!r}",
+            )
+        if type(revoked) is not bool:
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority.revoked must be a boolean")
+        if revoked is True:
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority has been revoked")
+        if (
+            not isinstance(scopes_raw, list)
+            or not scopes_raw
+            or not all(isinstance(s, str) and s.strip() for s in scopes_raw)
+        ):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority.scopes must be a non-empty list")
+        scopes = tuple(s.strip() for s in scopes_raw)
+        if required_scope and required_scope not in scopes:
+            raise CustodiumError(
+                AUTHZ_DENIED,
+                f"scheduler binding authority lacks required scope {required_scope}",
+                required_scope=required_scope,
+            )
+        if (
+            not isinstance(destinations_raw, list)
+            or not destinations_raw
+            or not all(isinstance(d, str) and _SAFE_DESTINATION_RE.match(d) for d in destinations_raw)
+        ):
+            raise CustodiumError(
+                AUTHZ_DENIED,
+                "scheduler binding authority.allowed_destinations must be a non-empty list of bounded URIs",
+            )
+        allowed_destinations = tuple(destinations_raw)
+        if not isinstance(expires_at, str) or not expires_at.strip():
+            raise CustodiumError(AUTHZ_DENIED, "scheduler binding authority.expires_at is mandatory")
+        _parse_utc_instant(
+            expires_at,
+            field_name="scheduler_authority.expires_at",
+            error_code=AUTHZ_DENIED,
+        )
+        _require_positive_int(max_budget, "scheduler_authority.max_allowed_check_budget", maximum=10000)
+        _require_positive_int(max_ttl, "scheduler_authority.max_allowed_ttl_seconds", maximum=365 * 86400)
+
+        authority = cls(
+            subject=subject.strip(),
+            scheduler_id=scheduler_id.strip(),
+            scopes=scopes,
+            verified=True,
+            revoked=False,
+            expires_at=expires_at,
+            allowed_destinations=allowed_destinations,
+            max_allowed_check_budget=max_budget,
+            max_allowed_ttl_seconds=max_ttl,
+            scheduler_mode=scheduler_mode,
+            binding_id=binding_id.strip(),
+            binding_digest=binding_digest,
+            binding_record_path=str(record_path.resolve()),
+            owner_roles=owner_roles,
+            provenance_digests=tuple(prov_digests),
+        )
+        verify_scheduler_authority(authority, now_utc=now_utc, required_scope=required_scope)
+        return authority
 
 
 def verify_scheduler_authority(
@@ -461,6 +693,15 @@ def verify_scheduler_authority(
         raise CustodiumError(AUTHZ_DENIED, "scheduler authority is not verified")
     if authority.revoked is not False:
         raise CustodiumError(AUTHZ_DENIED, "scheduler authority has been revoked")
+    if authority.binding_digest is not None:
+        if not isinstance(authority.binding_digest, str) or not _SHA256_PREF_RE.match(authority.binding_digest):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler authority binding_digest is malformed")
+        if (
+            not isinstance(authority.provenance_digests, tuple)
+            or not authority.provenance_digests
+            or not all(isinstance(d, str) and _SHA256_HEX_RE.match(d) for d in authority.provenance_digests)
+        ):
+            raise CustodiumError(AUTHZ_DENIED, "scheduler authority binding lacks valid provenance digests")
     current = _utc_now() if now_utc is None else now_utc.astimezone(timezone.utc)
     if authority.expires_at is not None:
         auth_exp = _parse_utc_instant(
@@ -510,12 +751,18 @@ def verify_scheduler_authority(
                 max_allowed_ttl_seconds=authority.max_allowed_ttl_seconds,
             )
 
-    return {
+    info: dict[str, Any] = {
         "subject": authority.subject.strip(),
         "scheduler_id": authority.scheduler_id.strip(),
         "scope": required_scope,
         "scheduler_mode": authority.scheduler_mode,
     }
+    if authority.binding_digest is not None:
+        info["binding_id"] = authority.binding_id
+        info["binding_digest"] = authority.binding_digest
+        info["owner_roles"] = list(authority.owner_roles)
+        info["provenance_document_count"] = len(authority.provenance_digests)
+    return info
 
 
 @dataclass(frozen=True)
@@ -3331,7 +3578,10 @@ def _cap_req(
     return {"mode": "run", "capability_request": cr}
 
 
-def run_flow01_qualification() -> dict[str, Any]:
+def run_flow01_qualification(
+    *,
+    scheduler_binding_path: Path | None = None,
+) -> dict[str, Any]:
     """Run all 4 frozen C137 FLOW-01 criteria end-to-end over a served 3-tool MCP app."""
     ns = "flow-qual"
     alice_token = f"flow01-synth-alice-{uuid.uuid4().hex}"
@@ -3387,17 +3637,20 @@ def run_flow01_qualification() -> dict[str, Any]:
         )
         policy = auth.wrap_policy(base_policy)
 
-        valid_sched_auth = SchedulerAuthority(
-            subject="scheduler/arcanada-native",
-            scheduler_id="arcanada.scheduler.native",
-            scopes=(SCHEDULER_WATCH_SCOPE,),
-            verified=True,
-            revoked=False,
-            allowed_destinations=("mailbox://flow-qual/alice/inbox", "mailbox://flow-qual/alice/alerts"),
-            max_allowed_check_budget=10,
-            max_allowed_ttl_seconds=3600,
-            scheduler_mode=ADMITTED_SCHEDULER_MODE,
-        )
+        if scheduler_binding_path is not None:
+            valid_sched_auth = SchedulerAuthority.from_binding_record(scheduler_binding_path)
+        else:
+            valid_sched_auth = SchedulerAuthority(
+                subject="scheduler/arcanada-native",
+                scheduler_id="arcanada.scheduler.native",
+                scopes=(SCHEDULER_WATCH_SCOPE,),
+                verified=True,
+                revoked=False,
+                allowed_destinations=("mailbox://flow-qual/alice/inbox", "mailbox://flow-qual/alice/alerts"),
+                max_allowed_check_budget=10,
+                max_allowed_ttl_seconds=3600,
+                scheduler_mode=ADMITTED_SCHEDULER_MODE,
+            )
         authority_handles: dict[str | None, SchedulerAuthority | None] = {
             "admitted-scheduler": valid_sched_auth,
             None: None,
@@ -4068,6 +4321,11 @@ def run_flow01_qualification() -> dict[str, Any]:
                 "final_active_watches": watch_mgr.active_watch_count(),
                 "duplicate_scheduler_created": False,
             }
+            if valid_sched_auth.binding_digest is not None:
+                flow01_4["scheduler_binding_id"] = valid_sched_auth.binding_id
+                flow01_4["scheduler_binding_digest"] = valid_sched_auth.binding_digest
+                flow01_4["scheduler_owner_roles"] = list(valid_sched_auth.owner_roles)
+                flow01_4["scheduler_provenance_documents"] = len(valid_sched_auth.provenance_digests)
 
             report: dict[str, Any] = {
                 "schema": FLOW_QUAL_RECEIPT_SCHEMA,
@@ -4128,8 +4386,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to write the JSON qualification receipt (0644).",
     )
+    parser.add_argument(
+        "--scheduler-binding",
+        type=Path,
+        default=None,
+        help="Optional path to an authoritative SchedulerAuthority binding JSON record.",
+    )
     args = parser.parse_args(argv)
-    report = run_flow01_qualification()
+    report = run_flow01_qualification(scheduler_binding_path=args.scheduler_binding)
     rendered = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
     if args.out is not None:
         out_path = args.out.resolve()

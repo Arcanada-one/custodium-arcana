@@ -45,14 +45,19 @@ from custodium.kb_projector import (
     KBProjectionSearchAdapter,
     KBProjector,
     KnowledgeReferenceStore,
+    ScrutatorV03Client,
     SearchIndexUnavailableError,
     _LoopbackScrutatorServer,
     _ServedMcpFixture,
     build_projection_document,
+    compute_scrutator_content_hash,
+    compute_scrutator_doc_id,
+    compute_scrutator_index_snapshot_id,
     load_kb_projection_lookup_r2,
+    projection_doc_source_path,
     run_kb01_qualification,
 )
-from custodium.ports import FilePolicy, MemorySecrets
+from custodium.ports import Actor, CallContext, FilePolicy, MemorySecrets
 
 
 def _pub_authority(subject: str = "kb-curator") -> LifecycleAuthority:
@@ -344,6 +349,359 @@ def test_http_scrutator_index_client_url_redirect_secret_and_loopback_roundtrip(
             unmapped.search("ns-http", "items")
         assert ei_sec.value.code == UNAVAILABLE
         assert len(srv.requests_seen) == before_reqs
+
+        # Confirm zero mock-only /v1/projections/ routes were ever used
+        assert srv.requests_seen
+        assert all(not path.startswith("/v1/projections/") for _, path in srv.requests_seen)
+
+
+def test_scrutator_v03_wire_protocol_v1_v2_readback_stale_revocation_and_fail_closed(tmp_path: Path):
+    """Verify ScrutatorV03Client against a faithful Scrutator v0.3.0 loopback server.
+
+    Covers:
+    - Real v0.3.0 routes only: POST /v1/index (X-KB-Feeder-Token), DELETE /v1/index
+      (X-KB-Rollback-Token), POST /v1/search, POST /v1/fetch, GET /v1/chunks (Bearer).
+    - v1 -> v2 content_hash + index_snapshot_id readback advancement with stable source_id.
+    - Stale-index revocation blocking via live KBAuthorityGuard + unaffected peer control.
+    - Fail-closed guards: non-HTTPS mesh URL, 3xx redirect refusal, content_hash tamper,
+      admitted_for_execution=True refusal, and missing-secret 0-HTTP-hit UNAVAILABLE.
+    """
+    # Plain mesh HTTP refused fail-closed at construction
+    for bad_url in ("http://100.90.7.20:8310", "http://scrutator.internal:8310"):
+        with pytest.raises(CustodiumError) as ei_url:
+            ScrutatorV03Client(
+                bad_url,
+                secrets=MemorySecrets({"b": "v"}),
+                bearer_secret_ref="b",
+            )
+        assert ei_url.value.code == INVALID_REQUEST
+
+    ns = "custodium-arcana"
+    bearer_tok = "synthetic-v03-reader-token"
+    feeder_tok = "synthetic-v03-feeder-token"
+    rollback_tok = "synthetic-v03-rollback-token"
+    pub_auth = _pub_authority()
+    open_obj = {"type": "object"}
+
+    cat = Catalog(tmp_path / "v03.db")
+    refs = KnowledgeReferenceStore()
+
+    def _alpha_card(version: str, title: str, purpose: str) -> dict:
+        return {
+            "namespace": ns,
+            "project_id": "proj-alpha",
+            "title": "Alpha Service",
+            "purpose": "Versioned alpha project for Scrutator v0.3.0 readback test",
+            "owner": "team-alpha",
+            "visibility": "workspace",
+            "operations": [
+                {
+                    "operation_id": "alpha.items.list",
+                    "version": version,
+                    "doc": {"title": title, "purpose": purpose, "tags": ["alpha", "catalog"]},
+                    "exec": {
+                        "risk_class": "read",
+                        "idempotency": "read_only",
+                        "input_schema": open_obj,
+                        "output_schema": open_obj,
+                        "adapter": {"kind": "stub", "config": {}},
+                    },
+                }
+            ],
+        }
+
+    cat.register_project(_alpha_card("1", "Alpha Items v1", "Initial v1 alpha listing"))
+    cat.register_project(
+        {
+            "namespace": ns,
+            "project_id": "proj-peer",
+            "title": "Peer Service",
+            "purpose": "Unaffected peer control project",
+            "owner": "team-peer",
+            "visibility": "workspace",
+            "operations": [
+                {
+                    "operation_id": "peer.items.list",
+                    "version": "1",
+                    "doc": {"title": "Peer Items", "purpose": "Unaffected peer read op", "tags": ["peer"]},
+                    "exec": {
+                        "risk_class": "read",
+                        "idempotency": "read_only",
+                        "input_schema": open_obj,
+                        "output_schema": open_obj,
+                        "adapter": {"kind": "stub", "config": {}},
+                    },
+                }
+            ],
+        }
+    )
+    refs.publish(
+        reference_id="talomnia.alpha-guide",
+        namespace=ns,
+        project_id="proj-alpha",
+        revision="1",
+        title="Talomnia Alpha Guide v1",
+        purpose="Initial Talomnia knowledge reference",
+        owner="team-alpha",
+        visibility="workspace",
+        source_system="talomnia",
+        source_uri="talomnia://spaces/arcanada/alpha-guide/v1",
+        content_digest=digest_bytes(b"talomnia-alpha-v1"),
+        authority=pub_auth,
+        tags=["talomnia", "alpha"],
+        depends_on_project_id="proj-alpha",
+    )
+
+    secrets = MemorySecrets(
+        {
+            "scrutator_bearer": bearer_tok,
+            "scrutator_feeder": feeder_tok,
+            "scrutator_rollback": rollback_tok,
+        }
+    )
+
+    with _LoopbackScrutatorServer(
+        bearer_tok,
+        feeder_token=feeder_tok,
+        rollback_token=rollback_tok,
+        content_exact=True,
+    ) as srv:
+        # Unauthenticated /health matches live Scrutator v0.3.0
+        health = httpx.get(f"{srv.base_url}/health", timeout=5.0)
+        assert health.status_code == 200
+        assert health.json() == {"status": "ok", "service": "Scrutator", "version": "0.3.0"}
+
+        with ScrutatorV03Client(
+            srv.base_url,
+            secrets=secrets,
+            bearer_secret_ref="scrutator_bearer",
+            feeder_secret_ref="scrutator_feeder",
+            rollback_secret_ref="scrutator_rollback",
+            write_mode="feeder",
+        ) as client:
+            projector = KBProjector(cat, client, namespace=ns, references=refs)
+            rcpt_v1 = projector.sync(full=True)
+            assert rcpt_v1.readback_verified is True
+            assert rcpt_v1.docs_upserted == 5
+
+            # Search + fetch + chunks readback at v1
+            op_doc_id = "operation:proj-alpha:alpha.items.list"
+            ref_doc_id = "reference:talomnia.alpha-guide"
+            op_source_path = projection_doc_source_path(ns, op_doc_id)
+            ref_source_path = projection_doc_source_path(ns, ref_doc_id)
+            expected_op_source_id = compute_scrutator_doc_id(ns, op_source_path)
+            expected_ref_source_id = compute_scrutator_doc_id(ns, ref_source_path)
+
+            raw_search_v1 = client.search_raw(query="alpha", namespace=ns, limit=10)
+            hits_by_path_v1 = {h.source_path: h for h in raw_search_v1.results}
+            assert op_source_path in hits_by_path_v1
+            assert ref_source_path in hits_by_path_v1
+
+            op_hit_v1 = hits_by_path_v1[op_source_path]
+            assert op_hit_v1.source_id == expected_op_source_id
+            assert op_hit_v1.content_hash.startswith("sha256:")
+            assert op_hit_v1.citation is not None
+            assert op_hit_v1.citation["score_kind"] == "rrf"
+            assert op_hit_v1.citation["relevance_score"] > 0.0
+            assert op_hit_v1.admitted_for_execution is False
+
+            op_fetch_v1 = client.fetch_document(by="source_id", doc_id=expected_op_source_id, range_spec="full")
+            ref_fetch_v1 = client.fetch_document(by="source_id", doc_id=expected_ref_source_id, range_spec="full")
+            assert op_fetch_v1 is not None and ref_fetch_v1 is not None
+            assert op_fetch_v1.source_id == expected_op_source_id
+            assert op_fetch_v1.path == op_source_path
+            assert op_fetch_v1.namespace == ns
+            assert op_fetch_v1.content_exact is True
+            assert op_fetch_v1.content_hash == op_hit_v1.content_hash
+            assert op_fetch_v1.content_hash == compute_scrutator_content_hash(op_fetch_v1.content)
+            assert op_fetch_v1.index_snapshot_id == compute_scrutator_index_snapshot_id(
+                op_fetch_v1.source_id, op_fetch_v1.indexed_at
+            )
+            assert op_fetch_v1.admitted_for_execution is False
+            assert ref_fetch_v1.admitted_for_execution is False
+
+            chunks_v1 = client.get_chunks(source_path=op_source_path, namespace=ns)
+            assert len(chunks_v1) == 1
+            assert chunks_v1[0]["source_path"] == op_source_path
+            assert chunks_v1[0]["metadata"]["section"]["doc_id"] == expected_op_source_id
+            assert chunks_v1[0]["metadata"]["section"]["doc_content_hash"] == op_fetch_v1.content_hash
+            assert chunks_v1[0]["admitted_for_execution"] is False
+
+            # Advance source to v2 -> prove content_hash and index_snapshot_id advance while source_id stays stable
+            cat.register_project(_alpha_card("2", "Alpha Items v2", "Updated v2 alpha listing"))
+            refs.publish(
+                reference_id="talomnia.alpha-guide",
+                namespace=ns,
+                project_id="proj-alpha",
+                revision="2",
+                title="Talomnia Alpha Guide v2",
+                purpose="Updated v2 Talomnia knowledge reference",
+                owner="team-alpha",
+                visibility="workspace",
+                source_system="talomnia",
+                source_uri="talomnia://spaces/arcanada/alpha-guide/v2",
+                content_digest=digest_bytes(b"talomnia-alpha-v2"),
+                authority=pub_auth,
+                tags=["talomnia", "alpha", "v2"],
+                depends_on_project_id="proj-alpha",
+            )
+            rcpt_v2 = projector.sync()
+            assert rcpt_v2.readback_verified is True
+            assert rcpt_v2.generation != rcpt_v1.generation
+
+            op_fetch_v2 = client.fetch_document(by="source_id", doc_id=expected_op_source_id, range_spec="full")
+            ref_fetch_v2 = client.fetch_document(by="source_id", doc_id=expected_ref_source_id, range_spec="full")
+            assert op_fetch_v2 is not None and ref_fetch_v2 is not None
+            assert op_fetch_v2.source_id == op_fetch_v1.source_id
+            assert op_fetch_v2.content_hash != op_fetch_v1.content_hash
+            assert op_fetch_v2.index_snapshot_id != op_fetch_v1.index_snapshot_id
+            assert op_fetch_v2.indexed_at != op_fetch_v1.indexed_at
+            assert op_fetch_v2.content_exact is True
+            assert op_fetch_v2.admitted_for_execution is False
+            assert ref_fetch_v2.source_id == ref_fetch_v1.source_id
+            assert ref_fetch_v2.content_hash != ref_fetch_v1.content_hash
+            assert ref_fetch_v2.index_snapshot_id != ref_fetch_v1.index_snapshot_id
+            assert ref_fetch_v2.admitted_for_execution is False
+
+            # Capture pre-revocation docs for stale-index poisoning test
+            stale_op_doc = client.get_document(ns, op_doc_id)
+            stale_ref_doc = client.get_document(ns, ref_doc_id)
+            assert stale_op_doc is not None and stale_ref_doc is not None
+            assert stale_op_doc["revision"] == "2" and stale_ref_doc["revision"] == "2"
+
+            # Revoke proj-alpha and talomnia.alpha-guide -> DELETE /v1/index removes them
+            cat.tombstone_project("proj-alpha")
+            refs.apply_lifecycle(
+                "talomnia.alpha-guide",
+                action="revoke",
+                event_seq=1,
+                authority=pub_auth,
+                reason="revoked for v0.3.0 stale-index blocking test",
+            )
+            rcpt_v3 = projector.sync()
+            assert rcpt_v3.readback_verified is True
+            assert rcpt_v3.docs_deleted == 3
+            assert client.fetch_document(by="source_id", doc_id=expected_op_source_id) is None
+            assert client.get_document(ns, ref_doc_id) is None
+
+            # Poison Scrutator index with stale active-looking revoked docs at current generation
+            for stale_doc in (stale_op_doc, stale_ref_doc):
+                poisoned = dict(stale_doc)
+                poisoned["catalog_generation"] = rcpt_v3.generation
+                poisoned["revoked"] = False
+                poisoned["archived"] = False
+                poisoned["incompatible"] = False
+                poisoned["state"] = "active"
+                srv.inject_stale_projection_document(ns, poisoned)
+
+            policy = FilePolicy(
+                actors={
+                    f"{ns}/reader": {
+                        "projects": {"proj-alpha": ["read"], "proj-peer": ["read"]},
+                        "programs": [],
+                    }
+                }
+            )
+            adapter = KBProjectionSearchAdapter(
+                catalog=cat,
+                policy=policy,
+                index=client,
+                projector=projector,
+                references=refs,
+            )
+            actor = Actor(actor_id="reader", namespace=ns)
+            ctx = CallContext(
+                actor=actor,
+                invocation_id="inv-v03-1",
+                call_key="call-v03-1",
+                secrets=MemorySecrets({}),
+            )
+            op_stub = {"exec": {"adapter": {"config": {"fallback_mode": "stale_unavailable"}}}}
+
+            blocked_before = adapter.telemetry["blocked_stale_hits"]
+            alpha_res = adapter.invoke(op_stub, {"namespace": ns, "query": "alpha", "limit": 10}, ctx)
+            assert alpha_res["items"] == []
+            assert adapter.telemetry["blocked_stale_hits"] - blocked_before >= 2
+
+            for stale_hit in (stale_op_doc, stale_ref_doc):
+                with pytest.raises(CustodiumError) as ei_sel:
+                    adapter.guard.assert_selectable(actor, stale_hit)
+                assert ei_sel.value.code == NOT_FOUND
+
+            # Unaffected peer remains retrievable over real Scrutator v0.3.0 HTTP
+            peer_res = adapter.invoke(op_stub, {"namespace": ns, "query": "peer", "kind": "operation", "limit": 10}, ctx)
+            assert [i["id"] for i in peer_res["items"]] == ["operation:proj-peer:peer.items.list"]
+            assert peer_res["items"][0]["admitted_for_execution"] is False
+
+            # Tampered content_hash on content_exact=True refused fail-closed
+            peer_doc_path = projection_doc_source_path(ns, "operation:proj-peer:peer.items.list")
+            peer_source_id = compute_scrutator_doc_id(ns, peer_doc_path)
+            srv.set_tampered_content_hash(peer_source_id, True)
+            with pytest.raises(SearchIndexUnavailableError, match="content_hash mismatch"):
+                client.fetch_document(by="source_id", doc_id=peer_source_id, range_spec="full")
+            srv.set_tampered_content_hash(peer_source_id, False)
+
+            # Server attempting admitted_for_execution=True refused fail-closed on search & fetch
+            srv.set_injected_admitted_flag(peer_source_id, True)
+            with pytest.raises(SearchIndexUnavailableError, match="execution admission"):
+                client.fetch_document(by="source_id", doc_id=peer_source_id, range_spec="full")
+            with pytest.raises(SearchIndexUnavailableError, match="execution admission"):
+                client.search_raw(query="peer", namespace=ns, limit=5)
+            srv.set_injected_admitted_flag(peer_source_id, False)
+
+            # 3xx redirects refused fail-closed on both POST /v1/fetch and POST /v1/search
+            with pytest.raises(SearchIndexUnavailableError, match="redirect refused"):
+                client.readback_generation("redirect-test")
+            with pytest.raises(SearchIndexUnavailableError, match="redirect refused"):
+                client.search_raw(query="peer", namespace="redirect-test", limit=5)
+
+        # Missing secret refused with UNAVAILABLE and ZERO HTTP requests across all 3 credential types
+        reqs_before = len(srv.requests_seen)
+        no_bearer = ScrutatorV03Client(
+            srv.base_url,
+            secrets=MemorySecrets({}),
+            bearer_secret_ref="missing_bearer",
+            feeder_secret_ref="missing_feeder",
+            rollback_secret_ref="missing_rollback",
+            write_mode="feeder",
+        )
+        with pytest.raises(CustodiumError) as ei_b:
+            no_bearer.search_raw(query="peer", namespace=ns)
+        assert ei_b.value.code == UNAVAILABLE
+        with pytest.raises(CustodiumError) as ei_f:
+            no_bearer.index_document(content="# Doc\nbody", source_path="docs/x.md", namespace=ns)
+        assert ei_f.value.code == UNAVAILABLE
+        with pytest.raises(CustodiumError) as ei_r:
+            no_bearer.delete_source(namespace=ns, source_path="docs/x.md")
+        assert ei_r.value.code == UNAVAILABLE
+        assert len(srv.requests_seen) == reqs_before
+
+        # Verify ONLY real Scrutator v0.3.0 routes and strict auth header separation were used
+        allowed_routes = {
+            ("GET", "/health"),
+            ("POST", "/v1/index"),
+            ("DELETE", "/v1/index"),
+            ("POST", "/v1/search"),
+            ("POST", "/v1/fetch"),
+            ("GET", "/v1/chunks"),
+        }
+        seen_routes = {(m, p.split("?", 1)[0]) for m, p in srv.requests_seen}
+        assert seen_routes == allowed_routes
+
+        for method, path, hdrs in srv.headers_seen:
+            clean_path = path.split("?", 1)[0]
+            if method == "POST" and clean_path == "/v1/index":
+                assert hdrs.get("x-kb-feeder-token") == feeder_tok
+                assert "authorization" not in hdrs
+                assert "x-kb-rollback-token" not in hdrs
+            elif method == "DELETE" and clean_path == "/v1/index":
+                assert hdrs.get("x-kb-rollback-token") == rollback_tok
+                assert "authorization" not in hdrs
+                assert "x-kb-feeder-token" not in hdrs
+            elif clean_path in ("/v1/search", "/v1/fetch", "/v1/chunks"):
+                assert hdrs.get("authorization") == f"Bearer {bearer_tok}"
+                assert "x-kb-feeder-token" not in hdrs
+                assert "x-kb-rollback-token" not in hdrs
 
 
 def test_kb01_served_mcp_principal_revocation_blocks_lookup_immediately(tmp_path: Path):

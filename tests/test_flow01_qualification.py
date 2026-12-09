@@ -57,6 +57,7 @@ from custodium.flow01 import (
     NATIVE_MUNERAL_CORE_WORK_ITEM_ID,
     NATIVE_RESEARCH_CURATOR_ROUTE,
     NOT_MEASURED,
+    SCHEDULER_BINDING_RECORD_SCHEMA,
     SCHEDULER_WATCH_SCOPE,
     BoundedCompositeWorker,
     BoundedWatchManager,
@@ -1024,3 +1025,259 @@ def test_flow01_end_to_end_served_mcp_and_cli_receipt(tmp_path: Path):
     assert parsed["passed_count"] == 4
     assert parsed["honest_boundaries"]["secrets_present"] is False
     assert json.loads(proc.stdout)["report_digest"] == parsed["report_digest"]
+
+
+def _write_binding_record(path: Path, payload: dict) -> dict:
+    rec = dict(payload)
+    rec.pop("binding_digest", None)
+    rec["binding_digest"] = digest(rec)
+    path.write_text(json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=True) + "\n", encoding="utf-8")
+    return rec
+
+
+def _sample_binding_payload(t0: datetime) -> dict:
+    return {
+        "schema": SCHEDULER_BINDING_RECORD_SCHEMA,
+        "binding_id": "arcanada-native-scheduler-flow01-v1",
+        "issued_at": _format_utc(t0),
+        "authority": {
+            "subject": "scheduler/arcanada-native",
+            "scheduler_id": "arcanada.scheduler.native",
+            "scheduler_mode": ADMITTED_SCHEDULER_MODE,
+            "scopes": [SCHEDULER_WATCH_SCOPE],
+            "revoked": False,
+            "expires_at": _format_utc(t0 + timedelta(days=180)),
+            "allowed_destinations": [
+                "mailbox://arcanada/Pax-Arcana/inbox",
+                "mailbox://arcanada/Arcana-SWE/inbox",
+                "mailbox://flow-qual/alice/inbox",
+                "mailbox://flow-qual/alice/alerts",
+            ],
+            "max_allowed_check_budget": 10,
+            "max_allowed_ttl_seconds": 3600,
+        },
+        "owner": {
+            "authority_owner_roles": ["Pax-Arcana", "Arcana-SWE"],
+            "collective": "arcanada",
+            "execution_host": "arcana-devs",
+            "execution_user": "dev",
+            "scheduler_mechanisms": [
+                {
+                    "kind": "systemd_user_timer",
+                    "host": "arcana-devs",
+                    "owner_role": "Arcana-SWE",
+                    "unit_name": "cmail-wake-arcanada-arcana-swe.timer",
+                    "schedule": "OnCalendar=*-*-* 01/2:13:00 UTC",
+                },
+                {
+                    "kind": "antigravity_daemon_schedule",
+                    "host": "arcana-devs",
+                    "owner_role": "Pax-Arcana",
+                    "job_id": "pax-arcana-task-747-monitoring-tick",
+                    "schedule_utc": "12,42 * * * *",
+                },
+            ],
+        },
+        "provenance": {
+            "source_documents": [
+                {
+                    "repo": "Arcanada-one/arcanada",
+                    "commit": "990d993d88d1769a222c411ad1f951b9ce86956a",
+                    "path": "spaces/arcanada/space.yml",
+                    "sha256": "f88fb4c16636feabf0c948199c75d41af9db7f696cd5800847af1fc3c09bd618",
+                    "role": "canonical_space_execution_host_and_timers_registry",
+                },
+                {
+                    "repo": "Arcanada-one/collective-mailbox",
+                    "commit": "9ee216b1e1d6aefca2e3b46feff57b3ecdd4e614",
+                    "path": "collectives.yml",
+                    "sha256": "712cea8da724a28f2a74cf875ca33c0ee06d0bd1cb5dab0815dda0629d6b1959",
+                    "role": "collective_roles_charter_arcanada_and_pax_arcana",
+                },
+            ],
+        },
+        "honest_boundaries": {
+            "duplicate_scheduler_created": False,
+            "live_production_scheduler_daemon_dispatch": NOT_MEASURED,
+            "secrets_present": False,
+        },
+    }
+
+
+def test_flow01_4_scheduler_authority_binding_record_loading_and_enforcement(tmp_path: Path):
+    env = _make_env(tmp_path)
+    mgr: BoundedWatchManager = env["watch_mgr"]
+    alice = env["alice"]
+    ops = env["ops"]
+    t0 = datetime(2026, 12, 9, 18, 20, 0, tzinfo=timezone.utc)
+    exp = _format_utc(t0 + timedelta(minutes=15))
+
+    # 1) Valid authoritative binding record loads with verified digest & provenance
+    valid_path = tmp_path / "flow01-scheduler-binding-record.json"
+    valid_rec = _write_binding_record(valid_path, _sample_binding_payload(t0))
+    loaded = SchedulerAuthority.from_binding_record(
+        valid_path,
+        expected_digest=valid_rec["binding_digest"],
+        now_utc=t0,
+    )
+    assert loaded.verified is True
+    assert loaded.subject == "scheduler/arcanada-native"
+    assert loaded.scheduler_id == "arcanada.scheduler.native"
+    assert loaded.binding_id == "arcanada-native-scheduler-flow01-v1"
+    assert loaded.binding_digest == valid_rec["binding_digest"]
+    assert loaded.owner_roles == ("Pax-Arcana", "Arcana-SWE")
+    assert len(loaded.provenance_digests) == 2
+
+    # 2) Suggestion alone still schedules nothing under the loaded binding record
+    sug = WatchSuggestion(
+        suggested_watch_id="sug-binding-1",
+        reason="await_owner_reply",
+        target_project_id="ops-core",
+        target_operation_id="ops.reply.poll",
+        suggested_destination="mailbox://arcanada/Pax-Arcana/inbox",
+        suggested_check_budget=3,
+        suggested_ttl_seconds=300,
+    )
+    sug_res = mgr.record_suggestion(alice, sug)
+    assert sug_res["scheduled"] is False
+    assert sug_res["active_watches"] == 0
+    assert mgr.active_watch_count() == 0
+
+    # 3) BoundedWatchManager enforces the loaded binding record (accepts permitted, rejects unpermitted)
+    ops.reply_state["th-bind-a"] = {"replied": False, "reply_count": 0}
+    ops.reply_state["th-bind-b"] = {"replied": False, "reply_count": 0}
+
+    with pytest.raises(CustodiumError) as ei_dest:
+        mgr.register_watch(
+            alice,
+            authority=loaded,
+            expiry=exp,
+            destination="mailbox://evil/unauthorized/inbox",
+            check_budget=2,
+            target_project_id="ops-core",
+            target_operation_id="ops.reply.poll",
+            target_args={"thread_id": "th-bad"},
+            now_utc=t0,
+        )
+    assert ei_dest.value.code == AUTHZ_DENIED
+    assert mgr.active_watch_count() == 0
+
+    wa = mgr.register_watch(
+        alice,
+        authority=loaded,
+        expiry=exp,
+        destination="mailbox://arcanada/Pax-Arcana/inbox",
+        check_budget=3,
+        target_project_id="ops-core",
+        target_operation_id="ops.reply.poll",
+        target_args={"thread_id": "th-bind-a"},
+        idempotency_key="bind-watch-a",
+        now_utc=t0,
+    )
+    wb = mgr.register_watch(
+        alice,
+        authority=loaded,
+        expiry=exp,
+        destination="mailbox://arcanada/Arcana-SWE/inbox",
+        check_budget=3,
+        target_project_id="ops-core",
+        target_operation_id="ops.reply.poll",
+        target_args={"thread_id": "th-bind-b"},
+        idempotency_key="bind-watch-b",
+        now_utc=t0,
+    )
+    assert mgr.active_watch_count() == 2
+
+    # Cancelling watch A preserves watch B
+    ca = mgr.cancel_watch(alice, wa["watch_id"], authority=loaded, now_utc=t0 + timedelta(seconds=10))
+    assert ca["state"] == "cancelled"
+    assert mgr.active_watch_count() == 1
+    ops.reply_state["th-bind-b"] = {"replied": True, "reply_count": 1}
+    tb = mgr.tick_watch(alice, wb["watch_id"], authority=loaded, now_utc=t0 + timedelta(seconds=20))
+    assert tb["state"] == "completed_matched"
+    assert tb["delivery_receipt"]["destination"] == "mailbox://arcanada/Arcana-SWE/inbox"
+    assert mgr.active_watch_count() == 0
+
+    # 4) Tampered record (modified after digest, even with bare verified=True injected) refused
+    tampered = json.loads(valid_path.read_text(encoding="utf-8"))
+    tampered["authority"]["max_allowed_check_budget"] = 999
+    tampered["authority"]["verified"] = True
+    tampered_path = tmp_path / "tampered-binding.json"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(CustodiumError) as ei_tamp:
+        SchedulerAuthority.from_binding_record(tampered_path, now_utc=t0)
+    assert ei_tamp.value.code == AUTHZ_DENIED
+
+    # 5) Mismatched pinned expected_digest refused
+    with pytest.raises(CustodiumError) as ei_pin:
+        SchedulerAuthority.from_binding_record(
+            valid_path,
+            expected_digest="sha256:" + "0" * 64,
+            now_utc=t0,
+        )
+    assert ei_pin.value.code == AUTHZ_DENIED
+
+    # 6) Wrong scope (even validly digested) refused
+    wrong_scope = _sample_binding_payload(t0)
+    wrong_scope["authority"]["scopes"] = ["custodium.other:read"]
+    wrong_scope_path = tmp_path / "wrong-scope.json"
+    _write_binding_record(wrong_scope_path, wrong_scope)
+    with pytest.raises(CustodiumError) as ei_scope:
+        SchedulerAuthority.from_binding_record(wrong_scope_path, now_utc=t0)
+    assert ei_scope.value.code == AUTHZ_DENIED
+
+    # 7) Missing or malformed provenance (even validly digested + verified=True) refused
+    no_prov = _sample_binding_payload(t0)
+    no_prov["authority"]["verified"] = True
+    no_prov["provenance"]["source_documents"] = []
+    no_prov_path = tmp_path / "no-provenance.json"
+    _write_binding_record(no_prov_path, no_prov)
+    with pytest.raises(CustodiumError) as ei_prov:
+        SchedulerAuthority.from_binding_record(no_prov_path, now_utc=t0)
+    assert ei_prov.value.code == AUTHZ_DENIED
+
+    bad_sha = _sample_binding_payload(t0)
+    bad_sha["provenance"]["source_documents"][0]["sha256"] = "not-a-sha256"
+    bad_sha_path = tmp_path / "bad-prov-sha.json"
+    _write_binding_record(bad_sha_path, bad_sha)
+    with pytest.raises(CustodiumError) as ei_bsha:
+        SchedulerAuthority.from_binding_record(bad_sha_path, now_utc=t0)
+    assert ei_bsha.value.code == AUTHZ_DENIED
+
+    # 8) Revoked, expired, duplicate-scheduler, wrong-schema, and missing-file records refused
+    revoked = _sample_binding_payload(t0)
+    revoked["authority"]["revoked"] = True
+    revoked_path = tmp_path / "revoked.json"
+    _write_binding_record(revoked_path, revoked)
+    with pytest.raises(CustodiumError) as ei_rev:
+        SchedulerAuthority.from_binding_record(revoked_path, now_utc=t0)
+    assert ei_rev.value.code == AUTHZ_DENIED
+
+    expired = _sample_binding_payload(t0)
+    expired["authority"]["expires_at"] = _format_utc(t0 - timedelta(seconds=1))
+    expired_path = tmp_path / "expired.json"
+    _write_binding_record(expired_path, expired)
+    with pytest.raises(CustodiumError) as ei_exp:
+        SchedulerAuthority.from_binding_record(expired_path, now_utc=t0)
+    assert ei_exp.value.code == AUTHZ_DENIED
+
+    dup_sched = _sample_binding_payload(t0)
+    dup_sched["authority"]["scheduler_mode"] = "internal_daemon"
+    dup_sched_path = tmp_path / "dup-sched.json"
+    _write_binding_record(dup_sched_path, dup_sched)
+    with pytest.raises(CustodiumError) as ei_dup:
+        SchedulerAuthority.from_binding_record(dup_sched_path, now_utc=t0)
+    assert ei_dup.value.code == INVALID_REQUEST
+
+    with pytest.raises(CustodiumError) as ei_miss:
+        SchedulerAuthority.from_binding_record(tmp_path / "does-not-exist.json", now_utc=t0)
+    assert ei_miss.value.code == AUTHZ_DENIED
+
+    # 9) End-to-end served MCP qualification harness accepts --scheduler-binding record
+    bound_report = run_flow01_qualification(scheduler_binding_path=valid_path)
+    assert bound_report["overall_verdict"] == "PASS"
+    assert bound_report["passed_count"] == 4
+    assert bound_report["criteria"]["flow01_4"]["scheduler_binding_id"] == "arcanada-native-scheduler-flow01-v1"
+    assert bound_report["criteria"]["flow01_4"]["scheduler_binding_digest"] == valid_rec["binding_digest"]
+    assert bound_report["criteria"]["flow01_4"]["scheduler_provenance_documents"] == 2
+    assert bound_report["criteria"]["flow01_4"]["scheduler_owner_roles"] == ["Pax-Arcana", "Arcana-SWE"]

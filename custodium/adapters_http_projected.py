@@ -246,10 +246,26 @@ def _check_positive_int(
     return value
 
 
+def _is_finite_number(value: int | float) -> bool:
+    """Return True iff ``value`` is representable as a finite IEEE-754 float (without coercing it)."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _has_surrogate(text: str) -> bool:
+    """Return True if ``text`` contains any isolated UTF-16 surrogate code point (U+D800..U+DFFF)."""
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _check_timeout(value: Any, where: str, code: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CustodiumError(code, f"{where}: timeout_s must be a positive number <= {MAX_TIMEOUT_S}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        raise CustodiumError(code, f"{where}: timeout_s must be a finite number in (0, {MAX_TIMEOUT_S}]") from None
     if not math.isfinite(val) or val <= 0.0 or val > MAX_TIMEOUT_S:
         raise CustodiumError(code, f"{where}: timeout_s must be a finite number in (0, {MAX_TIMEOUT_S}]")
     return val
@@ -579,7 +595,7 @@ def _project_collection_aggregate(
             ok, raw = _lookup_path(item, metric["field"])
             if not ok or raw is None:
                 continue
-            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not _is_finite_number(raw):
                 raise CustodiumError(
                     UPSTREAM_ERROR,
                     f"non-numeric aggregate value at {metric['field']!r}",
@@ -642,6 +658,7 @@ def project_cubrim_overall(
             not isinstance(item, str)
             or not 1 <= len(item) <= 64
             or item != item.strip()
+            or _has_surrogate(item)
             or item in allowed_set
         ):
             raise CustodiumError(
@@ -660,7 +677,7 @@ def project_cubrim_overall(
             upstream_code="upstream_malformed",
         )
     for key in raw_agg:
-        if not isinstance(key, str) or key not in allowed_set:
+        if not isinstance(key, str) or _has_surrogate(key) or key not in allowed_set:
             raise CustodiumError(
                 UPSTREAM_ERROR,
                 "upstream aggregate_overall contains an archiver key not in archiver_order",
@@ -682,7 +699,7 @@ def project_cubrim_overall(
                 f"upstream aggregate_overall value for {key!r} must be a number or null",
                 upstream_code="upstream_malformed",
             )
-        if not math.isfinite(val) or val < 0:
+        if not _is_finite_number(val) or val < 0:
             raise CustodiumError(
                 UPSTREAM_ERROR,
                 f"upstream aggregate_overall value for {key!r} must be finite and nonnegative",
@@ -828,7 +845,7 @@ class HttpProjectedReadAdapter:
                 payload = strict_loads(bytes(buf))
             else:
                 payload = json.loads(buf.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, OverflowError):
             raise CustodiumError(
                 UPSTREAM_ERROR,
                 "upstream returned malformed JSON",
@@ -856,7 +873,14 @@ class HttpProjectedReadAdapter:
         else:  # pragma: no cover - guarded by check_http_projected_config
             raise CustodiumError(UPSTREAM_ERROR, f"unsupported projection kind {kind!r}")
 
-        encoded = json.dumps(projected, ensure_ascii=False).encode("utf-8")
+        try:
+            encoded = json.dumps(projected, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                "projected upstream response cannot be encoded as valid UTF-8 JSON",
+                upstream_code="upstream_malformed",
+            ) from None
         max_output_bytes = cfg["max_output_bytes"]
         if len(encoded) > max_output_bytes:
             raise CustodiumError(
