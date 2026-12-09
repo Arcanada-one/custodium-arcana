@@ -397,3 +397,13 @@ def test_obs01_comparative_benchmark_cli_outputs_clean_json():
     parsed = json.loads(proc.stdout)
     assert parsed["independent_goal_assessment"]["verdict"] == "PASS"
     assert parsed["served_mcp_http"] == "NOT_MEASURED"
+    assert parsed["pre_enrollment"]["sqlite_synchronous"] == 2
+
+    for bad in ("OFF", "EXTRA"):
+        bad_proc = subprocess.run(
+            [sys.executable, "-m", "custodium.eval_obs01", "--synchronous", bad],
+            capture_output=True,
+            text=True,
+        )
+        assert bad_proc.returncode == 2
+        assert "invalid choice" in bad_proc.stderr

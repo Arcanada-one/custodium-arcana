@@ -793,8 +793,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trials", type=int, default=30, help="Measured trials per arm (default: 30)")
     ap.add_argument("--warmup", type=int, default=5, help="Equalized warmup trials per arm (default: 5)")
     ap.add_argument("--catalog-ops", type=int, default=100, help="Operations registered in catalog (default: 100)")
-    ap.add_argument("--synchronous", choices=["OFF", "NORMAL", "FULL", "EXTRA"], default=None,
-                    help="Override SQLite PRAGMA synchronous (default: Catalog WAL default NORMAL)")
+    ap.add_argument("--synchronous", choices=["FULL", "NORMAL"], default="FULL",
+                    help="SQLite PRAGMA synchronous mode (default: FULL; NORMAL only for reconstructible fixtures)")
     ap.add_argument("--target-delay-ms", type=float, default=0.0,
                     help="Optional simulated upstream RTT in ms (default: 0.0)")
     ap.add_argument("--skip-mcp-http", action="store_true", help="Skip served /mcp HTTP benchmark")
