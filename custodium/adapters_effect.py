@@ -14,20 +14,28 @@ bounded effect families:
    - Idempotent by ``ctx.call_key`` (``target_key``) and reconcilable by ``ctx.call_key``
      (``reconcile_only``), with optional durable sidecar state outside ``file_root``.
 
-2. **Synthetic-recipient mail operations** (``mail.send``, ``mail.reply``):
-   - Strictly single synthetic recipient per call (no bulk messaging, no lists/commas/semicolons,
-     no ``cc``/``bcc``).
-   - Recipient MUST belong to an explicit synthetic domain (default RFC 2606 ``.invalid`` domains)
-     AND appear in an explicit recipient allowlist. Wrong-recipient or non-synthetic attempts fail
-     closed with ``AUTHZ_DENIED`` before touching the mail sink (``target_call_count == 0``).
-   - ``reply`` requires an existing ``in_reply_to`` message ID whose thread/recipient is admitted
-     under the same synthetic allowlist.
-   - Explicitly distinguishes three evidence stages in every mail result:
+2. **Synthetic-recipient mail operations** (``mail.mark_read``, ``mail.draft``, ``mail.send``, ``mail.reply``):
+   - ``mail.mark_read``: explicit read-state mutation on an admitted message identity (never
+     implicit on read); enforces synthetic domain, recipient/mailbox allowlist, optional
+     ``owner_principal`` and ``allowed_message_ids``, and optional optimistic ``expected_read``.
+   - ``mail.draft``: creates a bounded draft for a single admitted synthetic ``.invalid`` recipient
+     without sending it; evidence explicitly marks ``draft_saved.recorded=True`` while
+     ``sent_copy.recorded=False``, ``accepted.confirmed=False``, ``delivered.confirmed=False``.
+   - ``mail.send`` / ``mail.reply``: strictly single synthetic recipient per call (no bulk
+     messaging, no lists/commas/semicolons, no ``cc``/``bcc``). Recipient MUST belong to an
+     explicit synthetic domain (default RFC 2606 ``.invalid`` domains) AND appear in an explicit
+     recipient allowlist. Wrong-recipient or non-synthetic attempts fail closed with
+     ``AUTHZ_DENIED`` before touching the mail sink (``target_call_count == 0``).
+   - ``mail.reply`` requires an existing ``in_reply_to`` message ID whose thread/recipient is
+     admitted under the same synthetic allowlist.
+   - Explicitly distinguishes three evidence stages in every sent/replied mail result:
      ``sent_copy`` (local copy recorded), ``accepted`` (provider accepted submission), and
      ``delivered`` (downstream delivery confirmation, never conflated with ``sent_copy`` or
      ``accepted``).
 
-3. **Fail-closed provider guarantees**:
+3. **Durable intent/effect persistence & fail-closed provider guarantees**:
+   - Persists pre-dispatch original intent, actor binding fingerprint/epoch, and ``effect_key``
+     in ``state_path`` (alongside durable file and mail state) before any target mutation.
    - Unsupported ``exec.idempotency`` modes (e.g. ``unsupported``, ``read_only`` on a write) or
      unsupported ``required_guarantees`` declared in ``exec.adapter.config`` fail closed with
      ``UNAVAILABLE`` before any target call.
@@ -91,6 +99,8 @@ ADAPTER_SUPPORTED_GUARANTEES: frozenset[str] = frozenset(
         "single_recipient",
         "sent_copy_evidence",
         "acceptance_evidence",
+        "explicit_mark_read",
+        "draft_isolation",
         "target_key_idempotency",
         "effect_key_reconcile",
     }
@@ -102,8 +112,20 @@ class EffectMode(str, Enum):
 
     FILE_CREATE = "file.create"
     FILE_UPDATE = "file.update"
+    MAIL_MARK_READ = "mail.mark_read"
+    MAIL_DRAFT = "mail.draft"
     MAIL_SEND = "mail.send"
     MAIL_REPLY = "mail.reply"
+
+
+_MODE_ACTION: dict[EffectMode, str] = {
+    EffectMode.FILE_CREATE: "create",
+    EffectMode.FILE_UPDATE: "update",
+    EffectMode.MAIL_MARK_READ: "mark_read",
+    EffectMode.MAIL_DRAFT: "draft",
+    EffectMode.MAIL_SEND: "send",
+    EffectMode.MAIL_REPLY: "reply",
+}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -189,15 +211,35 @@ class SyntheticMailSink:
 
         self._lock = threading.RLock()
         self._seq = 0
+        self._draft_seq = 0
         self._messages_by_id: dict[str, dict[str, Any]] = {}
+        self._drafts_by_id: dict[str, dict[str, Any]] = {}
         self._records_by_effect_key: dict[str, dict[str, Any]] = {}
         self._dispatch_count = 0
+        self._send_count = 0
+        self._draft_count = 0
+        self._mark_read_count = 0
         self._reconcile_count = 0
 
     @property
     def dispatch_count(self) -> int:
         with self._lock:
             return self._dispatch_count
+
+    @property
+    def send_count(self) -> int:
+        with self._lock:
+            return self._send_count
+
+    @property
+    def draft_count(self) -> int:
+        with self._lock:
+            return self._draft_count
+
+    @property
+    def mark_read_count(self) -> int:
+        with self._lock:
+            return self._mark_read_count
 
     @property
     def reconcile_count(self) -> int:
@@ -208,9 +250,18 @@ class SyntheticMailSink:
         with self._lock:
             return len(self._messages_by_id)
 
+    def stored_draft_count(self) -> int:
+        with self._lock:
+            return len(self._drafts_by_id)
+
     def get_message(self, message_id: str) -> dict[str, Any] | None:
         with self._lock:
             rec = self._messages_by_id.get(message_id)
+            return copy.deepcopy(rec) if rec is not None else None
+
+    def get_draft(self, draft_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._drafts_by_id.get(draft_id)
             return copy.deepcopy(rec) if rec is not None else None
 
     def get_by_effect_key(self, effect_key: str) -> dict[str, Any] | None:
@@ -218,6 +269,76 @@ class SyntheticMailSink:
             self._reconcile_count += 1
             rec = self._records_by_effect_key.get(effect_key)
             return copy.deepcopy(rec) if rec is not None else None
+
+    def export_state(self) -> dict[str, Any]:
+        """Export durable synthetic mail state (messages, drafts, effect records) without secrets."""
+        with self._lock:
+            return {
+                "seq": self._seq,
+                "draft_seq": self._draft_seq,
+                "messages_by_id": copy.deepcopy(self._messages_by_id),
+                "drafts_by_id": copy.deepcopy(self._drafts_by_id),
+                "records_by_effect_key": copy.deepcopy(self._records_by_effect_key),
+            }
+
+    def load_state(self, data: dict[str, Any]) -> None:
+        """Restore durable synthetic mail state from a persisted snapshot."""
+        with self._lock:
+            self._seq = int(data.get("seq", 0))
+            self._draft_seq = int(data.get("draft_seq", 0))
+            self._messages_by_id = copy.deepcopy(data.get("messages_by_id", {}))
+            self._drafts_by_id = copy.deepcopy(data.get("drafts_by_id", {}))
+            self._records_by_effect_key = copy.deepcopy(data.get("records_by_effect_key", {}))
+
+    def seed_message(
+        self,
+        *,
+        recipient: str,
+        subject: str,
+        body: str,
+        message_id: str | None = None,
+        thread_id: str | None = None,
+        is_read: bool = False,
+        owner_principal: str | None = None,
+    ) -> dict[str, Any]:
+        """Seed a pre-existing synthetic mailbox message (e.g. unread inbox item) without counting as dispatch."""
+        norm_recipient = _normalize_email(recipient, field="recipient")
+        body_bytes = body.encode("utf-8")
+        subject_sha = _sha256_text(subject)
+        body_sha = _sha256_bytes(body_bytes)
+        with self._lock:
+            if message_id is None:
+                self._seq += 1
+                msg_id = f"inb-{self._seq:06d}"
+            else:
+                msg_id = message_id.strip()
+                if not msg_id:
+                    raise ValueError("message_id must be non-empty")
+            thr_id = thread_id.strip() if isinstance(thread_id, str) and thread_id.strip() else f"thr-{msg_id}"
+            result: dict[str, Any] = {
+                "effect_key": None,
+                "resource_kind": "mail_message",
+                "action": "inbound",
+                "message_id": msg_id,
+                "thread_id": thr_id,
+                "in_reply_to": None,
+                "recipient": norm_recipient,
+                "subject_sha256": subject_sha,
+                "body_sha256": body_sha,
+                "size_bytes": len(body_bytes),
+            }
+            record: dict[str, Any] = {
+                "effect_key": None,
+                "actor": owner_principal,
+                "owner_principal": owner_principal,
+                "action": "inbound",
+                "args_digest": None,
+                "is_read": bool(is_read),
+                "state_revision": 1,
+                "result": copy.deepcopy(result),
+            }
+            self._messages_by_id[msg_id] = record
+            return copy.deepcopy(record)
 
     def confirm_acceptance(self, message_id: str) -> dict[str, Any]:
         """Explicitly record provider acceptance for a message that only had a sent_copy."""
@@ -292,6 +413,7 @@ class SyntheticMailSink:
 
             self._seq += 1
             self._dispatch_count += 1
+            self._send_count += 1
             msg_id = f"msg-{self._seq:06d}"
             body_bytes = body.encode("utf-8")
             subject_sha = _sha256_text(subject)
@@ -332,30 +454,234 @@ class SyntheticMailSink:
             record = {
                 "effect_key": effect_key,
                 "actor": actor,
+                "owner_principal": actor,
                 "action": action,
                 "args_digest": args_digest,
+                "is_read": False,
+                "state_revision": 1,
                 "result": copy.deepcopy(result),
             }
             self._messages_by_id[msg_id] = record
             self._records_by_effect_key[effect_key] = record
             return result
 
+    def create_draft(
+        self,
+        *,
+        effect_key: str,
+        actor: str,
+        recipient: str,
+        subject: str,
+        body: str,
+        in_reply_to: str | None,
+        args_digest: str,
+        idempotency_mode: str,
+    ) -> dict[str, Any]:
+        """Persist a bounded synthetic mail draft without sending it."""
+        with self._lock:
+            existing = self._records_by_effect_key.get(effect_key)
+            if existing is not None:
+                if (
+                    existing["actor"] != actor
+                    or existing["action"] != "draft"
+                    or existing["args_digest"] != args_digest
+                ):
+                    raise CustodiumError(
+                        IDEMPOTENCY_CONFLICT,
+                        "effect_key was already bound to a different mail draft intent",
+                    )
+                if idempotency_mode == "target_key" and self.supports_target_key:
+                    return copy.deepcopy(existing["result"])
+
+            thread_id: str
+            if in_reply_to is not None:
+                parent = self._messages_by_id.get(in_reply_to)
+                if parent is None:
+                    raise CustodiumError(NOT_FOUND, "in_reply_to message does not exist")
+                if parent["result"]["recipient"] != recipient:
+                    raise CustodiumError(
+                        AUTHZ_DENIED,
+                        "draft reply recipient does not match the parent message's admitted synthetic recipient",
+                    )
+                thread_id = parent["result"]["thread_id"]
+            else:
+                thread_id = f"thr-drf-{self._draft_seq + 1:06d}"
+
+            self._draft_seq += 1
+            self._draft_count += 1
+            self._dispatch_count += 1
+            draft_id = f"drf-{self._draft_seq:06d}"
+            body_bytes = body.encode("utf-8")
+            subject_sha = _sha256_text(subject)
+            body_sha = _sha256_bytes(body_bytes)
+            draft_sha = _sha256_text(f"{draft_id}:{recipient}:{subject_sha}:{body_sha}")
+
+            result: dict[str, Any] = {
+                "effect_key": effect_key,
+                "resource_kind": "mail_draft",
+                "action": "draft",
+                "draft_id": draft_id,
+                "thread_id": thread_id,
+                "in_reply_to": in_reply_to,
+                "recipient": recipient,
+                "subject_sha256": subject_sha,
+                "body_sha256": body_sha,
+                "size_bytes": len(body_bytes),
+                "state": "draft",
+                "evidence": {
+                    "draft_saved": {
+                        "recorded": True,
+                        "draft_id": draft_id,
+                        "sha256": draft_sha,
+                    },
+                    "sent_copy": {
+                        "recorded": False,
+                        "copy_id": None,
+                        "sha256": None,
+                    },
+                    "accepted": {
+                        "confirmed": False,
+                        "acceptance_id": None,
+                    },
+                    "delivered": {
+                        "confirmed": False,
+                        "status": "not_sent",
+                    },
+                },
+            }
+            record = {
+                "effect_key": effect_key,
+                "actor": actor,
+                "owner_principal": actor,
+                "action": "draft",
+                "args_digest": args_digest,
+                "result": copy.deepcopy(result),
+            }
+            self._drafts_by_id[draft_id] = record
+            self._records_by_effect_key[effect_key] = record
+            return result
+
+    def mark_read(
+        self,
+        *,
+        effect_key: str,
+        actor: str,
+        message_id: str,
+        allowed_recipients: frozenset[str],
+        synthetic_domains: frozenset[str],
+        allowed_message_ids: frozenset[str] | None,
+        expected_read: bool | None,
+        args_digest: str,
+        idempotency_mode: str,
+    ) -> dict[str, Any]:
+        """Explicitly mark an admitted synthetic message as read, deduplicating by effect_key."""
+        with self._lock:
+            existing = self._records_by_effect_key.get(effect_key)
+            if existing is not None:
+                if (
+                    existing["actor"] != actor
+                    or existing["action"] != "mark_read"
+                    or existing["args_digest"] != args_digest
+                ):
+                    raise CustodiumError(
+                        IDEMPOTENCY_CONFLICT,
+                        "effect_key was already bound to a different mark_read intent",
+                    )
+                if idempotency_mode == "target_key" and self.supports_target_key:
+                    return copy.deepcopy(existing["result"])
+
+            if allowed_message_ids is not None and message_id not in allowed_message_ids:
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "message_id is outside the operation's allowed message scope",
+                )
+
+            msg_rec = self._messages_by_id.get(message_id)
+            if msg_rec is None:
+                raise CustodiumError(NOT_FOUND, "target message does not exist")
+
+            recipient = str(msg_rec["result"]["recipient"])
+            domain = recipient.rsplit("@", 1)[1]
+            if domain not in synthetic_domains:
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "target message recipient domain is not an admitted synthetic domain",
+                )
+            if not allowed_recipients or recipient not in allowed_recipients:
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "target message recipient is not on the explicit synthetic allowlist",
+                )
+            owner = msg_rec.get("owner_principal")
+            if owner is not None and owner != actor:
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "target message belongs to a different principal",
+                )
+
+            previous_read = bool(msg_rec.get("is_read", False))
+            if expected_read is not None and previous_read != expected_read:
+                raise CustodiumError(
+                    STALE_CONTRACT,
+                    "message read state changed before mark_read",
+                    current_read=previous_read,
+                )
+
+            new_rev = int(msg_rec.get("state_revision", 1)) + 1
+            msg_rec["is_read"] = True
+            msg_rec["state_revision"] = new_rev
+            self._mark_read_count += 1
+            self._dispatch_count += 1
+            state_sha = _sha256_text(f"{message_id}:read=true:rev={new_rev}")
+
+            result: dict[str, Any] = {
+                "effect_key": effect_key,
+                "resource_kind": "mail_read_state",
+                "action": "mark_read",
+                "message_id": message_id,
+                "thread_id": msg_rec["result"]["thread_id"],
+                "recipient": recipient,
+                "previous_read": previous_read,
+                "read": True,
+                "state_revision": new_rev,
+                "state_sha256": state_sha,
+            }
+            record = {
+                "effect_key": effect_key,
+                "actor": actor,
+                "action": "mark_read",
+                "args_digest": args_digest,
+                "result": copy.deepcopy(result),
+            }
+            self._records_by_effect_key[effect_key] = record
+            return result
+
 
 class ScopedEffectAdapter:
-    """Adapter for bounded scoped file create/update and synthetic-recipient mail send/reply.
+    """Adapter for bounded scoped file create/update and synthetic-recipient mail operations.
 
     Operation ``exec.adapter`` config::
 
         {
             "kind": "scoped_effect",
             "config": {
-                "mode": "file.create" | "file.update" | "mail.send" | "mail.reply",
+                "mode": (
+                    "file.create"
+                    | "file.update"
+                    | "mail.mark_read"
+                    | "mail.draft"
+                    | "mail.send"
+                    | "mail.reply"
+                ),
                 # Optional file constraints:
                 "allowed_prefixes": ["notes/", "reports/"],
                 "max_bytes": 4096,
                 # Optional mail constraints:
                 "allowed_recipients": ["alice@synthetic.invalid"],
+                "allowed_message_ids": ["inb-000001"],
                 "max_bytes": 4096,
+                # Optional AuthArcanaAuthPort scope enforcement:
+                "required_scope": "effect.mail:write",
                 # Optional explicit provider guarantee requirements (fail-closed if unsupported):
                 "required_guarantees": ["confined_root", "size_cap", "target_key_idempotency"],
                 # Optional deterministic test fault ("lose_first_reply" | "drop_before_apply"):
@@ -409,6 +735,7 @@ class ScopedEffectAdapter:
         self._synthetic_domains = _normalize_domains(synthetic_domains)
         self._allowed_recipients = _normalize_allowlist(allowed_recipients, self._synthetic_domains)
         self._max_mail_bytes = int(max_mail_bytes)
+        self._mail_sink_external = mail_sink is not None
         self.mail_sink = mail_sink if mail_sink is not None else SyntheticMailSink()
         self._supports_file_target_key = bool(supports_file_target_key)
         self._supports_file_reconcile = bool(supports_file_reconcile)
@@ -422,6 +749,7 @@ class ScopedEffectAdapter:
         self._lock = threading.RLock()
         self._file_revisions: dict[str, int] = {}
         self._file_effects: dict[str, dict[str, Any]] = {}
+        self._intents: dict[str, dict[str, Any]] = {}
         self._faulted_ops: set[str] = set()
         self._file_write_count = 0
         self._reconcile_call_count = 0
@@ -448,6 +776,14 @@ class ScopedEffectAdapter:
         return self.mail_sink.dispatch_count
 
     @property
+    def mail_draft_count(self) -> int:
+        return self.mail_sink.draft_count
+
+    @property
+    def mail_mark_read_count(self) -> int:
+        return self.mail_sink.mark_read_count
+
+    @property
     def target_call_count(self) -> int:
         with self._lock:
             return self._file_write_count + self.mail_sink.dispatch_count
@@ -461,18 +797,34 @@ class ScopedEffectAdapter:
     def file_root(self) -> Path | None:
         return self._file_root
 
+    def get_recorded_intent(self, effect_key: str) -> dict[str, Any] | None:
+        """Return the durable pre-dispatch intent record for ``effect_key`` if recorded."""
+        with self._lock:
+            rec = self._intents.get(effect_key)
+            return copy.deepcopy(rec) if rec is not None else None
+
     def _load_state(self) -> None:
         assert self._state_path is not None
         data = json.loads(self._state_path.read_text(encoding="utf-8"))
         self._file_revisions = {str(k): int(v) for k, v in data.get("revisions", {}).items()}
         self._file_effects = copy.deepcopy(data.get("effects", {}))
+        self._intents = copy.deepcopy(data.get("intents", {}))
+        self._faulted_ops = {str(x) for x in data.get("faulted_ops", [])}
+        if not self._mail_sink_external and isinstance(data.get("mail_state"), dict):
+            self.mail_sink.load_state(data["mail_state"])
 
     def _save_state(self) -> None:
         if self._state_path is None:
             return
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
-            {"revisions": self._file_revisions, "effects": self._file_effects},
+            {
+                "revisions": self._file_revisions,
+                "effects": self._file_effects,
+                "intents": self._intents,
+                "faulted_ops": sorted(self._faulted_ops),
+                "mail_state": self.mail_sink.export_state(),
+            },
             sort_keys=True,
         )
         fd, tmp = tempfile.mkstemp(prefix=".effect-state-", dir=str(self._state_path.parent))
@@ -483,6 +835,61 @@ class ScopedEffectAdapter:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+    def _check_scope(self, cfg: dict[str, Any], ctx: CallContext) -> None:
+        required_scope = cfg.get("required_scope")
+        if required_scope is None:
+            return
+        if not isinstance(required_scope, str) or not required_scope.strip():
+            raise CustodiumError(INVALID_REQUEST, "required_scope must be a non-empty string")
+        attrs = getattr(ctx.actor, "attributes", None) or {}
+        actor_scopes = attrs.get("_auth_scopes") or ()
+        if required_scope not in actor_scopes:
+            raise CustodiumError(AUTHZ_DENIED, f"actor lacks required effect scope {required_scope!r}")
+
+    def _record_intent(
+        self,
+        operation: dict,
+        mode: EffectMode,
+        ctx: CallContext,
+        args_dig: str,
+    ) -> None:
+        """Persist original intent, binding metadata, and effect identity before target mutation."""
+        action = _MODE_ACTION[mode]
+        existing = self._intents.get(ctx.call_key)
+        if existing is not None:
+            if (
+                existing["actor"] != ctx.actor.principal
+                or existing["mode"] != mode.value
+                or existing["args_digest"] != args_dig
+            ):
+                raise CustodiumError(
+                    IDEMPOTENCY_CONFLICT,
+                    "effect_key was already bound to a different intent",
+                )
+            return
+        attrs = getattr(ctx.actor, "attributes", None) or {}
+        self._intents[ctx.call_key] = {
+            "effect_key": ctx.call_key,
+            "invocation_id": ctx.invocation_id,
+            "actor": ctx.actor.principal,
+            "project_id": operation.get("project_id"),
+            "operation_id": operation.get("operation_id"),
+            "contract_digest": operation.get("contract_digest"),
+            "mode": mode.value,
+            "action": action,
+            "args_digest": args_dig,
+            "binding_digest": attrs.get("_auth_binding_digest"),
+            "binding_epoch": attrs.get("_auth_binding_epoch"),
+            "status": "dispatched",
+        }
+        self._save_state()
+
+    def _mark_intent_applied(self, call_key: str) -> None:
+        rec = self._intents.get(call_key)
+        if rec is not None:
+            rec["status"] = "applied"
+            self._save_state()
 
     def _resolve_mode(self, operation: dict) -> tuple[EffectMode, dict[str, Any]]:
         ex = operation["exec"]
@@ -583,6 +990,7 @@ class ScopedEffectAdapter:
         fault_key = f"{operation.get('project_id')}:{operation.get('operation_id')}:{fault}"
         if fault == phase and fault_key not in self._faulted_ops:
             self._faulted_ops.add(fault_key)
+            self._save_state()
             raise OutcomeUnknown(f"injected fault {fault!r}; outcome is unknown")
 
     def _invoke_file(
@@ -646,6 +1054,9 @@ class ScopedEffectAdapter:
                         current_revision=cur_rev,
                     )
 
+            # Persist durable intent before touching the filesystem target.
+            self._record_intent(operation, mode, ctx, args_dig)
+
             # Simulate lost-before-apply fault if configured.
             self._maybe_fault(operation, cfg, "drop_before_apply")
 
@@ -684,7 +1095,7 @@ class ScopedEffectAdapter:
                 "args_digest": args_dig,
                 "result": copy.deepcopy(result),
             }
-            self._save_state()
+            self._mark_intent_applied(ctx.call_key)
 
             # Simulate lost-after-apply fault if configured.
             self._maybe_fault(operation, cfg, "lose_first_reply")
@@ -704,16 +1115,12 @@ class ScopedEffectAdapter:
             return self._allowed_recipients & op_set
         return op_set
 
-    def _invoke_mail(
+    def _validate_mail_payload(
         self,
-        mode: EffectMode,
-        operation: dict,
         args: dict,
-        ctx: CallContext,
         cfg: dict[str, Any],
-        idem: str,
-    ) -> dict[str, Any]:
-        # Refuse bulk or multi-recipient fields explicitly before any target call.
+    ) -> tuple[str, str, str]:
+        """Validate single synthetic recipient, subject, and bounded body (zero bulk fields)."""
         for forbidden in ("cc", "bcc", "recipients", "bulk"):
             if args.get(forbidden) not in (None, "", []):
                 raise CustodiumError(
@@ -762,7 +1169,135 @@ class ScopedEffectAdapter:
                 f"mail body exceeds bounded size cap ({len(body_bytes)} > {size_cap} bytes)",
                 max_bytes=size_cap,
             )
+        return recipient, subject, body
 
+    def _invoke_mail_mark_read(
+        self,
+        mode: EffectMode,
+        operation: dict,
+        args: dict,
+        ctx: CallContext,
+        cfg: dict[str, Any],
+        idem: str,
+    ) -> dict[str, Any]:
+        for forbidden in ("message_ids", "bulk", "all"):
+            if args.get(forbidden) not in (None, "", [], False):
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    f"bulk mark_read field {forbidden!r} is forbidden",
+                )
+        raw_mid = args.get("message_id")
+        if not isinstance(raw_mid, str) or not raw_mid.strip() or len(raw_mid.strip()) > 128:
+            raise CustodiumError(INVALID_ARGUMENTS, "message_id must be a non-empty string (max 128 chars)")
+        message_id = raw_mid.strip()
+
+        expected_read = args.get("expected_read")
+        if expected_read is not None and type(expected_read) is not bool:
+            raise CustodiumError(INVALID_ARGUMENTS, "expected_read must be a boolean if provided")
+
+        allowlist = self._effective_recipient_allowlist(cfg)
+        raw_allowed_ids = cfg.get("allowed_message_ids")
+        allowed_message_ids: frozenset[str] | None = None
+        if raw_allowed_ids is not None:
+            if not isinstance(raw_allowed_ids, list) or not all(isinstance(x, str) and x.strip() for x in raw_allowed_ids):
+                raise CustodiumError(INVALID_REQUEST, "allowed_message_ids must be a list of non-empty strings")
+            allowed_message_ids = frozenset(x.strip() for x in raw_allowed_ids)
+
+        args_dig = digest(args)
+        with self._lock:
+            # Pre-check authorization and existence before recording intent or firing faults.
+            if allowed_message_ids is not None and message_id not in allowed_message_ids:
+                raise CustodiumError(AUTHZ_DENIED, "message_id is outside the operation's allowed message scope")
+            existing_msg = self.mail_sink.get_message(message_id)
+            if existing_msg is None:
+                raise CustodiumError(NOT_FOUND, "target message does not exist")
+            recipient = str(existing_msg["result"]["recipient"])
+            domain = recipient.rsplit("@", 1)[1]
+            if domain not in self._synthetic_domains or not allowlist or recipient not in allowlist:
+                raise CustodiumError(AUTHZ_DENIED, "target message recipient is not on the explicit synthetic allowlist")
+            owner = existing_msg.get("owner_principal")
+            if owner is not None and owner != ctx.actor.principal:
+                raise CustodiumError(AUTHZ_DENIED, "target message belongs to a different principal")
+
+            self._record_intent(operation, mode, ctx, args_dig)
+            self._maybe_fault(operation, cfg, "drop_before_apply")
+            result = self.mail_sink.mark_read(
+                effect_key=ctx.call_key,
+                actor=ctx.actor.principal,
+                message_id=message_id,
+                allowed_recipients=allowlist,
+                synthetic_domains=self._synthetic_domains,
+                allowed_message_ids=allowed_message_ids,
+                expected_read=expected_read,
+                args_digest=args_dig,
+                idempotency_mode=idem,
+            )
+            self._mark_intent_applied(ctx.call_key)
+            self._maybe_fault(operation, cfg, "lose_first_reply")
+            return result
+
+    def _invoke_mail_draft(
+        self,
+        mode: EffectMode,
+        operation: dict,
+        args: dict,
+        ctx: CallContext,
+        cfg: dict[str, Any],
+        idem: str,
+    ) -> dict[str, Any]:
+        recipient, subject, body = self._validate_mail_payload(args, cfg)
+        raw_reply = args.get("in_reply_to")
+        in_reply_to: str | None
+        if raw_reply is not None:
+            if not isinstance(raw_reply, str) or not raw_reply.strip():
+                raise CustodiumError(INVALID_ARGUMENTS, "in_reply_to must be a non-empty message_id when provided")
+            in_reply_to = raw_reply.strip()
+        else:
+            in_reply_to = None
+
+        args_dig = digest(args)
+        with self._lock:
+            if in_reply_to is not None:
+                parent = self.mail_sink.get_message(in_reply_to)
+                if parent is None:
+                    raise CustodiumError(NOT_FOUND, "in_reply_to message does not exist")
+                if parent["result"]["recipient"] != recipient:
+                    raise CustodiumError(
+                        AUTHZ_DENIED,
+                        "draft reply recipient does not match the parent message's admitted synthetic recipient",
+                    )
+
+            self._record_intent(operation, mode, ctx, args_dig)
+            self._maybe_fault(operation, cfg, "drop_before_apply")
+            result = self.mail_sink.create_draft(
+                effect_key=ctx.call_key,
+                actor=ctx.actor.principal,
+                recipient=recipient,
+                subject=subject,
+                body=body,
+                in_reply_to=in_reply_to,
+                args_digest=args_dig,
+                idempotency_mode=idem,
+            )
+            self._mark_intent_applied(ctx.call_key)
+            self._maybe_fault(operation, cfg, "lose_first_reply")
+            return result
+
+    def _invoke_mail(
+        self,
+        mode: EffectMode,
+        operation: dict,
+        args: dict,
+        ctx: CallContext,
+        cfg: dict[str, Any],
+        idem: str,
+    ) -> dict[str, Any]:
+        if mode == EffectMode.MAIL_MARK_READ:
+            return self._invoke_mail_mark_read(mode, operation, args, ctx, cfg, idem)
+        if mode == EffectMode.MAIL_DRAFT:
+            return self._invoke_mail_draft(mode, operation, args, ctx, cfg, idem)
+
+        recipient, subject, body = self._validate_mail_payload(args, cfg)
         action = "send" if mode == EffectMode.MAIL_SEND else "reply"
         in_reply_to = args.get("in_reply_to")
         if action == "reply":
@@ -775,6 +1310,17 @@ class ScopedEffectAdapter:
         args_dig = digest(args)
 
         with self._lock:
+            if action == "reply" and in_reply_to is not None:
+                parent = self.mail_sink.get_message(in_reply_to)
+                if parent is None:
+                    raise CustodiumError(NOT_FOUND, "in_reply_to message does not exist")
+                if parent["result"]["recipient"] != recipient:
+                    raise CustodiumError(
+                        AUTHZ_DENIED,
+                        "reply recipient does not match the parent message's admitted synthetic recipient",
+                    )
+
+            self._record_intent(operation, mode, ctx, args_dig)
             self._maybe_fault(operation, cfg, "drop_before_apply")
             result = self.mail_sink.submit(
                 effect_key=ctx.call_key,
@@ -787,6 +1333,7 @@ class ScopedEffectAdapter:
                 args_digest=args_dig,
                 idempotency_mode=idem,
             )
+            self._mark_intent_applied(ctx.call_key)
             self._maybe_fault(operation, cfg, "lose_first_reply")
             return result
 
@@ -806,6 +1353,42 @@ class ScopedEffectAdapter:
             "size_bytes": len(data),
         }
 
+    def verify_mail_message(self, message_id: str) -> dict[str, Any]:
+        """Verify an existing synthetic mail message and its exact read state and digests."""
+        rec = self.mail_sink.get_message(message_id)
+        if rec is None:
+            raise CustodiumError(NOT_FOUND, "mail message does not exist")
+        res = rec["result"]
+        return {
+            "message_id": res["message_id"],
+            "thread_id": res["thread_id"],
+            "recipient": res["recipient"],
+            "subject_sha256": res["subject_sha256"],
+            "body_sha256": res["body_sha256"],
+            "size_bytes": res["size_bytes"],
+            "is_read": bool(rec.get("is_read", False)),
+            "state_revision": int(rec.get("state_revision", 1)),
+            "evidence": copy.deepcopy(res.get("evidence")),
+        }
+
+    def verify_mail_draft(self, draft_id: str) -> dict[str, Any]:
+        """Verify an existing synthetic mail draft and confirm it has not been sent."""
+        rec = self.mail_sink.get_draft(draft_id)
+        if rec is None:
+            raise CustodiumError(NOT_FOUND, "mail draft does not exist")
+        res = rec["result"]
+        return {
+            "draft_id": res["draft_id"],
+            "thread_id": res["thread_id"],
+            "in_reply_to": res["in_reply_to"],
+            "recipient": res["recipient"],
+            "subject_sha256": res["subject_sha256"],
+            "body_sha256": res["body_sha256"],
+            "size_bytes": res["size_bytes"],
+            "state": res["state"],
+            "evidence": copy.deepcopy(res["evidence"]),
+        }
+
     # ---------------------------------------------------------------- Adapter protocol
 
     def invoke(self, operation: dict, args: dict, ctx: CallContext) -> Any:
@@ -813,6 +1396,7 @@ class ScopedEffectAdapter:
         # Personal credential binding check if configured on the operation.
         if cfg.get("auth"):
             caller_binding(operation, ctx.actor)
+        self._check_scope(cfg, ctx)
         idem = self._check_guarantees(operation, mode, cfg)
         if mode in (EffectMode.FILE_CREATE, EffectMode.FILE_UPDATE):
             return self._invoke_file(mode, operation, args, ctx, cfg, idem)
@@ -823,18 +1407,30 @@ class ScopedEffectAdapter:
         mode, cfg = self._resolve_mode(operation)
         if cfg.get("auth"):
             caller_binding(operation, ctx.actor)
+        self._check_scope(cfg, ctx)
         self._check_guarantees(operation, mode, cfg)
 
         args_dig = digest(args)
+        action = _MODE_ACTION[mode]
         with self._lock:
             self._reconcile_call_count += 1
+            intent = self._intents.get(ctx.call_key)
+            if intent is not None and (
+                intent["actor"] != ctx.actor.principal
+                or intent["mode"] != mode.value
+                or intent["args_digest"] != args_dig
+            ):
+                raise CustodiumError(
+                    IDEMPOTENCY_CONFLICT,
+                    "recorded intent does not match the reconciled request",
+                )
+
             if mode in (EffectMode.FILE_CREATE, EffectMode.FILE_UPDATE):
                 if not self._supports_file_reconcile:
                     raise CustodiumError(UNAVAILABLE, "file provider does not support reconciliation")
                 rec = self._file_effects.get(ctx.call_key)
                 if rec is None:
                     return (False, None)
-                action = "create" if mode == EffectMode.FILE_CREATE else "update"
                 if (
                     rec["actor"] != ctx.actor.principal
                     or rec["action"] != action
@@ -851,7 +1447,6 @@ class ScopedEffectAdapter:
             rec = self.mail_sink.get_by_effect_key(ctx.call_key)
             if rec is None:
                 return (False, None)
-            action = "send" if mode == EffectMode.MAIL_SEND else "reply"
             if (
                 rec["actor"] != ctx.actor.principal
                 or rec["action"] != action
@@ -980,5 +1575,143 @@ def mail_effect_output_schema() -> dict[str, Any]:
                     },
                 },
             },
+        },
+    }
+
+
+def mail_draft_input_schema(*, allow_reply: bool = True) -> dict[str, Any]:
+    props: dict[str, Any] = {
+        "to": {"type": "string", "minLength": 3, "maxLength": 254},
+        "subject": {"type": "string", "minLength": 1, "maxLength": DEFAULT_MAX_SUBJECT_CHARS},
+        "body": {"type": "string", "minLength": 1},
+    }
+    if allow_reply:
+        props["in_reply_to"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["to", "subject", "body"],
+        "properties": props,
+    }
+
+
+def mail_draft_output_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "effect_key",
+            "resource_kind",
+            "action",
+            "draft_id",
+            "thread_id",
+            "in_reply_to",
+            "recipient",
+            "subject_sha256",
+            "body_sha256",
+            "size_bytes",
+            "state",
+            "evidence",
+        ],
+        "properties": {
+            "effect_key": {"type": "string", "minLength": 1},
+            "resource_kind": {"const": "mail_draft"},
+            "action": {"const": "draft"},
+            "draft_id": {"type": "string", "minLength": 1},
+            "thread_id": {"type": "string", "minLength": 1},
+            "in_reply_to": {"type": ["string", "null"]},
+            "recipient": {"type": "string", "minLength": 3},
+            "subject_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "body_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "size_bytes": {"type": "integer", "minimum": 1},
+            "state": {"const": "draft"},
+            "evidence": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["draft_saved", "sent_copy", "accepted", "delivered"],
+                "properties": {
+                    "draft_saved": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["recorded", "draft_id", "sha256"],
+                        "properties": {
+                            "recorded": {"const": True},
+                            "draft_id": {"type": "string", "minLength": 1},
+                            "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                        },
+                    },
+                    "sent_copy": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["recorded", "copy_id", "sha256"],
+                        "properties": {
+                            "recorded": {"const": False},
+                            "copy_id": {"type": "null"},
+                            "sha256": {"type": "null"},
+                        },
+                    },
+                    "accepted": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["confirmed", "acceptance_id"],
+                        "properties": {
+                            "confirmed": {"const": False},
+                            "acceptance_id": {"type": "null"},
+                        },
+                    },
+                    "delivered": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["confirmed", "status"],
+                        "properties": {
+                            "confirmed": {"const": False},
+                            "status": {"const": "not_sent"},
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def mail_mark_read_input_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["message_id"],
+        "properties": {
+            "message_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "expected_read": {"type": "boolean"},
+        },
+    }
+
+
+def mail_mark_read_output_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "effect_key",
+            "resource_kind",
+            "action",
+            "message_id",
+            "thread_id",
+            "recipient",
+            "previous_read",
+            "read",
+            "state_revision",
+            "state_sha256",
+        ],
+        "properties": {
+            "effect_key": {"type": "string", "minLength": 1},
+            "resource_kind": {"const": "mail_read_state"},
+            "action": {"const": "mark_read"},
+            "message_id": {"type": "string", "minLength": 1},
+            "thread_id": {"type": "string", "minLength": 1},
+            "recipient": {"type": "string", "minLength": 3},
+            "previous_read": {"type": "boolean"},
+            "read": {"const": True},
+            "state_revision": {"type": "integer", "minimum": 1},
+            "state_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         },
     }

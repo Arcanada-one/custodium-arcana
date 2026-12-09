@@ -1,6 +1,6 @@
 """Read-only SQL adapter (DATA-01): named parameterized SELECT and bounded JOIN.
 
-Enforces fail-closed governance over SQLite read-only sources:
+Enforces fail-closed governance over SQLite and PostgreSQL read-only sources:
 - Allowlisted source identifiers, query names, column identifiers, and parameter names.
 - Strict rejection of caller-supplied SQL, DSN/path overrides, or tenant/identity overrides
   before any database connection is opened (zero DB execution).
@@ -8,8 +8,9 @@ Enforces fail-closed governance over SQLite read-only sources:
   the verified ``Actor`` in ``CallContext``.
 - Bounded row, payload byte, execution time, and join cardinality limits.
 - Deterministic pagination (``limit``/``offset`` or snapshot-bound ``cursor``), declared
-  snapshot metadata, exact result/source/query contract digests, and value-free release
-  receipt metadata.
+  snapshot metadata (file/WAL/SHM fingerprint on SQLite; ``REPEATABLE READ, READ ONLY``
+  scoped snapshot fingerprint on PostgreSQL), exact result/source/query contract digests,
+  and value-free release receipt metadata.
 """
 
 from __future__ import annotations
@@ -42,12 +43,23 @@ from .ports import Actor, CallContext
 
 CONTRACT_SCHEMA = "custodium.sql-read-result/1"
 RELEASE_RECEIPT_SCHEMA = "custodium.sql-release-receipt/1"
+SQL_READ_CONFIG_SCHEMA = "custodium.sql-read-config/1"
 DEFAULT_READ_SCOPE = "data.sql:read"
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 QUERY_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 COLUMN_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 PARAM_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+SECRET_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_NAMED_PARAM_RE = re.compile(r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)")
+_PG_PARAM_SQL_TYPES = {
+    "str": "TEXT",
+    "str_or_none": "TEXT",
+    "int": "BIGINT",
+    "int_or_none": "BIGINT",
+    "float": "DOUBLE PRECISION",
+    "bool": "BOOLEAN",
+}
 
 FORBIDDEN_SQL_ARG_KEYS = frozenset(
     {
@@ -157,17 +169,38 @@ def _validate_sql_template(sql: str, kind: Literal["select", "join"]) -> str:
 
 @dataclass(frozen=True)
 class SqlSourceSpec:
-    """Registered read-only SQLite data source."""
+    """Registered read-only SQLite or PostgreSQL data source."""
 
     source_id: str
-    db_path: Path
+    db_path: Path | None = None
     schema_version: str = "1"
     snapshot_id: str | None = None
+    engine: Literal["sqlite", "postgres"] = "sqlite"
+    dsn_secret_ref: str | None = None
 
     def __post_init__(self) -> None:
         _validate_identifier(self.source_id, SOURCE_ID_RE, "source_id")
-        if not isinstance(self.db_path, Path):
-            object.__setattr__(self, "db_path", Path(self.db_path))
+        if self.engine not in ("sqlite", "postgres"):
+            raise ValueError("engine must be 'sqlite' or 'postgres'")
+        if self.engine == "sqlite":
+            if self.db_path is None:
+                raise ValueError("sqlite source requires db_path")
+            if self.dsn_secret_ref is not None:
+                raise ValueError("sqlite source must not specify dsn_secret_ref")
+            if not isinstance(self.db_path, Path):
+                object.__setattr__(self, "db_path", Path(self.db_path))
+        else:
+            if self.db_path is not None:
+                raise ValueError("postgres source must not specify db_path")
+            if (
+                not isinstance(self.dsn_secret_ref, str)
+                or not SECRET_REF_RE.fullmatch(self.dsn_secret_ref)
+                or "://" in self.dsn_secret_ref
+                or "@" in self.dsn_secret_ref
+            ):
+                raise ValueError(
+                    "postgres source requires a secret reference name in dsn_secret_ref (never a raw DSN)"
+                )
         if not isinstance(self.schema_version, str) or not self.schema_version.strip():
             raise ValueError("schema_version must be a non-empty string")
         if self.snapshot_id is not None and (
@@ -177,13 +210,14 @@ class SqlSourceSpec:
 
     @property
     def contract_digest(self) -> str:
-        return digest(
-            {
-                "source_id": self.source_id,
-                "schema_version": self.schema_version,
-                "read_only": True,
-            }
-        )
+        payload: dict[str, Any] = {
+            "source_id": self.source_id,
+            "schema_version": self.schema_version,
+            "read_only": True,
+        }
+        if self.engine != "sqlite":
+            payload["engine"] = self.engine
+        return digest(payload)
 
 
 @dataclass(frozen=True)
@@ -318,7 +352,13 @@ def _decode_cursor(token: object, expected_query: str) -> tuple[int, str]:
     return data["o"], data["s"]
 
 
-def _coerce_param(name: str, expected_type: str, value: Any) -> Any:
+def _coerce_param(
+    name: str,
+    expected_type: str,
+    value: Any,
+    *,
+    engine: Literal["sqlite", "postgres"] = "sqlite",
+) -> Any:
     if expected_type == "str":
         if not isinstance(value, str):
             raise CustodiumError(INVALID_ARGUMENTS, f"parameter {name!r} must be a string")
@@ -342,8 +382,40 @@ def _coerce_param(name: str, expected_type: str, value: Any) -> Any:
     if expected_type == "bool":
         if type(value) is not bool:
             raise CustodiumError(INVALID_ARGUMENTS, f"parameter {name!r} must be a boolean")
-        return 1 if value else 0
+        return value if engine == "postgres" else (1 if value else 0)
     raise CustodiumError(UPSTREAM_ERROR, f"unsupported declared parameter type for {name!r}")
+
+
+def _compile_named_sql_for_postgres(sql_text: str, param_types: Mapping[str, str]) -> str:
+    """Compile allowlisted ``:param`` placeholders into typed PostgreSQL ``CAST(%(param)s AS ...)``."""
+    declared: dict[str, str] = {"__tenant_id": "str", **dict(param_types)}
+
+    def _replace(match: re.Match[str]) -> str:
+        pname = match.group(1)
+        ptype = declared.get(pname)
+        if ptype is None:
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                f"undeclared SQL parameter {pname!r} in registered query template",
+            )
+        pg_type = _PG_PARAM_SQL_TYPES.get(ptype)
+        if pg_type is None:
+            raise CustodiumError(UPSTREAM_ERROR, f"unsupported PostgreSQL type mapping for {pname!r}")
+        return f"CAST(%({pname})s AS {pg_type})"
+
+    return _NAMED_PARAM_RE.sub(_replace, sql_text)
+
+
+def _import_psycopg():
+    try:
+        import psycopg
+        from psycopg import sql
+    except ImportError:
+        raise CustodiumError(
+            UNAVAILABLE,
+            "PostgreSQL read-only SQL backend requires psycopg>=3.2 (install extra 'postgres')",
+        ) from None
+    return psycopg, sql
 
 
 def sql_result_output_schema() -> dict[str, Any]:
@@ -391,9 +463,13 @@ def sql_result_output_schema() -> dict[str, Any]:
                     "schema_version": {"type": "string"},
                     "snapshot_id": {"type": "string"},
                     "snapshot_digest": {"type": "string"},
-                    "sqlite_schema_version": {"type": "integer"},
-                    "sqlite_data_version": {"type": "integer"},
+                    "sqlite_schema_version": {"type": ["integer", "null"]},
+                    "sqlite_data_version": {"type": ["integer", "null"]},
                     "read_only": {"const": True},
+                    "engine": {"enum": ["sqlite", "postgres"]},
+                    "pg_database": {"type": "string"},
+                    "pg_isolation": {"type": "string"},
+                    "pg_server_version_num": {"type": "string"},
                 },
             },
             "contract": {
@@ -785,11 +861,15 @@ class SqlReadAdapter:
         else:
             offset = 0
 
-        # 8. Validate and coerce declared query parameters.
+        # 8. Resolve registered read-only source and coerce declared query parameters.
+        source = self._sources.get(spec.source_id)
+        if source is None:
+            raise CustodiumError(UNAVAILABLE, f"registered SQL source {spec.source_id!r} is unavailable")
+
         sql_params: dict[str, Any] = {"__tenant_id": tenant_id}
         for pname, ptype in spec.allowed_params.items():
             if pname in args:
-                sql_params[pname] = _coerce_param(pname, ptype, args[pname])
+                sql_params[pname] = _coerce_param(pname, ptype, args[pname], engine=source.engine)
             elif pname in spec.required_params:
                 raise CustodiumError(
                     INVALID_ARGUMENTS,
@@ -798,17 +878,6 @@ class SqlReadAdapter:
                 )
             else:
                 sql_params[pname] = None
-
-        # 9. Resolve registered read-only SQLite source.
-        source = self._sources.get(spec.source_id)
-        if source is None:
-            raise CustodiumError(UNAVAILABLE, f"registered SQL source {spec.source_id!r} is unavailable")
-        resolved_path = source.db_path.resolve()
-        if not resolved_path.is_file():
-            raise CustodiumError(UNAVAILABLE, f"SQL source file for {source.source_id!r} does not exist")
-
-        # 10. Open SQLite strictly read-only (mode=ro + PRAGMA query_only=ON) and enforce time/cardinality/byte bounds.
-        uri = f"file:{quote(str(resolved_path), safe='/')}?mode=ro"
 
         deadline = self._monotonic() + (max_time_ms / 1000.0)
         timed_out = False
@@ -822,120 +891,157 @@ class SqlReadAdapter:
                     max_time_ms=max_time_ms,
                 )
 
-        def _progress() -> int:
-            nonlocal timed_out
-            if self._monotonic() >= deadline:
-                timed_out = True
-                return 1
-            return 0
-
-        with self._lock:
-            self._db_executions += 1
-
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = sqlite3.connect(uri, uri=True, timeout=max(0.05, max_time_ms / 1000.0))
-            conn.execute("PRAGMA query_only = ON")
-            qo = conn.execute("PRAGMA query_only").fetchone()
-            if not qo or int(qo[0]) != 1:
-                raise CustodiumError(UNAVAILABLE, "failed to enforce SQLite read-only mode")
-            # Warm WAL-index (-shm) initialization in autocommit mode before capturing fp_before,
-            # while still keeping fp_before strictly BEFORE BEGIN so the read transaction cannot
-            # acquire an older snapshot than fp_before (C154 Residual A).
-            conn.execute("PRAGMA journal_mode").fetchone()
-
-            fp_before = self._snapshot_file_fingerprint(resolved_path)
-            _check_deadline()
-
-            conn.execute("BEGIN")
-
-            sqlite_schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            sqlite_data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
-            sqlite_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
-            sqlite_page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
-            sqlite_freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-            self._after_begin_hook(resolved_path)
-
-            snapshot_digest = digest(
-                {
-                    "source_id": source.source_id,
-                    "schema_version": source.schema_version,
-                    "sqlite_schema_version": sqlite_schema_version,
-                    "sqlite_data_version": sqlite_data_version,
-                    "sqlite_journal_mode": sqlite_journal_mode,
-                    "sqlite_page_count": sqlite_page_count,
-                    "sqlite_freelist_count": sqlite_freelist_count,
-                    "file_sha256": fp_before["main"]["sha256"],
-                    "file_size": fp_before["main"]["size"],
-                    "wal": fp_before["wal"],
-                    "shm_header": fp_before["shm_header"],
-                }
+        if source.engine == "postgres":
+            raw_cols, raw_rows, snapshot_digest, snapshot_obj = self._execute_postgres(
+                source=source,
+                spec=spec,
+                sql_params=sql_params,
+                ctx=ctx,
+                limit=limit,
+                offset=offset,
+                max_rows=max_rows,
+                max_time_ms=max_time_ms,
+                max_join_cardinality=max_join_cardinality,
+                cursor_snapshot=cursor_snapshot,
+                deadline=deadline,
+                check_deadline=_check_deadline,
             )
-            snapshot_id = source.snapshot_id or f"{source.source_id}:v{source.schema_version}:{snapshot_digest[:16]}"
+        else:
+            assert source.db_path is not None
+            resolved_path = source.db_path.resolve()
+            if not resolved_path.is_file():
+                raise CustodiumError(UNAVAILABLE, f"SQL source file for {source.source_id!r} does not exist")
 
-            if cursor_snapshot is not None and cursor_snapshot != snapshot_digest:
-                raise CustodiumError(
-                    INVALID_ARGUMENTS,
-                    "pagination cursor does not match the current source snapshot",
-                    reason="snapshot_mismatch",
+            # Open SQLite strictly read-only (mode=ro + PRAGMA query_only=ON) and enforce time/cardinality/byte bounds.
+            uri = f"file:{quote(str(resolved_path), safe='/')}?mode=ro"
+
+            def _progress() -> int:
+                nonlocal timed_out
+                if self._monotonic() >= deadline:
+                    timed_out = True
+                    return 1
+                return 0
+
+            with self._lock:
+                self._db_executions += 1
+
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=max(0.05, max_time_ms / 1000.0))
+                conn.execute("PRAGMA query_only = ON")
+                qo = conn.execute("PRAGMA query_only").fetchone()
+                if not qo or int(qo[0]) != 1:
+                    raise CustodiumError(UNAVAILABLE, "failed to enforce SQLite read-only mode")
+                # Warm WAL-index (-shm) initialization in autocommit mode before capturing fp_before,
+                # while still keeping fp_before strictly BEFORE BEGIN so the read transaction cannot
+                # acquire an older snapshot than fp_before (C154 Residual A).
+                conn.execute("PRAGMA journal_mode").fetchone()
+
+                fp_before = self._snapshot_file_fingerprint(resolved_path)
+                _check_deadline()
+
+                conn.execute("BEGIN")
+
+                sqlite_schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                sqlite_data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+                sqlite_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                sqlite_page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                sqlite_freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                self._after_begin_hook(resolved_path)
+
+                snapshot_digest = digest(
+                    {
+                        "source_id": source.source_id,
+                        "schema_version": source.schema_version,
+                        "sqlite_schema_version": sqlite_schema_version,
+                        "sqlite_data_version": sqlite_data_version,
+                        "sqlite_journal_mode": sqlite_journal_mode,
+                        "sqlite_page_count": sqlite_page_count,
+                        "sqlite_freelist_count": sqlite_freelist_count,
+                        "file_sha256": fp_before["main"]["sha256"],
+                        "file_size": fp_before["main"]["size"],
+                        "wal": fp_before["wal"],
+                        "shm_header": fp_before["shm_header"],
+                    }
+                )
+                snapshot_id = (
+                    source.snapshot_id
+                    or f"{source.source_id}:v{source.schema_version}:{snapshot_digest[:16]}"
                 )
 
-            conn.set_progress_handler(_progress, self._progress_steps)
-
-            # Enforce join cardinality limit before materializing paginated rows.
-            if max_join_cardinality is not None:
-                card_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM ({spec.sql}) LIMIT :__cardinality_cap_plus_one)"
-                card_params = {**sql_params, "__cardinality_cap_plus_one": max_join_cardinality + 1}
-                observed_count = int(conn.execute(card_sql, card_params).fetchone()[0])
-                if observed_count > max_join_cardinality:
+                if cursor_snapshot is not None and cursor_snapshot != snapshot_digest:
                     raise CustodiumError(
-                        BUDGET_EXCEEDED,
-                        f"join cardinality exceeds maximum allowed {max_join_cardinality}",
-                        limit_kind="join_cardinality",
-                        max_join_cardinality=max_join_cardinality,
-                        observed_exceeds=max_join_cardinality,
+                        INVALID_ARGUMENTS,
+                        "pagination cursor does not match the current source snapshot",
+                        reason="snapshot_mismatch",
                     )
 
-            paginated_sql = f"{spec.sql}\nLIMIT :__limit_plus_one OFFSET :__offset"
-            page_params = {
-                **sql_params,
-                "__limit_plus_one": limit + 1,
-                "__offset": offset,
-            }
-            cur = conn.execute(paginated_sql, page_params)
-            raw_cols = [desc[0] for desc in (cur.description or ())]
-            raw_rows = cur.fetchall()
-            conn.execute("COMMIT")
-            _check_deadline()
+                conn.set_progress_handler(_progress, self._progress_steps)
 
-            fp_after = self._snapshot_file_fingerprint(resolved_path)
-            _check_deadline()
-            if fp_after != fp_before:
-                raise CustodiumError(
-                    INVALID_ARGUMENTS,
-                    "source snapshot changed during query execution",
-                    reason="snapshot_mismatch",
-                )
-        except CustodiumError:
-            raise
-        except sqlite3.OperationalError as exc:
-            if timed_out or "interrupted" in str(exc).lower():
-                raise CustodiumError(
-                    BUDGET_EXCEEDED,
-                    f"query exceeded time limit of {max_time_ms} ms",
-                    limit_kind="time_ms",
-                    max_time_ms=max_time_ms,
-                ) from None
-            raise CustodiumError(UPSTREAM_ERROR, f"SQLite read error: {type(exc).__name__}") from None
-        except sqlite3.Error as exc:
-            raise CustodiumError(UPSTREAM_ERROR, f"SQLite read error: {type(exc).__name__}") from None
-        finally:
-            if conn is not None:
-                try:
-                    conn.set_progress_handler(None, 0)
-                except sqlite3.Error:
-                    pass
-                conn.close()
+                # Enforce join cardinality limit before materializing paginated rows.
+                if max_join_cardinality is not None:
+                    card_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM ({spec.sql}) LIMIT :__cardinality_cap_plus_one)"
+                    card_params = {**sql_params, "__cardinality_cap_plus_one": max_join_cardinality + 1}
+                    observed_count = int(conn.execute(card_sql, card_params).fetchone()[0])
+                    if observed_count > max_join_cardinality:
+                        raise CustodiumError(
+                            BUDGET_EXCEEDED,
+                            f"join cardinality exceeds maximum allowed {max_join_cardinality}",
+                            limit_kind="join_cardinality",
+                            max_join_cardinality=max_join_cardinality,
+                            observed_exceeds=max_join_cardinality,
+                        )
+
+                paginated_sql = f"{spec.sql}\nLIMIT :__limit_plus_one OFFSET :__offset"
+                page_params = {
+                    **sql_params,
+                    "__limit_plus_one": limit + 1,
+                    "__offset": offset,
+                }
+                cur = conn.execute(paginated_sql, page_params)
+                raw_cols = [desc[0] for desc in (cur.description or ())]
+                raw_rows = cur.fetchall()
+                conn.execute("COMMIT")
+                _check_deadline()
+
+                fp_after = self._snapshot_file_fingerprint(resolved_path)
+                _check_deadline()
+                if fp_after != fp_before:
+                    raise CustodiumError(
+                        INVALID_ARGUMENTS,
+                        "source snapshot changed during query execution",
+                        reason="snapshot_mismatch",
+                    )
+            except CustodiumError:
+                raise
+            except sqlite3.OperationalError as exc:
+                if timed_out or "interrupted" in str(exc).lower():
+                    raise CustodiumError(
+                        BUDGET_EXCEEDED,
+                        f"query exceeded time limit of {max_time_ms} ms",
+                        limit_kind="time_ms",
+                        max_time_ms=max_time_ms,
+                    ) from None
+                raise CustodiumError(UPSTREAM_ERROR, f"SQLite read error: {type(exc).__name__}") from None
+            except sqlite3.Error as exc:
+                raise CustodiumError(UPSTREAM_ERROR, f"SQLite read error: {type(exc).__name__}") from None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.set_progress_handler(None, 0)
+                    except sqlite3.Error:
+                        pass
+                    conn.close()
+
+            snapshot_obj = {
+                "source_id": source.source_id,
+                "schema_version": source.schema_version,
+                "snapshot_id": snapshot_id,
+                "snapshot_digest": snapshot_digest,
+                "sqlite_schema_version": sqlite_schema_version,
+                "sqlite_data_version": sqlite_data_version,
+                "read_only": True,
+            }
 
         # Verify returned columns strictly belong to allowlisted columns and never restricted columns.
         allowed_set = set(spec.allowed_columns)
@@ -952,7 +1058,7 @@ class SqlReadAdapter:
         has_more = len(raw_rows) > limit
         page_rows = raw_rows[:limit]
         projected_rows = [
-            {col: row[col_index[col]] for col in selected_columns}
+            {col: _normalize_cell_value(row[col_index[col]]) for col in selected_columns}
             for row in page_rows
         ]
 
@@ -990,15 +1096,7 @@ class SqlReadAdapter:
                 "next_offset": next_offset,
                 "next_cursor": next_cursor,
             },
-            "snapshot": {
-                "source_id": source.source_id,
-                "schema_version": source.schema_version,
-                "snapshot_id": snapshot_id,
-                "snapshot_digest": snapshot_digest,
-                "sqlite_schema_version": sqlite_schema_version,
-                "sqlite_data_version": sqlite_data_version,
-                "read_only": True,
-            },
+            "snapshot": snapshot_obj,
             "contract": {
                 "contract_schema": CONTRACT_SCHEMA,
                 "query_name": spec.query_name,
@@ -1033,5 +1131,288 @@ class SqlReadAdapter:
             },
         }
 
+    def _execute_postgres(
+        self,
+        *,
+        source: SqlSourceSpec,
+        spec: SqlQuerySpec,
+        sql_params: dict[str, Any],
+        ctx: CallContext,
+        limit: int,
+        offset: int,
+        max_rows: int,
+        max_time_ms: int,
+        max_join_cardinality: int | None,
+        cursor_snapshot: str | None,
+        deadline: float,
+        check_deadline: Any,
+    ) -> tuple[list[str], list[tuple[Any, ...]], str, dict[str, Any]]:
+        """Execute an allowlisted query against PostgreSQL under REPEATABLE READ, READ ONLY."""
+        assert source.dsn_secret_ref is not None
+        try:
+            dsn = ctx.secrets.resolve(source.dsn_secret_ref)
+        except Exception:
+            raise CustodiumError(
+                UNAVAILABLE,
+                f"credentials for registered PostgreSQL source {source.source_id!r} are unavailable",
+            ) from None
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise CustodiumError(
+                UNAVAILABLE,
+                f"credentials for registered PostgreSQL source {source.source_id!r} are unavailable",
+            )
+
+        compiled_sql = _compile_named_sql_for_postgres(spec.sql, spec.allowed_params)
+        psycopg, pg_sql = _import_psycopg()
+        check_deadline()
+
+        with self._lock:
+            self._db_executions += 1
+
+        connect_timeout_s = max(1, int((max_time_ms + 999) // 1000))
+        con = None
+        try:
+            con = psycopg.connect(dsn, autocommit=False, connect_timeout=connect_timeout_s)
+            check_deadline()
+            remaining_ms = max(1, int((deadline - self._monotonic()) * 1000))
+            lock_ms = min(remaining_ms, 2000)
+
+            with con.cursor() as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                cur.execute(
+                    pg_sql.SQL("SET LOCAL statement_timeout = {}").format(
+                        pg_sql.Literal(f"{remaining_ms}ms")
+                    )
+                )
+                cur.execute(
+                    pg_sql.SQL("SET LOCAL lock_timeout = {}").format(
+                        pg_sql.Literal(f"{lock_ms}ms")
+                    )
+                )
+
+                cur.execute("SHOW transaction_read_only")
+                ro_val = str(cur.fetchone()[0]).strip().lower()
+                if ro_val != "on":
+                    raise CustodiumError(UNAVAILABLE, "failed to enforce PostgreSQL READ ONLY transaction")
+
+                cur.execute("SHOW transaction_isolation")
+                iso_val = str(cur.fetchone()[0]).strip().lower()
+                if iso_val != "repeatable read":
+                    raise CustodiumError(
+                        UNAVAILABLE,
+                        "failed to enforce PostgreSQL REPEATABLE READ transaction isolation",
+                    )
+
+                cur.execute("SELECT current_database(), current_setting('server_version_num')")
+                pg_db, pg_ver_num = cur.fetchone()
+                pg_db = str(pg_db)
+                pg_ver_num = str(pg_ver_num)
+                check_deadline()
+
+                if max_join_cardinality is not None:
+                    card_sql = (
+                        f"SELECT COUNT(*) FROM ("
+                        f"SELECT 1 FROM ({compiled_sql}) AS __card_inner "
+                        f"LIMIT CAST(%(__cardinality_cap_plus_one)s AS BIGINT)"
+                        f") AS __card_outer"
+                    )
+                    card_params = {**sql_params, "__cardinality_cap_plus_one": max_join_cardinality + 1}
+                    cur.execute(card_sql, card_params)
+                    observed_count = int(cur.fetchone()[0])
+                    if observed_count > max_join_cardinality:
+                        raise CustodiumError(
+                            BUDGET_EXCEEDED,
+                            f"join cardinality exceeds maximum allowed {max_join_cardinality}",
+                            limit_kind="join_cardinality",
+                            max_join_cardinality=max_join_cardinality,
+                            observed_exceeds=max_join_cardinality,
+                        )
+                    check_deadline()
+
+                # Compute a deterministic scoped snapshot fingerprint inside the SAME
+                # REPEATABLE READ, READ ONLY transaction so snapshot_digest is bound to the
+                # exact rows returned and unaffected by unrelated DB activity on the cluster.
+                snap_cap = max_join_cardinality if max_join_cardinality is not None else max(max_rows * 10, 1000)
+                snap_sql = (
+                    "SELECT COUNT(*) AS n, "
+                    "md5(COALESCE(string_agg(row_to_json(__snap_row)::text, E'\\n' ORDER BY __snap_ord), '')) AS fp "
+                    "FROM ("
+                    f"SELECT __snap_inner.*, ROW_NUMBER() OVER () AS __snap_ord "
+                    f"FROM ({compiled_sql}) AS __snap_inner "
+                    "LIMIT CAST(%(__snap_cap)s AS BIGINT)"
+                    ") AS __snap_row"
+                )
+                cur.execute(snap_sql, {**sql_params, "__snap_cap": snap_cap})
+                snap_count, snap_md5 = cur.fetchone()
+                check_deadline()
+
+                snapshot_digest = digest(
+                    {
+                        "source_id": source.source_id,
+                        "schema_version": source.schema_version,
+                        "engine": "postgres",
+                        "pg_database": pg_db,
+                        "pg_server_version_num": pg_ver_num,
+                        "pg_isolation": "REPEATABLE READ, READ ONLY",
+                        "scoped_row_count": int(snap_count),
+                        "scoped_md5": str(snap_md5),
+                        "snap_cap": int(snap_cap),
+                    }
+                )
+                snapshot_id = (
+                    source.snapshot_id
+                    or f"{source.source_id}:v{source.schema_version}:{snapshot_digest[:16]}"
+                )
+
+                if cursor_snapshot is not None and cursor_snapshot != snapshot_digest:
+                    raise CustodiumError(
+                        INVALID_ARGUMENTS,
+                        "pagination cursor does not match the current source snapshot",
+                        reason="snapshot_mismatch",
+                    )
+
+                paginated_sql = (
+                    f"SELECT * FROM ({compiled_sql}) AS __page_inner "
+                    "LIMIT CAST(%(__limit_plus_one)s AS BIGINT) OFFSET CAST(%(__offset)s AS BIGINT)"
+                )
+                cur.execute(
+                    paginated_sql,
+                    {**sql_params, "__limit_plus_one": limit + 1, "__offset": offset},
+                )
+                raw_cols = [desc[0] for desc in (cur.description or ())]
+                raw_rows = cur.fetchall()
+                check_deadline()
+        except CustodiumError:
+            raise
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate in ("57014", "55P03") or type(exc).__name__ in ("QueryCanceled", "LockNotAvailable"):
+                raise CustodiumError(
+                    BUDGET_EXCEEDED,
+                    f"query exceeded time limit of {max_time_ms} ms",
+                    limit_kind="time_ms",
+                    max_time_ms=max_time_ms,
+                ) from None
+            if sqlstate == "42501" or type(exc).__name__ == "InsufficientPrivilege":
+                raise CustodiumError(
+                    AUTHZ_DENIED,
+                    "PostgreSQL read-only role lacks privilege for requested relation",
+                ) from None
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                f"PostgreSQL read error: {type(exc).__name__}",
+            ) from None
+        finally:
+            if con is not None:
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+        snapshot_obj = {
+            "source_id": source.source_id,
+            "schema_version": source.schema_version,
+            "snapshot_id": snapshot_id,
+            "snapshot_digest": snapshot_digest,
+            "sqlite_schema_version": None,
+            "sqlite_data_version": None,
+            "read_only": True,
+            "engine": "postgres",
+            "pg_database": pg_db,
+            "pg_isolation": "REPEATABLE READ, READ ONLY",
+            "pg_server_version_num": pg_ver_num,
+        }
+        return raw_cols, raw_rows, snapshot_digest, snapshot_obj
+
     def reconcile(self, operation: dict, args: dict, ctx: CallContext) -> tuple[bool, Any]:
         return (False, None)
+
+
+def _normalize_cell_value(value: Any) -> Any:
+    """Normalize backend-specific scalar types (e.g. PostgreSQL Decimal) into strict JSON scalars."""
+    from decimal import Decimal
+
+    if isinstance(value, Decimal):
+        return int(value) if value == int(value) else float(value)
+    return value
+
+
+_FORBIDDEN_CONFIG_SECRET_KEYS = frozenset(
+    {"dsn", "password", "database_url", "connection_string", "uri", "url", "secret"}
+)
+
+
+def load_sql_read_adapter_from_config(config_path: str | Path) -> SqlReadAdapter:
+    """Load a governed ``SqlReadAdapter`` from a non-secret JSON configuration file.
+
+    PostgreSQL sources MUST specify ``dsn_secret_ref`` (resolved via ``SecretsPort`` at
+    runtime); inline DSNs or credentials are strictly refused.
+    """
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != SQL_READ_CONFIG_SCHEMA:
+        raise ValueError(f"SQL config must be an object with schema {SQL_READ_CONFIG_SCHEMA!r}")
+
+    sources_raw = raw.get("sources")
+    queries_raw = raw.get("queries")
+    if not isinstance(sources_raw, list) or not sources_raw:
+        raise ValueError("SQL config must define a non-empty 'sources' list")
+    if not isinstance(queries_raw, list) or not queries_raw:
+        raise ValueError("SQL config must define a non-empty 'queries' list")
+
+    sources: dict[str, SqlSourceSpec] = {}
+    for entry in sources_raw:
+        if not isinstance(entry, dict):
+            raise ValueError("each SQL config source must be an object")
+        bad_keys = sorted(_FORBIDDEN_CONFIG_SECRET_KEYS & {str(k).lower() for k in entry})
+        if bad_keys:
+            raise ValueError(f"SQL config source must not contain inline secret keys: {', '.join(bad_keys)}")
+        engine = entry.get("engine", "sqlite")
+        spec = SqlSourceSpec(
+            source_id=entry["source_id"],
+            db_path=Path(entry["db_path"]) if entry.get("db_path") is not None else None,
+            schema_version=entry.get("schema_version", "1"),
+            snapshot_id=entry.get("snapshot_id"),
+            engine=engine,
+            dsn_secret_ref=entry.get("dsn_secret_ref"),
+        )
+        sources[spec.source_id] = spec
+
+    queries: dict[str, SqlQuerySpec] = {}
+    for q in queries_raw:
+        if not isinstance(q, dict):
+            raise ValueError("each SQL config query must be an object")
+        qspec = SqlQuerySpec(
+            query_name=q["query_name"],
+            source_id=q["source_id"],
+            kind=q["kind"],
+            sql=q["sql"],
+            allowed_columns=tuple(q["allowed_columns"]),
+            allowed_params=dict(q.get("allowed_params", {})),
+            required_params=tuple(q.get("required_params", ())),
+            restricted_columns=tuple(q.get("restricted_columns", ())),
+            required_scope=q.get("required_scope", DEFAULT_READ_SCOPE),
+            join_semantics=q.get("join_semantics"),
+            max_rows=q.get("max_rows", 100),
+            default_limit=q.get("default_limit", 25),
+            max_bytes=q.get("max_bytes", 65536),
+            max_time_ms=q.get("max_time_ms", 1000),
+            max_join_cardinality=q.get("max_join_cardinality"),
+            allow_column_subset=q.get("allow_column_subset", True),
+            contract_version=q.get("contract_version", "1"),
+        )
+        queries[qspec.query_name] = qspec
+
+    return SqlReadAdapter(
+        sources=sources,
+        queries=queries,
+        require_verified_auth=bool(raw.get("require_verified_auth", True)),
+        default_tenant_attr=str(raw.get("default_tenant_attr", "tenant_id")),
+        progress_steps=int(raw.get("progress_steps", 1000)),
+    )
+
+
+PgSqlReadAdapter = SqlReadAdapter

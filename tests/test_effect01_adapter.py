@@ -30,8 +30,12 @@ from custodium.adapters_effect import (
     SyntheticMailSink,
     file_effect_input_schema,
     file_effect_output_schema,
+    mail_draft_input_schema,
+    mail_draft_output_schema,
     mail_effect_input_schema,
     mail_effect_output_schema,
+    mail_mark_read_input_schema,
+    mail_mark_read_output_schema,
 )
 from custodium.auth_arcana_port import AuthArcanaAuthPort
 from custodium.catalog import Catalog
@@ -89,14 +93,20 @@ def _make_effect_card(
     file_idempotency: str = "reconcile_only",
     mail_send_idempotency: str = "target_key",
     mail_reply_idempotency: str = "reconcile_only",
+    mail_draft_idempotency: str = "reconcile_only",
+    mail_mark_read_idempotency: str = "reconcile_only",
     file_fault: str | None = None,
     mail_send_fault: str | None = None,
     mail_reply_fault: str | None = None,
+    mail_draft_fault: str | None = None,
+    mail_mark_read_fault: str | None = None,
     allowed_prefixes: list[str] | None = None,
     allowed_recipients: list[str] | None = None,
+    allowed_message_ids: list[str] | None = None,
     file_max_bytes: int = 1024,
     mail_max_bytes: int = 1024,
     required_guarantees: list[str] | None = None,
+    required_scope: str | None = None,
     personal_auth: bool = True,
 ) -> dict[str, Any]:
     auth_block = (
@@ -119,19 +129,26 @@ def _make_effect_card(
         mode: EffectMode,
         *,
         fault: str | None = None,
-        max_bytes: int = 1024,
+        max_bytes: int | None = 1024,
         prefixes: list[str] | None = None,
         recipients: list[str] | None = None,
+        message_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        c: dict[str, Any] = {"mode": mode.value, "max_bytes": max_bytes}
+        c: dict[str, Any] = {"mode": mode.value}
+        if max_bytes is not None:
+            c["max_bytes"] = max_bytes
         if fault is not None:
             c["fault"] = fault
         if prefixes is not None:
             c["allowed_prefixes"] = prefixes
         if recipients is not None:
             c["allowed_recipients"] = recipients
+        if message_ids is not None:
+            c["allowed_message_ids"] = message_ids
         if required_guarantees is not None:
             c["required_guarantees"] = list(required_guarantees)
+        if required_scope is not None:
+            c["required_scope"] = required_scope
         if auth_block is not None:
             c["auth"] = auth_block
         return c
@@ -220,6 +237,52 @@ def _make_effect_card(
                             fault=mail_reply_fault,
                             max_bytes=mail_max_bytes,
                             recipients=allowed_recipients,
+                        ),
+                    },
+                },
+            },
+            {
+                "operation_id": "mail.draft",
+                "version": "1",
+                "doc": {"title": "Draft synthetic mail", "purpose": "Create a bounded draft without sending"},
+                "exec": {
+                    "risk_class": "write_reversible",
+                    "idempotency": mail_draft_idempotency,
+                    "direct_call": True,
+                    "input_schema": mail_draft_input_schema(allow_reply=True),
+                    "output_schema": mail_draft_output_schema(),
+                    "adapter": {
+                        "kind": EFFECT_ADAPTER_KIND,
+                        "config": _cfg(
+                            EffectMode.MAIL_DRAFT,
+                            fault=mail_draft_fault,
+                            max_bytes=mail_max_bytes,
+                            recipients=allowed_recipients,
+                        ),
+                    },
+                },
+            },
+            {
+                "operation_id": "mail.mark_read",
+                "version": "1",
+                "doc": {
+                    "title": "Mark synthetic mail read",
+                    "purpose": "Explicitly mark an admitted synthetic message as read",
+                },
+                "exec": {
+                    "risk_class": "write_reversible",
+                    "idempotency": mail_mark_read_idempotency,
+                    "direct_call": True,
+                    "input_schema": mail_mark_read_input_schema(),
+                    "output_schema": mail_mark_read_output_schema(),
+                    "adapter": {
+                        "kind": EFFECT_ADAPTER_KIND,
+                        "config": _cfg(
+                            EffectMode.MAIL_MARK_READ,
+                            fault=mail_mark_read_fault,
+                            max_bytes=None,
+                            recipients=allowed_recipients,
+                            message_ids=allowed_message_ids,
                         ),
                     },
                 },
@@ -1045,3 +1108,581 @@ def test_effect01_4_distinguishes_sent_copy_accepted_and_delivered_evidence(tmp_
     assert after_delivery["evidence"]["accepted"]["confirmed"] is True
     assert after_delivery["evidence"]["delivered"]["confirmed"] is True
     assert after_delivery["evidence"]["delivered"]["status"] == "delivered"
+
+
+# ================================================================ MAIL.DRAFT & MAIL.MARK_READ
+
+
+def test_effect01_mail_draft_bounded_isolation_idempotency_and_denials(tmp_path: Path):
+    """Explicit mail.draft creates a persisted draft without sending, enforces synthetic allowlist
+    and size cap, binds optional reply threads, and rejects changed intent / wrong recipients."""
+    catalog, _auth, _policy, adapter, sink, gateway, actor = _build_env(tmp_path)
+
+    # Seed an inbound message to test reply-draft thread binding too
+    inbound = sink.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Incoming notice",
+        body="Please review",
+        message_id="inb-000001",
+        owner_principal=PRINCIPAL,
+    )
+
+    op_draft = catalog.operation(PROJECT_ID, "mail.draft")
+
+    # 1. Standalone draft succeeds without sending
+    draft_cr = _v1_request(
+        op_draft,
+        input_data={
+            "to": SYNTHETIC_RECIPIENT,
+            "subject": "Draft summary",
+            "body": "Bounded draft content",
+        },
+        idempotency_key="eff-draft-1",
+    )
+    out = gateway.execute(actor, {"capability_request": draft_cr})
+    assert out["state"] == "succeeded"
+    r = out["result"]
+    assert r["resource_kind"] == "mail_draft"
+    assert r["action"] == "draft"
+    assert r["state"] == "draft"
+    assert r["recipient"] == SYNTHETIC_RECIPIENT
+    assert r["in_reply_to"] is None
+    assert r["body_sha256"] == "sha256:" + hashlib.sha256(b"Bounded draft content").hexdigest()
+    assert r["evidence"]["draft_saved"]["recorded"] is True
+    assert r["evidence"]["sent_copy"]["recorded"] is False
+    assert r["evidence"]["accepted"]["confirmed"] is False
+    assert r["evidence"]["delivered"]["confirmed"] is False
+    assert r["evidence"]["delivered"]["status"] == "not_sent"
+    # Draft is NOT a sent message
+    assert sink.send_count == 0
+    assert sink.draft_count == 1
+    assert sink.get_draft(r["draft_id"]) is not None
+    verified = adapter.verify_mail_draft(r["draft_id"])
+    assert verified["draft_id"] == r["draft_id"]
+    assert verified["state"] == "draft"
+
+    # Durable pre-dispatch intent persisted in adapter state
+    recorded_intent = adapter.get_recorded_intent(r["effect_key"])
+    assert recorded_intent is not None
+    assert recorded_intent["mode"] == "mail.draft"
+    assert recorded_intent["actor"] == PRINCIPAL
+    assert recorded_intent["status"] == "applied"
+    assert recorded_intent["binding_epoch"] == 1
+    assert isinstance(recorded_intent["binding_digest"], str) and len(recorded_intent["binding_digest"]) == 64
+
+    # 2. Reply-draft inherits parent thread_id without sending
+    out_reply_draft = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                op_draft,
+                input_data={
+                    "to": SYNTHETIC_RECIPIENT,
+                    "subject": "Re: Incoming notice",
+                    "body": "Draft reply text",
+                    "in_reply_to": inbound["result"]["message_id"],
+                },
+                idempotency_key="eff-draft-2",
+            )
+        },
+    )
+    assert out_reply_draft["state"] == "succeeded"
+    assert out_reply_draft["result"]["thread_id"] == inbound["result"]["thread_id"]
+    assert out_reply_draft["result"]["in_reply_to"] == "inb-000001"
+    assert sink.send_count == 0
+    assert sink.draft_count == 2
+
+    # 3. Exact idempotent replay returns same draft without creating another
+    replay = gateway.execute(actor, {"capability_request": draft_cr})
+    assert replay["replayed"] is True
+    assert replay["result"] == r
+    assert sink.draft_count == 2
+
+    # 4. Changed intent on same idempotency_key -> IDEMPOTENCY_CONFLICT
+    err_conflict = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {
+                "capability_request": _v1_request(
+                    op_draft,
+                    input_data={
+                        "to": SYNTHETIC_RECIPIENT,
+                        "subject": "Draft summary",
+                        "body": "Mutated draft content",
+                    },
+                    idempotency_key="eff-draft-1",
+                )
+            },
+        )
+    )
+    assert err_conflict.code == IDEMPOTENCY_CONFLICT
+    assert sink.draft_count == 2
+
+    # 5. Wrong recipient, non-synthetic domain, bulk syntax, and oversize body denied with zero new drafts
+    calls_before = adapter.target_call_count
+    for bad_input, expected_codes in (
+        ({"to": OTHER_SYNTHETIC, "subject": "S", "body": "B"}, (AUTHZ_DENIED,)),
+        ({"to": "real@gmail.com", "subject": "S", "body": "B"}, (AUTHZ_DENIED,)),
+        ({"to": f"{SYNTHETIC_RECIPIENT},{OTHER_SYNTHETIC}", "subject": "S", "body": "B"}, (INVALID_ARGUMENTS, AUTHZ_DENIED)),
+        ({"to": SYNTHETIC_RECIPIENT, "subject": "S", "body": "x" * 2048}, (INVALID_ARGUMENTS,)),
+    ):
+        err = _code_of(
+            lambda inp=bad_input: gateway.execute(
+                actor,
+                {"capability_request": _v1_request(op_draft, input_data=inp)},
+            )
+        )
+        assert err.code in expected_codes
+    assert adapter.target_call_count == calls_before
+
+
+def test_effect01_mail_mark_read_explicit_mutation_and_wrong_resource_denials(tmp_path: Path):
+    """Explicit mail.mark_read transitions unread -> read with exact identity/digest, enforces
+    expected_read optimistic concurrency, and denies wrong-recipient / cross-principal / out-of-scope."""
+    catalog, _auth, _policy, adapter, sink, gateway, actor = _build_env(tmp_path)
+
+    # Seed allowed unread message and two unauthorized messages (wrong recipient + wrong principal)
+    sink.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Allowed unread",
+        body="Hello Alice",
+        message_id="inb-allowed-1",
+        is_read=False,
+        owner_principal=PRINCIPAL,
+    )
+    sink.seed_message(
+        recipient=OTHER_SYNTHETIC,
+        subject="Other inbox",
+        body="Not allowed recipient",
+        message_id="inb-other-recipient",
+        is_read=False,
+    )
+    sink.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Other principal",
+        body="Belongs to Bob",
+        message_id="inb-other-principal",
+        is_read=False,
+        owner_principal=f"{NAMESPACE}/bob",
+    )
+
+    op_mark = catalog.operation(PROJECT_ID, "mail.mark_read")
+
+    # 1. Wrong-resource denials BEFORE any mutation -> target_call_count == 0
+    for forbidden_id in ("inb-other-recipient", "inb-other-principal"):
+        err = _code_of(
+            lambda mid=forbidden_id: gateway.execute(
+                actor,
+                {
+                    "capability_request": _v1_request(
+                        op_mark,
+                        input_data={"message_id": mid, "expected_read": False},
+                    )
+                },
+            )
+        )
+        assert err.code == AUTHZ_DENIED
+        assert sink.get_message(forbidden_id)["is_read"] is False
+    assert adapter.target_call_count == 0
+
+    # 2. Missing message_id -> NOT_FOUND with zero target calls
+    err_nf = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {"capability_request": _v1_request(op_mark, input_data={"message_id": "inb-does-not-exist"})},
+        )
+    )
+    assert err_nf.code == NOT_FOUND
+    assert adapter.target_call_count == 0
+
+    # 3. Authorized explicit mark_read transitions unread -> read
+    mark_cr = _v1_request(
+        op_mark,
+        input_data={"message_id": "inb-allowed-1", "expected_read": False},
+        idempotency_key="eff-mark-1",
+    )
+    out = gateway.execute(actor, {"capability_request": mark_cr})
+    assert out["state"] == "succeeded"
+    r = out["result"]
+    assert r["resource_kind"] == "mail_read_state"
+    assert r["action"] == "mark_read"
+    assert r["message_id"] == "inb-allowed-1"
+    assert r["recipient"] == SYNTHETIC_RECIPIENT
+    assert r["previous_read"] is False
+    assert r["read"] is True
+    assert r["state_revision"] == 2
+    assert r["state_sha256"].startswith("sha256:")
+    assert adapter.mail_mark_read_count == 1
+    assert adapter.verify_mail_message("inb-allowed-1")["is_read"] is True
+    assert adapter.verify_mail_message("inb-allowed-1")["state_revision"] == 2
+
+    # 4. Stale expected_read=False on an already-read message -> STALE_CONTRACT, 0 extra mutations
+    err_stale = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {
+                "capability_request": _v1_request(
+                    op_mark,
+                    input_data={"message_id": "inb-allowed-1", "expected_read": False},
+                    idempotency_key="eff-mark-stale",
+                )
+            },
+        )
+    )
+    assert err_stale.code == STALE_CONTRACT
+    assert adapter.mail_mark_read_count == 1
+
+    # 5. Changed intent on same idempotency_key -> IDEMPOTENCY_CONFLICT
+    err_conflict = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {
+                "capability_request": _v1_request(
+                    op_mark,
+                    input_data={"message_id": "inb-allowed-1", "expected_read": True},
+                    idempotency_key="eff-mark-1",
+                )
+            },
+        )
+    )
+    assert err_conflict.code == IDEMPOTENCY_CONFLICT
+    assert adapter.mail_mark_read_count == 1
+
+
+def test_effect01_mail_draft_and_mark_read_restart_recovery_and_scope_denial(tmp_path: Path):
+    """Lost-response recovery for mail.draft and mail.mark_read survives FULL adapter restart
+    (reloading mail_state & intents solely from state_path with no shared in-memory mail_sink),
+    and missing required_scope denies before any target mutation."""
+    # 1. Full restart recovery for mail.draft & mail.mark_read (reconcile_only + lose_first_reply)
+    catalog, _auth, _policy, adapter, _sink, gateway, actor = _build_env(
+        tmp_path / "restart",
+        card_kwargs={
+            "mail_draft_idempotency": "reconcile_only",
+            "mail_draft_fault": "lose_first_reply",
+            "mail_mark_read_idempotency": "reconcile_only",
+            "mail_mark_read_fault": "lose_first_reply",
+        },
+        adapter_kwargs={"mail_sink": None},
+    )
+    # Seed an unread message and save state so restart sees it
+    adapter.mail_sink.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Restart test",
+        body="Survives restart",
+        message_id="inb-restart-1",
+        is_read=False,
+        owner_principal=PRINCIPAL,
+    )
+    adapter._save_state()
+
+    op_draft = catalog.operation(PROJECT_ID, "mail.draft")
+    e_draft = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {
+                "capability_request": _v1_request(
+                    op_draft,
+                    input_data={"to": SYNTHETIC_RECIPIENT, "subject": "Restart draft", "body": "Persisted"},
+                    idempotency_key="eff-restart-draft",
+                )
+            },
+        )
+    )
+    assert e_draft.code == OUTCOME_UNKNOWN
+    assert adapter.mail_draft_count == 1
+
+    op_mark = catalog.operation(PROJECT_ID, "mail.mark_read")
+    e_mark = _code_of(
+        lambda: gateway.execute(
+            actor,
+            {
+                "capability_request": _v1_request(
+                    op_mark,
+                    input_data={"message_id": "inb-restart-1", "expected_read": False},
+                    idempotency_key="eff-restart-mark",
+                )
+            },
+        )
+    )
+    assert e_mark.code == OUTCOME_UNKNOWN
+    assert adapter.mail_mark_read_count == 1
+
+    # Construct a completely fresh ScopedEffectAdapter with ONLY state_path (no shared mail_sink!)
+    restarted = ScopedEffectAdapter(
+        file_root=tmp_path / "restart" / "confined_files",
+        state_path=tmp_path / "restart" / "effect_state.json",
+        max_file_bytes=1024,
+        allowed_file_prefixes=("notes/", "reports/"),
+        allowed_recipients=(SYNTHETIC_RECIPIENT,),
+    )
+    gateway.adapters[EFFECT_ADAPTER_KIND] = restarted
+
+    res_draft = gateway.execute(actor, {"mode": "resume", "invocation_id": e_draft.details["invocation_id"]})
+    assert res_draft["state"] == "succeeded"
+    assert res_draft["evidence"][0]["reconciled"] is True
+    assert res_draft["result"]["action"] == "draft"
+    assert restarted.mail_draft_count == 0
+    assert restarted.verify_mail_draft(res_draft["result"]["draft_id"])["state"] == "draft"
+
+    res_mark = gateway.execute(actor, {"mode": "resume", "invocation_id": e_mark.details["invocation_id"]})
+    assert res_mark["state"] == "succeeded"
+    assert res_mark["evidence"][0]["reconciled"] is True
+    assert res_mark["result"]["action"] == "mark_read"
+    assert res_mark["result"]["read"] is True
+    assert restarted.mail_mark_read_count == 0
+    assert restarted.verify_mail_message("inb-restart-1")["is_read"] is True
+
+    # 2. Missing required_scope fails closed with AUTHZ_DENIED and target_call_count == 0
+    catalog2, _auth2, _pol2, adapter2, _sink2, gateway2, actor2 = _build_env(
+        tmp_path / "scope",
+        card_kwargs={"required_scope": "effect.mail:write"},
+    )
+    op_draft2 = catalog2.operation(PROJECT_ID, "mail.draft")
+    err_scope = _code_of(
+        lambda: gateway2.execute(
+            actor2,
+            {
+                "capability_request": _v1_request(
+                    op_draft2,
+                    input_data={"to": SYNTHETIC_RECIPIENT, "subject": "Blocked", "body": "No scope"},
+                    idempotency_key="eff-scope-deny",
+                )
+            },
+        )
+    )
+    assert err_scope.code == AUTHZ_DENIED
+    assert adapter2.target_call_count == 0
+
+
+def test_effect01_all_six_modes_pre_dispatch_intent_and_target_key_restart_and_drop(tmp_path: Path):
+    """Verify all 6 EFFECT-01 modes persist pre-dispatch intent in both Gateway ledger and adapter
+    durable state_path; allowed_message_ids denies out-of-scope mark_read with 0 target calls;
+    drop_before_apply on mark_read/draft preserves OUTCOME_UNKNOWN; target_key mail.send recovers
+    across full adapter restart without re-faulting or duplicating."""
+    # 1. All 6 modes pre-dispatch intent + binding + effect_key
+    catalog, _auth, _policy, adapter, sink, gateway, actor = _build_env(tmp_path / "six")
+    sink.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Seeded inbox",
+        body="Unread item",
+        message_id="inb-six-1",
+        is_read=False,
+        owner_principal=PRINCIPAL,
+    )
+    seen_before: list[dict[str, Any]] = []
+
+    class ObservingAdapter:
+        def invoke(self, op: dict, args: dict, ctx: CallContext):
+            inv = catalog.ledger_get(ctx.invocation_id)
+            assert inv is not None
+            seen_before.append(
+                {
+                    "operation_id": op["operation_id"],
+                    "ledger_state": inv["state"],
+                    "step_state": inv["steps"][0]["state"],
+                    "step_call_key": inv["steps"][0]["call_key"],
+                    "ctx_call_key": ctx.call_key,
+                    "step_binding": inv["steps"][0]["_binding"],
+                    "target_calls_before": adapter.target_call_count,
+                }
+            )
+            return adapter.invoke(op, args, ctx)
+
+        def reconcile(self, op: dict, args: dict, ctx: CallContext):
+            return adapter.reconcile(op, args, ctx)
+
+    gateway.adapters[EFFECT_ADAPTER_KIND] = ObservingAdapter()
+
+    r_create = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "files.create"),
+                input_data={"path": "notes/all6.txt", "content": "v1"},
+                idempotency_key="six-1",
+            )
+        },
+    )
+    r_update = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "files.update"),
+                input_data={"path": "notes/all6.txt", "content": "v2", "expected_revision": 1},
+                idempotency_key="six-2",
+            )
+        },
+    )
+    r_mark = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "mail.mark_read"),
+                input_data={"message_id": "inb-six-1", "expected_read": False},
+                idempotency_key="six-3",
+            )
+        },
+    )
+    r_draft = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "mail.draft"),
+                input_data={"to": SYNTHETIC_RECIPIENT, "subject": "Draft 6", "body": "Draft body"},
+                idempotency_key="six-4",
+            )
+        },
+    )
+    r_send = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "mail.send"),
+                input_data={"to": SYNTHETIC_RECIPIENT, "subject": "Send 6", "body": "Send body"},
+                idempotency_key="six-5",
+            )
+        },
+    )
+    r_reply = gateway.execute(
+        actor,
+        {
+            "capability_request": _v1_request(
+                catalog.operation(PROJECT_ID, "mail.reply"),
+                input_data={
+                    "to": SYNTHETIC_RECIPIENT,
+                    "subject": "Re: Send 6",
+                    "body": "Reply body",
+                    "in_reply_to": r_send["result"]["message_id"],
+                },
+                idempotency_key="six-6",
+            )
+        },
+    )
+
+    assert [s["operation_id"] for s in seen_before] == [
+        "files.create",
+        "files.update",
+        "mail.mark_read",
+        "mail.draft",
+        "mail.send",
+        "mail.reply",
+    ]
+    for idx, (snap, out) in enumerate(zip(seen_before, [r_create, r_update, r_mark, r_draft, r_send, r_reply])):
+        assert out["state"] == "succeeded"
+        assert snap["ledger_state"] == "running"
+        assert snap["step_state"] == "dispatched"
+        assert snap["step_call_key"] == snap["ctx_call_key"]
+        assert len(snap["step_binding"]) == 64
+        assert snap["target_calls_before"] == idx
+        rec_intent = adapter.get_recorded_intent(snap["ctx_call_key"])
+        assert rec_intent is not None and rec_intent["status"] == "applied"
+
+    # 2. allowed_message_ids scope refusal + drop_before_apply on draft/mark_read
+    catalog_d, _ad, _pd, adapter_d, sink_d, gateway_d, actor_d = _build_env(
+        tmp_path / "drop",
+        card_kwargs={
+            "allowed_message_ids": ["inb-allowed-only"],
+            "mail_draft_idempotency": "reconcile_only",
+            "mail_draft_fault": "drop_before_apply",
+            "mail_mark_read_idempotency": "reconcile_only",
+            "mail_mark_read_fault": "drop_before_apply",
+        },
+    )
+    sink_d.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Allowed",
+        body="Body",
+        message_id="inb-allowed-only",
+        is_read=False,
+    )
+    sink_d.seed_message(
+        recipient=SYNTHETIC_RECIPIENT,
+        subject="Out of scope ID",
+        body="Body",
+        message_id="inb-out-of-scope",
+        is_read=False,
+    )
+    op_mark_d = catalog_d.operation(PROJECT_ID, "mail.mark_read")
+    err_id = _code_of(
+        lambda: gateway_d.execute(
+            actor_d,
+            {"capability_request": _v1_request(op_mark_d, input_data={"message_id": "inb-out-of-scope"})},
+        )
+    )
+    assert err_id.code == AUTHZ_DENIED
+    assert adapter_d.target_call_count == 0
+
+    e_drop_mark = _code_of(
+        lambda: gateway_d.execute(
+            actor_d,
+            {
+                "capability_request": _v1_request(
+                    op_mark_d,
+                    input_data={"message_id": "inb-allowed-only"},
+                    idempotency_key="drop-mark-1",
+                )
+            },
+        )
+    )
+    assert e_drop_mark.code == OUTCOME_UNKNOWN
+    e_drop_mark_res = _code_of(
+        lambda: gateway_d.execute(actor_d, {"mode": "resume", "invocation_id": e_drop_mark.details["invocation_id"]})
+    )
+    assert e_drop_mark_res.code == OUTCOME_UNKNOWN
+    assert adapter_d.target_call_count == 0
+    assert sink_d.get_message("inb-allowed-only")["is_read"] is False
+
+    op_draft_d = catalog_d.operation(PROJECT_ID, "mail.draft")
+    e_drop_draft = _code_of(
+        lambda: gateway_d.execute(
+            actor_d,
+            {
+                "capability_request": _v1_request(
+                    op_draft_d,
+                    input_data={"to": SYNTHETIC_RECIPIENT, "subject": "Drop draft", "body": "Never saved"},
+                    idempotency_key="drop-draft-1",
+                )
+            },
+        )
+    )
+    assert e_drop_draft.code == OUTCOME_UNKNOWN
+    e_drop_draft_res = _code_of(
+        lambda: gateway_d.execute(actor_d, {"mode": "resume", "invocation_id": e_drop_draft.details["invocation_id"]})
+    )
+    assert e_drop_draft_res.code == OUTCOME_UNKNOWN
+    assert adapter_d.target_call_count == 0
+
+    # 3. target_key mail.send recovers across full restart (persisted faulted_ops + mail_state)
+    catalog_r, _ar, _pr, adapter_r, _sr, gateway_r, actor_r = _build_env(
+        tmp_path / "tkrestart",
+        card_kwargs={"mail_send_idempotency": "target_key", "mail_send_fault": "lose_first_reply"},
+        adapter_kwargs={"mail_sink": None},
+    )
+    op_send_r = catalog_r.operation(PROJECT_ID, "mail.send")
+    e_send_r = _code_of(
+        lambda: gateway_r.execute(
+            actor_r,
+            {
+                "capability_request": _v1_request(
+                    op_send_r,
+                    input_data={"to": SYNTHETIC_RECIPIENT, "subject": "TK restart", "body": "Once"},
+                    idempotency_key="tk-restart-send",
+                )
+            },
+        )
+    )
+    assert e_send_r.code == OUTCOME_UNKNOWN
+    assert adapter_r.mail_send_count == 1
+
+    restarted_r = ScopedEffectAdapter(
+        file_root=tmp_path / "tkrestart" / "confined_files",
+        state_path=tmp_path / "tkrestart" / "effect_state.json",
+        max_file_bytes=1024,
+        allowed_file_prefixes=("notes/", "reports/"),
+        allowed_recipients=(SYNTHETIC_RECIPIENT,),
+    )
+    gateway_r.adapters[EFFECT_ADAPTER_KIND] = restarted_r
+    res_tk = gateway_r.execute(actor_r, {"mode": "resume", "invocation_id": e_send_r.details["invocation_id"]})
+    assert res_tk["state"] == "succeeded"
+    assert restarted_r.mail_send_count == 0
+    assert restarted_r.mail_sink.message_count() == 1

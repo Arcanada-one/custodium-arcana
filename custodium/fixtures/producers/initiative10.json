@@ -1,0 +1,210 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcana",
+  "project_id": "initiative10",
+  "title": "Initiative 10",
+  "purpose": "Public Problem Atlas editorial topics",
+  "owner_route": "initiative10:I10-SWE",
+  "operations": [
+    {
+      "operation_id": "i10.atlas.get_node",
+      "version": "1",
+      "doc": {
+        "title": "Get Problem Atlas node",
+        "purpose": "Read one Problem Atlas topic (title, description, sources, children) in one locale",
+        "description": "Returns one node of the public Initiative 10 Problem Atlas in one locale. Read-only, public editorial data, no personal data, no upstream credentials. At most 10 children and 5 sources; the serialized result is at most 8192 UTF-8 bytes or the call fails with result_too_large.",
+        "tags": [
+          "initiative10",
+          "atlas",
+          "read",
+          "public"
+        ],
+        "use_cases": [
+          "read one Problem Atlas topic in en, ru, or zh"
+        ],
+        "owner_route": "initiative10:I10-SWE",
+        "status": "candidate",
+        "published_at": "2026-12-09T00:00:00Z",
+        "operation_epoch": 1,
+        "project_epoch": 1
+      },
+      "exec": {
+        "service_id": "initiative10-site-static",
+        "semantic_revision": "2",
+        "response_policy_revision": "2",
+        "required_capabilities": [
+          "i10.atlas.read"
+        ],
+        "environment": "production",
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "public",
+        "network_class": "provider_egress",
+        "target_binding_id": "initiative10-org-static-seed",
+        "adapter_digest": "sha256:33b7d620ed0d7248e3386568d17815c2c8ef2201cb935064944da12c8c7e9444",
+        "schema_digest": "sha256:e72d77ac76b323e20cc35cf49da48e2b09c0ef61401d78933dce04087c689c10",
+        "descriptor_contract_digest": "sha256:29726c1a8ccac9c955c0f259d748f75d02faa6c8d0df553353c8bac7bd3258b5",
+        "direct_call": true,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "node_id"
+          ],
+          "properties": {
+            "node_id": {
+              "type": "string",
+              "maxLength": 32,
+              "pattern": "^d[0-9]{2}(-[a-z0-9]{2,3}){0,4}$"
+            },
+            "locale": {
+              "type": "string",
+              "enum": [
+                "en",
+                "ru",
+                "zh"
+              ],
+              "default": "en"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "parent_id",
+            "depth",
+            "domain_id",
+            "locale",
+            "title",
+            "description",
+            "sources",
+            "child_ids",
+            "evidence_status"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "maxLength": 32
+            },
+            "parent_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            },
+            "domain_id": {
+              "type": "string",
+              "maxLength": 3
+            },
+            "locale": {
+              "type": "string",
+              "enum": [
+                "en",
+                "ru",
+                "zh"
+              ]
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 1200
+            },
+            "sources": {
+              "type": "array",
+              "maxItems": 5,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "publisher",
+                  "url"
+                ],
+                "properties": {
+                  "publisher": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "url": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "pattern": "^https?://"
+                  }
+                }
+              }
+            },
+            "child_ids": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "string",
+                "maxLength": 32
+              }
+            },
+            "evidence_status": {
+              "type": "string",
+              "maxLength": 32
+            }
+          }
+        },
+        "error_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_input",
+                "not_found",
+                "upstream_unavailable",
+                "upstream_malformed",
+                "result_too_large",
+                "denied"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "errors": [
+          "invalid_input",
+          "not_found",
+          "upstream_unavailable",
+          "upstream_malformed",
+          "result_too_large",
+          "denied"
+        ],
+        "adapter": {
+          "kind": "http_projected",
+          "config": {
+            "base_url": "https://initiative10.org",
+            "path": "/content/atlas-seed.json",
+            "timeout_s": 15,
+            "max_retries": 0,
+            "max_upstream_bytes": 8388608,
+            "max_output_bytes": 8192,
+            "projection": {
+              "kind": "i10_atlas_node"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

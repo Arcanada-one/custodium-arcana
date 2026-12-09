@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .adapters import FixtureAdapter, HttpReadAdapter
+from .adapters_http_projected import HTTP_PROJECTED_ADAPTER_KIND, HttpProjectedReadAdapter
 from .bootstrap import fixtures_dir, load_tree
 from .catalog import INT64_MAX, OBSERVATION_PAGE_MAX, Catalog
 from .errors import CustodiumError
@@ -19,9 +20,21 @@ def _gateway(args) -> Gateway:
     catalog = Catalog(args.catalog)
     policy = FilePolicy.load(args.policy)
     secrets = EnvSecrets(json.loads(Path(args.secrets_map).read_text()) if args.secrets_map else {})
-    adapters = {"http": HttpReadAdapter()}
+    adapters: dict[str, object] = {
+        "http": HttpReadAdapter(),
+        HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter(),
+    }
     if args.fixtures:
         adapters["fixture"] = FixtureAdapter.from_dir(fixtures_dir() / "datasets")
+    if getattr(args, "sql_config", None):
+        from .adapters_sql import load_sql_read_adapter_from_config
+
+        adapters["sql_read"] = load_sql_read_adapter_from_config(args.sql_config)
+    if getattr(args, "effect_config", None):
+        from .adapters_effect import EFFECT_ADAPTER_KIND, ScopedEffectAdapter
+
+        eff_cfg = json.loads(Path(args.effect_config).read_text(encoding="utf-8"))
+        adapters[EFFECT_ADAPTER_KIND] = ScopedEffectAdapter(**eff_cfg)
     return Gateway(catalog, policy, secrets, adapters)
 
 
@@ -74,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
     srv.add_argument("--policy", required=True, help="FilePolicy JSON (default deny)")
     srv.add_argument("--tokens", required=True, help="token digest file for TokenFileAuth")
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
+    srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")
+    srv.add_argument("--effect-config", help="optional JSON config binding scoped_effect adapter")
     srv.add_argument("--fixtures", action="store_true", help="bind the synthetic fixture adapter")
     srv.add_argument("--host", default="127.0.0.1")
     srv.add_argument("--port", type=int, default=8790)
