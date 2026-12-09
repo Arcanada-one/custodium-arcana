@@ -1463,3 +1463,175 @@ def test_cubrim_c224_output_over_4096_bytes_fails_closed(xproj_upstream):
 def test_cubrim_c224_unsafe_configs_fail_closed(bad_cfg):
     with pytest.raises(CustodiumError):
         check_http_projected_config(bad_cfg, "test-cubrim-config")
+
+
+def test_cubrim_c227_named_capability_enforcement_and_revocation(tmp_path, xproj_upstream):
+    """Cubrim C227: OperationDescriptor.required_capabilities ('cubrim.benchmark.read') is enforced
+    fail-closed at admission, dispatch, and release before any upstream provider call."""
+    from custodium.auth_arcana_port import AuthArcanaAuthPort
+
+    upstream_url, upstream_state = xproj_upstream
+    cat = Catalog(tmp_path / "cubrim_c227.db")
+    cat.register_project(_card_for_base("cubrim.json", upstream_url))
+    op = cat.operation("cubrim", "cubrim.benchmark.get_overall")
+    assert op is not None
+    assert op["exec"]["required_capabilities"] == ["cubrim.benchmark.read"]
+
+    # Part 1: FilePolicy named-capability enforcement (grant, missing, revoked)
+    actors_cfg = {
+        "arcana/granted": {
+            "projects": {"cubrim": ["read"]},
+            "programs": [],
+            "capabilities": ["cubrim.benchmark.read"],
+        },
+        "arcana/missing-cap": {
+            "projects": {"cubrim": ["read"]},
+            "programs": [],
+            "capabilities": ["other.capability.read"],
+        },
+        "arcana/no-caps-field": {
+            "projects": {"cubrim": ["read"]},
+            "programs": [],
+        },
+    }
+    policy = FilePolicy(actors_cfg, enforce_capabilities=True)
+    gw = Gateway(cat, policy, MemorySecrets({}), {HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter()})
+
+    granted = Actor("granted", "arcana")
+    missing_cap = Actor("missing-cap", "arcana")
+    no_caps_field = Actor("no-caps-field", "arcana")
+
+    # (a) Actor with project read + cubrim.benchmark.read succeeds
+    before_calls = len(upstream_state["requests"])
+    res = gw.execute(granted, _direct_request(op, {}, request_id="req-c227-ok"))
+    assert res["state"] == "succeeded"
+    assert "cubrim" in res["result"]["aggregate_overall"]
+    assert len(upstream_state["requests"]) == before_calls + 1
+    inv_id = res["invocation_id"]
+
+    # (b) Actor with project/read grant but missing cubrim.benchmark.read fails closed with AUTHZ_DENIED & 0 provider calls
+    for idx, denied_actor in enumerate((missing_cap, no_caps_field)):
+        calls_before = len(upstream_state["requests"])
+        with pytest.raises(CustodiumError) as ei:
+            gw.execute(denied_actor, _direct_request(op, {}, request_id=f"req-c227-deny-{idx}"))
+        assert ei.value.code == AUTHZ_DENIED
+        assert ei.value.details.get("required_capabilities") == ["cubrim.benchmark.read"]
+        assert len(upstream_state["requests"]) == calls_before
+
+    # (c) Revoking cubrim.benchmark.read from previously granted actor denies new execute (0 provider calls)
+    #     AND denies status/release of the prior invocation
+    actors_cfg["arcana/granted"]["capabilities"] = []
+    calls_before = len(upstream_state["requests"])
+    with pytest.raises(CustodiumError) as ei_rev:
+        gw.execute(granted, _direct_request(op, {}, request_id="req-c227-revoked"))
+    assert ei_rev.value.code == AUTHZ_DENIED
+    assert ei_rev.value.details.get("required_capabilities") == ["cubrim.benchmark.read"]
+    assert len(upstream_state["requests"]) == calls_before
+
+    with pytest.raises(CustodiumError) as ei_rel:
+        gw.execute(granted, {"mode": "status", "invocation_id": inv_id})
+    assert ei_rel.value.code == AUTHZ_DENIED
+    assert len(upstream_state["requests"]) == calls_before
+
+    # Part 2: AuthArcanaAuthPort + AuthBackedPolicy scopes/attributes capability enforcement & live revocation
+    auth = AuthArcanaAuthPort()
+    auth.register_binding("tok-cubrim-ok", actor_id="svc-ok", namespace="arcana", scopes=["cubrim.benchmark.read"])
+    auth.register_binding("tok-cubrim-missing", actor_id="svc-missing", namespace="arcana", scopes=["other.read"])
+    base_policy = FilePolicy(
+        {
+            "arcana/svc-ok": {"projects": {"cubrim": ["read"]}, "programs": []},
+            "arcana/svc-missing": {"projects": {"cubrim": ["read"]}, "programs": []},
+        }
+    )
+    gw_auth = Gateway(
+        cat,
+        auth.wrap_policy(base_policy),
+        MemorySecrets({}),
+        {HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter()},
+    )
+    ok_actor = auth.authenticate("tok-cubrim-ok")
+    missing_actor = auth.authenticate("tok-cubrim-missing")
+    assert ok_actor is not None and missing_actor is not None
+
+    calls_before = len(upstream_state["requests"])
+    res_auth = gw_auth.execute(ok_actor, _direct_request(op, {}, request_id="req-c227-auth-ok"))
+    assert res_auth["state"] == "succeeded"
+    assert len(upstream_state["requests"]) == calls_before + 1
+
+    calls_before = len(upstream_state["requests"])
+    with pytest.raises(CustodiumError) as ei_auth_miss:
+        gw_auth.execute(missing_actor, _direct_request(op, {}, request_id="req-c227-auth-miss"))
+    assert ei_auth_miss.value.code == AUTHZ_DENIED
+    assert len(upstream_state["requests"]) == calls_before
+
+    # Revoke cubrim.benchmark.read via binding update:
+    # - stale epoch-1 ok_actor fails closed with NOT_FOUND (zero disclosure) and 0 provider calls
+    # - re-authenticated downgraded actor (still has cubrim/read, missing cubrim.benchmark.read) fails closed with AUTHZ_DENIED and 0 provider calls
+    auth.update_binding("arcana/svc-ok", bearer="tok-cubrim-ok-v2", scopes=["other.read"])
+    reauth_actor = auth.authenticate("tok-cubrim-ok-v2")
+    assert reauth_actor is not None
+    calls_before = len(upstream_state["requests"])
+    with pytest.raises(CustodiumError) as ei_auth_stale:
+        gw_auth.execute(ok_actor, _direct_request(op, {}, request_id="req-c227-auth-stale"))
+    assert ei_auth_stale.value.code == NOT_FOUND
+    with pytest.raises(CustodiumError) as ei_auth_rev:
+        gw_auth.execute(reauth_actor, _direct_request(op, {}, request_id="req-c227-auth-rev"))
+    assert ei_auth_rev.value.code == AUTHZ_DENIED
+    assert len(upstream_state["requests"]) == calls_before
+
+
+def test_talomnia_c164_c455_error_schema_emitted_instance_boundary(tmp_path, xproj_upstream):
+    """Talomnia C164/C455: Gateway emits the core CustodiumError.to_dict() envelope preserving uppercase
+    code, details.upstream_code, and invocation/effect metadata, while the producer-domain projection
+    {code: details.upstream_code, message} conforms to talomnia.json's closed exec.error_schema."""
+    upstream_url, upstream_state = xproj_upstream
+    card_template = _load_card("talomnia.json")
+    error_schema = card_template["operations"][0]["exec"]["error_schema"]
+    actor = Actor("alice", "arcana")
+    policy = FilePolicy({"arcana/alice": {"projects": {"talomnia": ["read"]}, "programs": []}})
+
+    fault_cases = [
+        ("/fault/status-503", None, "upstream_unavailable"),
+        ("/fault/redirect", None, "upstream_redirect"),
+        ("/fault/wrong-ct", None, "upstream_malformed"),
+        ("/ru/roadmap/", b"<!DOCTYPE html><html><body>no stages</body></html>", "upstream_malformed"),
+        ("/ru/roadmap/", b"<!DOCTYPE html><html><body>" + (b"x" * 1_048_577) + b"</body></html>", "upstream_oversize"),
+    ]
+    for idx, (fault_path, custom_html, expected_upstream_code) in enumerate(fault_cases):
+        if custom_html is not None:
+            upstream_state["talomnia_html"] = custom_html
+        cat = Catalog(tmp_path / f"talomnia_err_{idx}.db")
+        cat.register_project(_card_for_base("talomnia.json", upstream_url, path=fault_path))
+        op = cat.operation("talomnia", "talomnia.roadmap.stage.get")
+        assert op is not None
+        gw = Gateway(
+            cat,
+            policy,
+            MemorySecrets({}),
+            {HTTP_TEXT_ADAPTER_KIND: HttpTextReadAdapter()},
+        )
+
+        with pytest.raises(CustodiumError) as ei:
+            gw.execute(actor, _direct_request(op, {"stage_id": "P1"}, request_id=f"req-tal-err-{idx}"))
+
+        emitted = ei.value.to_dict()
+        # 1. Core transport envelope preserves uppercase code, upstream_code, and invocation/effect metadata
+        assert emitted["code"] == UPSTREAM_ERROR
+        assert emitted["code"].isupper()
+        assert isinstance(emitted["message"], str) and emitted["message"]
+        assert emitted["details"]["upstream_code"] == expected_upstream_code
+        assert isinstance(emitted["details"]["invocation_id"], str) and emitted["details"]["invocation_id"]
+        assert "effects" in emitted["details"]
+        assert emitted["details"]["effects"]["applied"] == []
+        assert emitted["details"]["effects"]["possible"] == []
+
+        # Core envelope is NOT silently replaced by the closed producer schema
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(emitted, error_schema)
+
+        # 2. Producer-domain error projection validates directly against talomnia.json's exec.error_schema
+        projected_error = {
+            "code": emitted["details"]["upstream_code"],
+            "message": emitted["message"],
+        }
+        jsonschema.validate(projected_error, error_schema)

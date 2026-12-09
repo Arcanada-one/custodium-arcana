@@ -46,6 +46,20 @@ def _tokens(text: str) -> set[str]:
     return set(TOKEN_RE.findall(text.lower()))
 
 
+def _required_capabilities(op: dict | None) -> tuple[str, ...]:
+    if not isinstance(op, dict):
+        return ()
+    ex = op.get("exec")
+    if not isinstance(ex, dict):
+        return ()
+    caps = ex.get("required_capabilities")
+    if not caps:
+        return ()
+    if isinstance(caps, (str, bytes)):
+        return (str(caps),)
+    return tuple(caps)
+
+
 def _admitted(schema: Any, what: str) -> Any:
     """A stored schema is checked against the current policy again before it is used (C69/C205): a row admitted
     by an older revision must not acquire file/network retrieval or another dialect at runtime."""
@@ -192,10 +206,29 @@ class Gateway:
                 return False
         return True
 
+    def _policy_allows(
+        self,
+        actor: Actor,
+        pid: str,
+        risk: str,
+        required_capabilities: tuple[str, ...] = (),
+    ) -> bool:
+        if required_capabilities:
+            return self.policy.allows(
+                actor,
+                pid,
+                risk,
+                required_capabilities=required_capabilities,
+            )
+        return self.policy.allows(actor, pid, risk)
+
     def _may_use(self, actor: Actor, pid: str, op: dict) -> bool:
-        """Effect permission and, for a personal operation, presence of the caller's own binding: separate
-        prerequisites, both required. No credential is resolved here; dispatch and release check again."""
-        return self.policy.allows(actor, pid, op["exec"]["risk_class"]) and has_caller_binding(op, actor)
+        """Effect permission, named capabilities, and for a personal operation, presence of the caller's own
+        binding: separate prerequisites, all required. No credential is resolved here; dispatch and release check again."""
+        return (
+            self._policy_allows(actor, pid, op["exec"]["risk_class"], _required_capabilities(op))
+            and has_caller_binding(op, actor)
+        )
 
     def _resolve(self, pid: str, iid: str, program: dict) -> dict | None:
         want = program["manifest"]["interface_signatures"][iid]
@@ -322,10 +355,13 @@ class Gateway:
             raise CustodiumError(STALE_CONTRACT, "the operation contract changed; describe it again",
                                  current_revision=op["version"], current_contract_digest=op["contract_digest"])
         risk = op["exec"]["risk_class"]
-        if not self.policy.allows(actor, pid, risk):
+        req_caps = _required_capabilities(op)
+        if not self._policy_allows(actor, pid, risk, req_caps):
             # permission is decided before the route: a denied caller must not be told to write a program
-            raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
-                                 project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
+            details: dict[str, Any] = {"project_id": pid, "needed": risk, "curator_route": op["doc"].get("owner_route")}
+            if req_caps:
+                details["required_capabilities"] = list(req_caps)
+            raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}", **details)
         if not has_caller_binding(op, actor):
             # a missing personal binding is a denial too, never PROGRAM_REQUIRED or executable readiness
             raise CustodiumError(AUTHZ_DENIED, "no personal credential binding exists for this caller",
@@ -377,27 +413,33 @@ class Gateway:
                 op_cache[key] = self.catalog.operation(pid, oid)
             return op_cache[key]
 
-        needs = [(s["project_id"], s["risk_class"]) for s in inv["steps"]]
+        needs: list[tuple[str, str, tuple[str, ...]]] = []
+        for s in inv["steps"]:
+            step_op = _fresh_op(s["project_id"], s["operation_id"])
+            needs.append((s["project_id"], s["risk_class"], _required_capabilities(step_op)))
         if request["kind"] == "operation":
             op = _fresh_op(request["project_id"], request["operation_id"])
-            needs.append((request["project_id"], op["exec"]["risk_class"] if op else "read"))
+            needs.append((request["project_id"], op["exec"]["risk_class"] if op else "read", _required_capabilities(op)))
         unique_needs = list(dict.fromkeys(needs))
-        for pid, _ in unique_needs:
+        for pid, _, _ in unique_needs:
             if pid not in visible:
                 raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
-        checked_allows: set[tuple[str, str]] = set()
-        for pid, risk in unique_needs:
-            if not self.policy.allows(actor, pid, risk):
+        checked_allows: set[tuple[str, str, tuple[str, ...]]] = set()
+        for pid, risk, req_caps in unique_needs:
+            if not self._policy_allows(actor, pid, risk, req_caps):
+                details = {"project_id": pid, "needed": risk}
+                if req_caps:
+                    details["required_capabilities"] = list(req_caps)
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may no longer use {risk} results of project {pid}",
-                                     project_id=pid, needed=risk)
-            checked_allows.add((pid, risk))
+                                     **details)
+            checked_allows.add((pid, risk, req_caps))
         for s in inv["steps"]:
             step_op = _fresh_op(s["project_id"], s["operation_id"])
             why = self._binding_lost(
                 actor,
                 s,
                 op=step_op,
-                policy_allowed=(s["project_id"], s["risk_class"]) in checked_allows,
+                policy_allowed=(s["project_id"], s["risk_class"], _required_capabilities(step_op)) in checked_allows,
             )
             if why is not None:
                 raise CustodiumError(AUTHZ_DENIED, why, project_id=s["project_id"])
@@ -468,9 +510,12 @@ class Gateway:
                     raise CustodiumError(STALE_CONTRACT, "the operation contract changed before dispatch",
                                          current_contract_digest=op["contract_digest"])
             risk = op["exec"]["risk_class"]
-            if not self.policy.allows(actor, pid, risk):
-                raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}",
-                                     project_id=pid, needed=risk, curator_route=op["doc"].get("owner_route"))
+            req_caps = _required_capabilities(op)
+            if not self._policy_allows(actor, pid, risk, req_caps):
+                details = {"project_id": pid, "needed": risk, "curator_route": op["doc"].get("owner_route")}
+                if req_caps:
+                    details["required_capabilities"] = list(req_caps)
+                raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}", **details)
             _admitted(op["exec"].get("output_schema", {}), op["operation_id"] + " output")  # before any dispatch
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
             # refuses a caller without its own binding before any dispatch. The binding is part of the executable
@@ -649,7 +694,12 @@ class Gateway:
             # established, so retirement never reopens a result. Release of historical results needs an explicit
             # governed policy, which does not exist yet.
             return "the operation that made this result is no longer published; the result is not released"
-        if not policy_allowed and not self.policy.allows(actor, step["project_id"], step["risk_class"]):
+        if not policy_allowed and not self._policy_allows(
+            actor,
+            step["project_id"],
+            step["risk_class"],
+            _required_capabilities(op),
+        ):
             return f"the caller may no longer use {step['risk_class']} results of project {step['project_id']}"
         if step.get("_binding") is None:
             if is_personal(op):

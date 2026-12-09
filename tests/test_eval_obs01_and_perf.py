@@ -165,7 +165,7 @@ def test_catalog_wal_full_durability_recovery_and_no_duplicate_effect(tmp_path):
         def visible_projects(self, actor: Actor) -> set[str]:
             return {"proj-durable"}
 
-        def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
+        def allows(self, actor: Actor, project_id: str, risk_class: str, required_capabilities=()) -> bool:
             return project_id == "proj-durable"
 
         def allows_program(self, actor: Actor, program_id: str) -> bool:
@@ -296,7 +296,7 @@ def test_gateway_hot_path_preserves_three_observations_and_release_revocation(tm
         def visible_projects(self, actor: Actor) -> set[str]:
             return {"proj-hot"} if state["allow_read"] else set()
 
-        def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
+        def allows(self, actor: Actor, project_id: str, risk_class: str, required_capabilities=()) -> bool:
             return state["allow_read"] and project_id == "proj-hot" and risk_class == "read"
 
         def allows_program(self, actor: Actor, program_id: str) -> bool:

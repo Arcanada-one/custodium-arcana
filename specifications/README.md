@@ -44,3 +44,10 @@ The executable version of these checks belongs to the first implementation packa
 ## Outcome-resolution documentation amendment
 
 [program-library-roadmap.json](program-library-roadmap.json) contains 12 documentation packages and 18 typed edges refining the original delivery graph. It is not a second task tracker. [Outcome resolution](../docs/reference/13-outcome-resolver.md) and [evaluation](../docs/reference/14-evaluation-and-learning.md) define proposed semantics, not new fields in the strict v1 invocation schema. A general resolver/worker contract needs an explicit version and advertised registration through the existing three tools.
+
+## Error-serialization boundary (`CustodiumError` vs producer `exec.error_schema`)
+
+Custodium separates the core transport/MCP error envelope from an operation's producer-domain `exec.error_schema` (Talomnia C164/C455):
+
+1. **Core transport/MCP error object (`CustodiumError.to_dict()`):** every failed `custodium.search`, `custodium.describe`, or `custodium.execute` call emits the core Custodium error envelope `{"code": "<UPPERCASE_CORE_CODE>", "message": "...", "details": {...}}` (wrapped as `{"profile": ..., "error": ...}` on the MCP tool surface). Core `code` values are uppercase governance/transport codes (`AUTHZ_DENIED`, `INVALID_ARGUMENTS`, `UPSTREAM_ERROR`, `BUDGET_EXCEEDED`, `OUTCOME_UNKNOWN`, etc.), and `details` preserves invocation/effect metadata (`invocation_id`, `effects`, and adapter diagnostics such as `upstream_code` when emitted).
+2. **Producer-domain `exec.error_schema` projection:** an operation's `exec.error_schema` (typically a closed lowercase `{"code": "<lowercase_producer_code>", "message": "..."}` object with `additionalProperties: false`) governs the producer-domain error projection `{"code": err.details["upstream_code"], "message": err.message}` whenever an adapter emits `details.upstream_code`. Producer error schemas never silently replace or strip the core `CustodiumError` transport envelope, its uppercase core `code`, or its `invocation_id`/`effects` receipt metadata.

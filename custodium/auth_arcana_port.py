@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -25,7 +25,7 @@ import httpx
 
 from .adapters import MAX_IDENTITY, check_base_url
 from .catalog import now
-from .ports import Actor, PolicyPort
+from .ports import Actor, PolicyPort, actor_capabilities
 
 _UNSET: Any = object()
 
@@ -626,9 +626,30 @@ class AuthBackedPolicy:
             return set()
         return self._inner.visible_projects(actor)
 
-    def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
+    def allows(
+        self,
+        actor: Actor,
+        project_id: str,
+        risk_class: str,
+        required_capabilities: Sequence[str] = (),
+    ) -> bool:
         if not self.authorize(actor):
             return False
+        if required_capabilities:
+            if isinstance(required_capabilities, (str, bytes)):
+                return False
+            req = tuple(required_capabilities)
+            if any(not isinstance(c, str) or not c for c in req):
+                return False
+            actor_caps = actor_capabilities(actor)
+            if actor_caps is not None and not all(cap in actor_caps for cap in req):
+                return False
+            return self._inner.allows(
+                actor,
+                project_id,
+                risk_class,
+                required_capabilities=req,
+            )
         return self._inner.allows(actor, project_id, risk_class)
 
     def allows_program(self, actor: Actor, program_id: str) -> bool:

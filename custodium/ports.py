@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -35,8 +36,33 @@ class AuthPort(Protocol):
 
 class PolicyPort(Protocol):
     def visible_projects(self, actor: Actor) -> set[str]: ...
-    def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool: ...
+    def allows(
+        self,
+        actor: Actor,
+        project_id: str,
+        risk_class: str,
+        required_capabilities: Sequence[str] = (),
+    ) -> bool: ...
     def allows_program(self, actor: Actor, program_id: str) -> bool: ...
+
+
+def actor_capabilities(actor: Actor) -> frozenset[str] | None:
+    """Return the actor's attached named-capability set when present, or None if unset.
+
+    Recognizes ``actor.attributes["capabilities"]`` (explicit capability list) or
+    ``actor.attributes["_auth_scopes"]`` (attached by ``AuthArcanaAuthPort``).
+    A malformed non-collection value fails closed as an empty set.
+    """
+    attrs = getattr(actor, "attributes", None)
+    if not isinstance(attrs, Mapping):
+        return None
+    for key in ("capabilities", "_auth_scopes"):
+        if key in attrs:
+            raw = attrs[key]
+            if not isinstance(raw, (list, tuple, set, frozenset)):
+                return frozenset()
+            return frozenset(c for c in raw if isinstance(c, str) and c)
+    return None
 
 
 class SecretsPort(Protocol):
@@ -79,18 +105,28 @@ class FilePolicy:
     """Default-deny grants.
 
     {"actors": {"<namespace>/<actor_id>": {"projects": {"<project_id>": ["read", "write_reversible"]},
-                                "visible": ["<project_id>"], "programs": ["<program_id>" | "*"]}}}
+                                "visible": ["<project_id>"], "programs": ["<program_id>" | "*"],
+                                "capabilities": ["<capability_id>"]}}}
 
     Grants are keyed by the namespace-qualified principal, so the same actor_id in another
     namespace gets nothing. A project the actor may not see behaves exactly like a project that does not exist. A
     visible project without the needed effect returns AUTHZ_DENIED.
+
+    When an operation declares non-empty ``required_capabilities``, named-capability grants are enforced
+    fail-closed whenever ``enforce_capabilities`` is True, the actor's grant defines ``"capabilities"``,
+    or the actor carries attached capabilities/scopes in ``actor.attributes``.
     """
 
     actors: dict[str, dict] = field(default_factory=dict)
+    enforce_capabilities: bool = False
 
     @classmethod
     def load(cls, path: str | Path) -> "FilePolicy":
-        return cls(actors=json.loads(Path(path).read_text()).get("actors", {}))
+        data = json.loads(Path(path).read_text())
+        return cls(
+            actors=data.get("actors", {}),
+            enforce_capabilities=bool(data.get("enforce_capabilities", False)),
+        )
 
     def _grant(self, actor: Actor) -> dict:
         return self.actors.get(actor.principal, {})
@@ -99,11 +135,36 @@ class FilePolicy:
         g = self._grant(actor)
         return set(g.get("projects", {})) | set(g.get("visible", []))
 
-    def allows(self, actor: Actor, project_id: str, risk_class: str) -> bool:
-        effects = self._grant(actor).get("projects", {}).get(project_id, [])
+    def allows(
+        self,
+        actor: Actor,
+        project_id: str,
+        risk_class: str,
+        required_capabilities: Sequence[str] = (),
+    ) -> bool:
+        grant = self._grant(actor)
+        effects = grant.get("projects", {}).get(project_id, [])
         if risk_class not in RISK_ORDER:
             return False
-        return risk_class in effects
+        if risk_class not in effects:
+            return False
+        if required_capabilities:
+            if isinstance(required_capabilities, (str, bytes)):
+                return False
+            req = tuple(required_capabilities)
+            if any(not isinstance(c, str) or not c for c in req):
+                return False
+            if self.enforce_capabilities or "capabilities" in grant:
+                raw_caps = grant.get("capabilities")
+                if not isinstance(raw_caps, (list, tuple, set, frozenset)):
+                    return False
+                granted_caps = {c for c in raw_caps if isinstance(c, str) and c}
+                if not all(cap in granted_caps for cap in req):
+                    return False
+            actor_caps = actor_capabilities(actor)
+            if actor_caps is not None and not all(cap in actor_caps for cap in req):
+                return False
+        return True
 
     def allows_program(self, actor: Actor, program_id: str) -> bool:
         allowed = self._grant(actor).get("programs", [])
