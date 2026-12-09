@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
+from typing import Any
 
 from .adapters import FixtureAdapter, HttpReadAdapter
 from .adapters_http_projected import HTTP_PROJECTED_ADAPTER_KIND, HttpProjectedReadAdapter
@@ -16,10 +18,285 @@ from .errors import CustodiumError
 from .gateway import Gateway
 from .ports import EnvSecrets, FilePolicy, TokenFileAuth
 
+AUTH_ARCANA_CONFIG_SCHEMA = "custodium.auth-arcana-config/1"
 
-def _gateway(args) -> Gateway:
+_FORBIDDEN_AUTH_SECRET_KEYS = frozenset(
+    {
+        "bearer",
+        "token",
+        "raw_token",
+        "access_token",
+        "secret",
+        "password",
+        "api_key",
+        "authorization",
+        "private_key",
+    }
+)
+
+_ALLOWED_AUTH_CONFIG_KEYS = frozenset(
+    {
+        "schema",
+        "mode",
+        "introspection_url",
+        "introspection_header",
+        "introspection_scheme",
+        "identity_field",
+        "timeout_s",
+        "issuer",
+        "default_namespace",
+        "default_audience",
+        "audience",
+        "allow_unregistered_introspection",
+        "auth_backed_policy",
+        "bindings",
+        "revoked_principals",
+        "revoked_token_digests",
+    }
+)
+
+_ALLOWED_BINDING_KEYS = frozenset(
+    {
+        "token_digest",
+        "actor_id",
+        "namespace",
+        "expected_identity",
+        "audience",
+        "issuer",
+        "epoch",
+        "expires_at",
+        "active",
+        "scopes",
+        "attributes",
+    }
+)
+
+
+def load_auth_arcana_from_config(config_path: str | Path) -> tuple[Any, bool]:
+    """Load an ``AuthArcanaAuthPort`` and ``AuthBackedPolicy`` toggle from a non-secret JSON config.
+
+    Raw bearer tokens and inline credentials are strictly refused; principal bindings are keyed
+    solely by lowercase SHA-256 ``token_digest`` values.
+    """
+    from .auth_arcana_port import (
+        AuthArcanaAuthPort,
+        PrincipalBinding,
+        _is_sha256_hex,
+        _normalize_attributes,
+        _normalize_scopes,
+        _validate_identity_part,
+    )
+
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != AUTH_ARCANA_CONFIG_SCHEMA:
+        raise ValueError(f"AuthArcana config must be an object with schema {AUTH_ARCANA_CONFIG_SCHEMA!r}")
+
+    bad_top = sorted(_FORBIDDEN_AUTH_SECRET_KEYS & {str(k).lower() for k in raw})
+    if bad_top:
+        raise ValueError(f"AuthArcana config must not contain inline secret keys: {', '.join(bad_top)}")
+    unknown_top = sorted(set(raw) - _ALLOWED_AUTH_CONFIG_KEYS)
+    if unknown_top:
+        raise ValueError(f"AuthArcana config contains unsupported keys: {', '.join(unknown_top)}")
+
+    introspection_url = raw.get("introspection_url")
+    if introspection_url is not None and (not isinstance(introspection_url, str) or not introspection_url.strip()):
+        raise ValueError("AuthArcana config 'introspection_url' must be a non-empty string when provided")
+
+    mode = raw.get("mode")
+    if mode is None:
+        mode = "introspect" if introspection_url is not None else "static"
+    if mode not in ("introspect", "static"):
+        raise ValueError("AuthArcana config 'mode' must be 'introspect' or 'static'")
+    if mode == "introspect" and introspection_url is None:
+        raise ValueError("AuthArcana config mode 'introspect' requires 'introspection_url'")
+    if mode == "static" and introspection_url is not None:
+        raise ValueError("AuthArcana config mode 'static' must not set 'introspection_url'")
+
+    timeout_s = raw.get("timeout_s", 5.0)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("AuthArcana config 'timeout_s' must be a positive finite number")
+    timeout_val = float(timeout_s)
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise ValueError("AuthArcana config 'timeout_s' must be a positive finite number")
+
+    introspection_header = raw.get("introspection_header", "Authorization")
+    if not isinstance(introspection_header, str) or not introspection_header.strip():
+        raise ValueError("AuthArcana config 'introspection_header' must be a non-empty string")
+
+    introspection_scheme = raw.get("introspection_scheme", "Bearer")
+    if introspection_scheme is not None and (not isinstance(introspection_scheme, str) or not introspection_scheme.strip()):
+        raise ValueError("AuthArcana config 'introspection_scheme' must be null or a non-empty string")
+
+    identity_field = raw.get("identity_field", "name")
+    if not isinstance(identity_field, str) or not identity_field.strip():
+        raise ValueError("AuthArcana config 'identity_field' must be a non-empty string")
+
+    default_namespace = raw.get("default_namespace", "arcana")
+    explicit_audience = raw.get("audience")
+    default_audience_raw = raw.get("default_audience")
+    if explicit_audience is not None and (not isinstance(explicit_audience, str) or not explicit_audience.strip()):
+        raise ValueError("AuthArcana config 'audience' must be a non-empty string")
+    if default_audience_raw is not None and (
+        not isinstance(default_audience_raw, str) or not default_audience_raw.strip()
+    ):
+        raise ValueError("AuthArcana config 'default_audience' must be a non-empty string")
+    if explicit_audience is not None and default_audience_raw is not None and explicit_audience != default_audience_raw:
+        raise ValueError("AuthArcana config 'audience' and 'default_audience' disagree")
+    default_audience = explicit_audience or default_audience_raw or "custodium"
+
+    issuer = raw.get("issuer")
+    if issuer is not None and (not isinstance(issuer, str) or not issuer.strip()):
+        raise ValueError("AuthArcana config 'issuer' must be a non-empty string when provided")
+
+    allow_unregistered = raw.get("allow_unregistered_introspection", False)
+    if not isinstance(allow_unregistered, bool):
+        raise ValueError("AuthArcana config 'allow_unregistered_introspection' must be a boolean")
+
+    use_auth_backed_policy = raw.get("auth_backed_policy", True)
+    if not isinstance(use_auth_backed_policy, bool):
+        raise ValueError("AuthArcana config 'auth_backed_policy' must be a boolean")
+
+    bindings_raw = raw.get("bindings", [])
+    if not isinstance(bindings_raw, list):
+        raise ValueError("AuthArcana config 'bindings' must be a list")
+
+    revoked_principals_raw = raw.get("revoked_principals", [])
+    if not isinstance(revoked_principals_raw, list):
+        raise ValueError("AuthArcana config 'revoked_principals' must be a list")
+
+    revoked_digests_raw = raw.get("revoked_token_digests", [])
+    if not isinstance(revoked_digests_raw, list):
+        raise ValueError("AuthArcana config 'revoked_token_digests' must be a list")
+
+    binding_issuers: dict[str, str] = {}
+
+    def _issuer_and_audience_verifier(actor: Any, binding: PrincipalBinding | None) -> bool:
+        if explicit_audience is not None:
+            if actor.audience != explicit_audience:
+                return False
+            if binding is not None and binding.audience != explicit_audience:
+                return False
+        if issuer is not None:
+            if binding is None:
+                return allow_unregistered
+            if binding_issuers.get(binding.principal) != issuer:
+                return False
+        return True
+
+    verifier = _issuer_and_audience_verifier if (issuer is not None or explicit_audience is not None) else None
+
+    auth = AuthArcanaAuthPort(
+        introspection_url=introspection_url,
+        introspection_header=introspection_header,
+        introspection_scheme=introspection_scheme,
+        identity_field=identity_field,
+        timeout_s=timeout_val,
+        default_namespace=default_namespace,
+        default_audience=default_audience,
+        allow_unregistered_introspection=allow_unregistered,
+        issuer_verifier=verifier,
+    )
+
+    for entry in bindings_raw:
+        if not isinstance(entry, dict):
+            raise ValueError("each AuthArcana config binding must be an object")
+        bad_keys = sorted(_FORBIDDEN_AUTH_SECRET_KEYS & {str(k).lower() for k in entry})
+        if bad_keys:
+            raise ValueError(f"AuthArcana binding must not contain inline secret keys: {', '.join(bad_keys)}")
+        unknown_keys = sorted(set(entry) - _ALLOWED_BINDING_KEYS)
+        if unknown_keys:
+            raise ValueError(f"AuthArcana binding contains unsupported keys: {', '.join(unknown_keys)}")
+
+        tdig_raw = entry.get("token_digest")
+        if not isinstance(tdig_raw, str) or not _is_sha256_hex(tdig_raw):
+            raise ValueError("AuthArcana binding 'token_digest' must be a 64-character SHA-256 hex digest")
+        tdig = tdig_raw.lower()
+
+        aid = _validate_identity_part(entry.get("actor_id"), "actor_id")
+        ns = _validate_identity_part(entry.get("namespace") or default_namespace, "namespace")
+        exp_id = entry.get("expected_identity")
+        if exp_id is not None:
+            _validate_identity_part(exp_id, "expected_identity")
+
+        b_aud = entry.get("audience") or default_audience
+        if not isinstance(b_aud, str) or not b_aud.strip():
+            raise ValueError("AuthArcana binding 'audience' must be a non-empty string")
+        if explicit_audience is not None and b_aud != explicit_audience:
+            raise ValueError(f"AuthArcana binding audience {b_aud!r} does not match configured audience {explicit_audience!r}")
+
+        b_issuer = entry.get("issuer", issuer)
+        if b_issuer is not None and (not isinstance(b_issuer, str) or not b_issuer.strip()):
+            raise ValueError("AuthArcana binding 'issuer' must be a non-empty string when provided")
+        if issuer is not None and b_issuer != issuer:
+            raise ValueError(f"AuthArcana binding issuer {b_issuer!r} does not match configured issuer {issuer!r}")
+
+        epoch = entry.get("epoch", 1)
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("AuthArcana binding 'epoch' must be a non-negative integer")
+
+        expires_at = entry.get("expires_at")
+        if expires_at is not None and (not isinstance(expires_at, str) or not expires_at.strip()):
+            raise ValueError("AuthArcana binding 'expires_at' must be null or a non-empty ISO timestamp string")
+
+        active = entry.get("active", True)
+        if not isinstance(active, bool):
+            raise ValueError("AuthArcana binding 'active' must be a boolean")
+
+        norm_scopes = _normalize_scopes(entry.get("scopes"))
+        norm_attrs = _normalize_attributes(entry.get("attributes"))
+        principal = f"{ns}/{aid}"
+
+        binding = PrincipalBinding(
+            actor_id=aid,
+            namespace=ns,
+            token_digest=tdig,
+            expected_identity=exp_id or aid,
+            audience=b_aud,
+            epoch=epoch,
+            expires_at=expires_at,
+            active=active,
+            scopes=norm_scopes,
+            attributes=norm_attrs,
+        )
+        with auth._lock:
+            if tdig in auth._bindings_by_digest or tdig in auth._revoked_tokens:
+                raise ValueError(f"duplicate token_digest in AuthArcana config for principal {principal!r}")
+            if principal in auth._current_by_principal:
+                raise ValueError(f"duplicate principal binding {principal!r} in AuthArcana config")
+            auth._bindings_by_digest[tdig] = binding
+            auth._current_by_principal[principal] = binding
+            auth._principal_epochs[principal] = max(auth._principal_epochs.get(principal, 0), epoch)
+            if not active:
+                auth._revoked_tokens.add(tdig)
+                auth._revoked_principals.add(principal)
+        if b_issuer is not None:
+            binding_issuers[principal] = b_issuer
+
+    for p in revoked_principals_raw:
+        if not isinstance(p, str) or p.count("/") != 1 or not all(p.split("/")):
+            raise ValueError("each entry in 'revoked_principals' must be '<namespace>/<actor_id>'")
+        auth.revoke(p)
+
+    for d in revoked_digests_raw:
+        if not isinstance(d, str) or not _is_sha256_hex(d):
+            raise ValueError("each entry in 'revoked_token_digests' must be a 64-character SHA-256 hex digest")
+        dl = d.lower()
+        with auth._lock:
+            if dl in auth._bindings_by_digest:
+                auth.revoke(dl)
+            else:
+                auth._revoked_tokens.add(dl)
+
+    return auth, use_auth_backed_policy
+
+
+def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gateway:
     catalog = Catalog(args.catalog)
-    policy = FilePolicy.load(args.policy)
+    policy: Any = FilePolicy.load(args.policy)
+    if wrap_policy:
+        if auth_port is None:
+            raise ValueError("auth_port is required when wrap_policy is True")
+        policy = auth_port.wrap_policy(policy)
     secrets = EnvSecrets(json.loads(Path(args.secrets_map).read_text()) if args.secrets_map else {})
     adapters: dict[str, object] = {
         "http": HttpReadAdapter(),
@@ -40,6 +317,23 @@ def _gateway(args) -> Gateway:
     return Gateway(catalog, policy, secrets, adapters)
 
 
+def _build_serve_runtime(args) -> tuple[Any, Gateway, Any]:
+    from .server import create_app
+
+    tokens_path = getattr(args, "tokens", None)
+    auth_arcana_cfg = getattr(args, "auth_arcana_config", None)
+    if bool(tokens_path) == bool(auth_arcana_cfg):
+        raise ValueError("serve requires exactly one of --tokens or --auth-arcana-config")
+    if auth_arcana_cfg:
+        auth_port, use_auth_backed_policy = load_auth_arcana_from_config(auth_arcana_cfg)
+        gateway = _gateway(args, auth_port=auth_port, wrap_policy=use_auth_backed_policy)
+    else:
+        auth_port = TokenFileAuth(tokens_path)
+        gateway = _gateway(args)
+    app = create_app(gateway, auth_port)
+    return app, gateway, auth_port
+
+
 def _bounded(most: int):
     """A negative --limit read nothing and then reported an empty catalog as truncated (C219). A value past what
     SQLite holds overflowed the binding (C89). --limit ends at the page cap of the reader budgets (C91)."""
@@ -53,7 +347,7 @@ def _bounded(most: int):
     return parse
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="custodium")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -87,14 +381,23 @@ def main(argv: list[str] | None = None) -> int:
     srv = sub.add_parser("serve", help="serve MCP over streamable HTTP")
     srv.add_argument("--catalog", required=True)
     srv.add_argument("--policy", required=True, help="FilePolicy JSON (default deny)")
-    srv.add_argument("--tokens", required=True, help="token digest file for TokenFileAuth")
+    auth_group = srv.add_mutually_exclusive_group(required=True)
+    auth_group.add_argument("--tokens", help="token digest file for TokenFileAuth")
+    auth_group.add_argument(
+        "--auth-arcana-config",
+        help="JSON config for AuthArcanaAuthPort (verified bindings, live introspection, AuthBackedPolicy)",
+    )
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
     srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")
     srv.add_argument("--effect-config", help="optional JSON config binding scoped_effect adapter")
     srv.add_argument("--fixtures", action="store_true", help="bind the synthetic fixture adapter")
     srv.add_argument("--host", default="127.0.0.1")
     srv.add_argument("--port", type=int, default=8790)
+    return ap
 
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
     args = ap.parse_args(argv)
     try:
         if args.cmd == "register":
@@ -136,9 +439,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "serve":
             import uvicorn
 
-            from .server import create_app
-
-            app = create_app(_gateway(args), TokenFileAuth(args.tokens))
+            app, _gw, _auth = _build_serve_runtime(args)
             uvicorn.run(app, host=args.host, port=args.port)
     except CustodiumError as exc:
         print(json.dumps(exc.to_dict()), file=sys.stderr)

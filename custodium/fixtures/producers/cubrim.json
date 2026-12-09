@@ -3,25 +3,25 @@
   "namespace": "arcana",
   "project_id": "cubrim",
   "title": "Cubrim World Benchmark",
-  "purpose": "Public Cubrim compression world-benchmark aggregates",
+  "purpose": "Public Cubrim compression world-benchmark overall summary",
   "owner_route": "cubrim:Cubrim-Brain",
   "operations": [
     {
-      "operation_id": "cubrim.benchmark.get_aggregate",
+      "operation_id": "cubrim.benchmark.get_overall",
       "version": "1",
       "doc": {
-        "title": "Get Cubrim world benchmark aggregate",
-        "purpose": "Compute bounded compression benchmark aggregates across public corpora and file types",
-        "description": "Aggregates public Cubrim world-benchmark file metrics (file count, total original bytes, mean/min/max compression ratios across archivers, and mean rank) optionally filtered by corpus and file type. Read-only, public benchmark data, no personal data, no upstream credentials. Serialized UTF-8 output is at most 4096 bytes.",
+        "title": "Get Cubrim world benchmark overall summary",
+        "purpose": "Read published overall compression ratios from the Cubrim world benchmark",
+        "description": "Projects only the published aggregate_overall compression ratio map from the public Cubrim world-benchmark endpoint, validated against archiver_order from the same payload. Preserves upstream cache semantics and does not execute or freshly compute benchmarks. Read-only, public benchmark data, no personal data, no upstream credentials. Serialized UTF-8 output is at most 4096 bytes.",
         "tags": [
           "cubrim",
           "benchmark",
-          "aggregate",
+          "overall",
           "read",
           "public"
         ],
         "use_cases": [
-          "get overall or per-corpus/per-type Cubrim world benchmark compression aggregates"
+          "read published overall compression ratios across benchmarked archivers"
         ],
         "owner_route": "cubrim:Cubrim-Brain",
         "status": "candidate",
@@ -42,131 +42,39 @@
         "data_class": "public",
         "network_class": "provider_egress",
         "target_binding_id": "cubrim-world-benchmark-public",
-        "adapter_digest": "sha256:8f68a38828e5d88f2bc655ed70b1d36e729f6922f0f60506cadd5c13180e920e",
-        "schema_digest": "sha256:d9a66668891c4ee2765bb1364cd5331ba6eaca3b2b9f38a46003f692f25f8494",
-        "descriptor_contract_digest": "sha256:2514037ac9b43a6446403fac1a64482077c14e823c262f7ff81167e300d29922",
+        "adapter_digest": "sha256:1ba2c5f50f5d1d5b72055d25325ae475ff7c92b2f4197794e85ef73580aff7c5",
+        "schema_digest": "sha256:459f8c2f02c01b7e2b77bf30704d4f47c2f8dfe11d53f4b6cbdd61dd2ecbd1d2",
+        "descriptor_contract_digest": "sha256:44b2c3f7b8efd266c893cd2240cddae1c4552c5938f2d510a5d7f7834c61b924",
         "direct_call": true,
         "input_schema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "corpus": {
-              "type": "string",
-              "enum": [
-                "canterbury",
-                "enwik8",
-                "silesia"
-              ]
-            },
-            "file_type": {
-              "type": "string",
-              "enum": [
-                "binary",
-                "code",
-                "database",
-                "exe",
-                "image",
-                "text"
-              ]
-            }
-          }
+          "properties": {},
+          "additionalProperties": false
         },
         "output_schema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "task",
-            "generated",
-            "code_sha",
-            "file_count",
-            "total_orig_bytes",
-            "cubrim_mean_ratio",
-            "cubrim_min_ratio",
-            "cubrim_max_ratio",
-            "zstd_mean_ratio",
-            "xz_mean_ratio",
-            "gzip_mean_ratio",
-            "cubrim_mean_rank"
+            "aggregate_overall"
           ],
           "properties": {
-            "corpus": {
-              "type": "string",
-              "enum": [
-                "canterbury",
-                "enwik8",
-                "silesia"
-              ]
-            },
-            "file_type": {
-              "type": "string",
-              "enum": [
-                "binary",
-                "code",
-                "database",
-                "exe",
-                "image",
-                "text"
-              ]
-            },
-            "task": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
-            "generated": {
-              "type": "string",
-              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-              "maxLength": 32
-            },
-            "code_sha": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "file_count": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "total_orig_bytes": {
-              "type": "number",
-              "minimum": 0
-            },
-            "cubrim_mean_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "cubrim_min_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "cubrim_max_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "zstd_mean_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "xz_mean_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "gzip_mean_ratio": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "cubrim_mean_rank": {
-              "type": "number",
-              "minimum": 1,
-              "maximum": 10
+            "aggregate_overall": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "additionalProperties": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              }
             }
           }
         },
@@ -183,7 +91,6 @@
               "type": "string",
               "enum": [
                 "invalid_input",
-                "not_found",
                 "upstream_unavailable",
                 "upstream_malformed",
                 "result_too_large",
@@ -198,7 +105,6 @@
         },
         "errors": [
           "invalid_input",
-          "not_found",
           "upstream_unavailable",
           "upstream_malformed",
           "result_too_large",
@@ -209,97 +115,14 @@
           "config": {
             "base_url": "https://cubrim.com",
             "path": "/api/world-benchmark",
-            "timeout_s": 10,
+            "timeout_s": 5,
             "max_retries": 0,
             "max_upstream_bytes": 1048576,
             "max_output_bytes": 4096,
+            "exact_status_200": true,
             "user_agent": "custodium-cubrim-adapter/1",
             "projection": {
-              "kind": "collection_aggregate",
-              "collection_path": "files",
-              "filters": [
-                {
-                  "field": "corpus",
-                  "arg": "corpus",
-                  "required": false
-                },
-                {
-                  "field": "type",
-                  "arg": "file_type",
-                  "required": false
-                }
-              ],
-              "not_found_on_empty": true,
-              "echo_args": {
-                "corpus": "corpus",
-                "file_type": "file_type"
-              },
-              "metadata_fields": {
-                "task": {
-                  "path": "task",
-                  "max_length": 64
-                },
-                "generated": {
-                  "path": "generated",
-                  "max_length": 32
-                },
-                "code_sha": {
-                  "path": "code_sha",
-                  "max_length": 200
-                }
-              },
-              "metrics": [
-                {
-                  "as": "file_count",
-                  "op": "count"
-                },
-                {
-                  "as": "total_orig_bytes",
-                  "op": "sum",
-                  "field": "orig",
-                  "precision": 0
-                },
-                {
-                  "as": "cubrim_mean_ratio",
-                  "op": "mean",
-                  "field": "ratio.cubrim",
-                  "precision": 6
-                },
-                {
-                  "as": "cubrim_min_ratio",
-                  "op": "min",
-                  "field": "ratio.cubrim"
-                },
-                {
-                  "as": "cubrim_max_ratio",
-                  "op": "max",
-                  "field": "ratio.cubrim"
-                },
-                {
-                  "as": "zstd_mean_ratio",
-                  "op": "mean",
-                  "field": "ratio.zstd",
-                  "precision": 6
-                },
-                {
-                  "as": "xz_mean_ratio",
-                  "op": "mean",
-                  "field": "ratio.xz",
-                  "precision": 6
-                },
-                {
-                  "as": "gzip_mean_ratio",
-                  "op": "mean",
-                  "field": "ratio.gzip",
-                  "precision": 6
-                },
-                {
-                  "as": "cubrim_mean_rank",
-                  "op": "mean",
-                  "field": "cubrim_rank",
-                  "precision": 4
-                }
-              ]
+              "kind": "cubrim_overall"
             }
           }
         }

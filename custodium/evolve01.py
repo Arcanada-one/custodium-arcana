@@ -38,6 +38,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import socket
 import statistics
 import subprocess
@@ -46,6 +47,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 from typing import Any, Callable
@@ -79,8 +81,11 @@ EVOLVE_HYPOTHESIS_SCHEMA = "custodium.evolve01-hypothesis/1"
 EVOLVE_ASSESSMENT_SCHEMA = "custodium.evolve01-paired-assessment/1"
 EVOLVE_DECISION_SCHEMA = "custodium.evolve01-decision-receipt/1"
 EVOLVE_QUALIFICATION_SCHEMA = "custodium.evolve01-qualification/1"
+EVOLVE_REAL_OWNER_TICK_SCHEMA = "custodium.evolve01-real-owner-tick/1"
 
 ADMITTED_SCHEDULER_MODE = "external_owner_tick"
+CLOCK_MODE_REAL_UTC = "real_utc_wall_clock"
+CLOCK_MODE_INJECTED = "injected_test_clock"
 VALID_DECISIONS = ("retain", "promote", "rollback", "no_promotion")
 MAX_CADENCE_SECONDS = 7 * 24 * 3600
 NOT_MEASURED = "NOT_MEASURED"
@@ -195,6 +200,23 @@ def _digest_obj(obj: Any) -> str:
     return "sha256:" + sha256_text(canonical_json(obj))
 
 
+def _utc_iso_from_epoch(epoch_s: float) -> str:
+    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _file_sha256(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _normalize_catalog_owner(owner_role: str) -> str:
+    slug = re.sub(r"[^a-z0-9._/-]+", "-", owner_role.strip().lower()).strip("._/-")
+    if not slug or not slug[0].isalnum():
+        return DEFAULT_OWNER
+    return slug[:128]
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -205,6 +227,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
@@ -360,7 +383,15 @@ class BoundedEvolutionRunner:
         """Execute at most one bounded evolution tick and emit a digested run receipt."""
         self.spec.validate()
         checkpoint = self.load_checkpoint()
-        tick_epoch = float(time.time() if now_epoch_s is None else now_epoch_s)
+        injected_clock_used = now_epoch_s is not None
+        clock_mode = CLOCK_MODE_INJECTED if injected_clock_used else CLOCK_MODE_REAL_UTC
+        if injected_clock_used:
+            tick_epoch = float(now_epoch_s)
+            tick_utc = _utc_iso_from_epoch(tick_epoch)
+        else:
+            now_utc = datetime.now(timezone.utc)
+            tick_epoch = float(time.time())
+            tick_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         rid = run_id or f"evolve-run-{uuid.uuid4().hex[:12]}"
         started_at = now()
 
@@ -379,6 +410,10 @@ class BoundedEvolutionRunner:
                 "run_id": rid,
                 "started_at": started_at,
                 "finished_at": now(),
+                "tick_epoch_s": round(tick_epoch, 6),
+                "tick_utc": tick_utc,
+                "clock_mode": clock_mode,
+                "injected_clock_used": injected_clock_used,
                 "job_id": self.spec.job_id,
                 "owner_subject": self.spec.owner_subject,
                 "scheduler_mode": self.spec.scheduler_mode,
@@ -400,6 +435,7 @@ class BoundedEvolutionRunner:
                 },
                 "budget": asdict(self.spec.budget),
                 "checkpoint_path": str(self.checkpoint_path),
+                "checkpoint_sha256": _file_sha256(self.checkpoint_path),
                 "checkpoint_digest": cp["checkpoint_digest"],
                 "work_summary": payload,
             }
@@ -2328,17 +2364,485 @@ def run_evolve01_qualification(*, include_served_mcp: bool = True) -> dict[str, 
         return preliminary
 
 
+# ==================================================================== Real Owner-Job Tick Mode
+def run_evolve01_real_owner_tick(
+    *,
+    owner_job_id: str,
+    owner_role: str,
+    checkpoint_path: str | Path,
+    cadence_seconds: int = 1800,
+    target_scope: str = "items.list/1",
+    allowed_scopes: tuple[str, ...] = ("items.list/1",),
+    max_runs: int = 100,
+    max_cost_usd: float = 10.0,
+    max_wall_ms: float = 600_000.0,
+    include_served_mcp: bool = False,
+) -> dict[str, Any]:
+    """Execute one real-UTC-wall-clock bounded evolution tick bound to an existing admitted owner job.
+
+    Uses real system UTC time (``time.time()`` / ``datetime.now(timezone.utc)``) with zero
+    injected clock, persists and verifies the atomic checkpoint at ``checkpoint_path`` across
+    invocations, creates no duplicate scheduler, and returns a canonical digested receipt.
+    """
+    cp_path = Path(checkpoint_path)
+    owner_spec = OwnerJobSpec(
+        job_id=owner_job_id,
+        owner_subject=owner_role,
+        cadence_seconds=cadence_seconds,
+        allowed_scopes=allowed_scopes,
+        budget=CumulativeBudget(
+            max_runs=max_runs,
+            max_cost_usd=max_cost_usd,
+            max_wall_ms=max_wall_ms,
+        ),
+        scheduler_mode=ADMITTED_SCHEDULER_MODE,
+    )
+    owner_spec.validate()
+
+    invoked_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    invoked_epoch_s = float(time.time())
+    checkpoint_existed_before = cp_path.exists()
+    checkpoint_sha256_before = _file_sha256(cp_path)
+
+    runner = BoundedEvolutionRunner(owner_spec, cp_path)
+    catalog_owner = _normalize_catalog_owner(owner_role)
+    ephemeral_tokens: list[str] = []
+
+    def _real_owner_work(cp: dict[str, Any]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="custodium-evolve01-tick-") as td:
+            td_path = Path(td)
+            cat_path = td_path / "catalog.db"
+            spool_dir = td_path / "obs-spools"
+            central_store = CentralIngestStore(td_path / "obs-central.db")
+            lib_repo = EphemeralLibraryRepo(td_path / "library-repo")
+
+            catalog = Catalog(cat_path)
+            for iface_file in sorted((fixtures_dir() / "interfaces").glob("*.json")):
+                catalog.register_interface(json.loads(iface_file.read_text(encoding="utf-8")))
+            for proj_file in sorted((fixtures_dir() / "projects").glob("*.json")):
+                catalog.register_project(json.loads(proj_file.read_text(encoding="utf-8")))
+
+            seeded_inc = json.loads((fixtures_dir() / "programs" / "items.titles.json").read_text(encoding="utf-8"))
+            inc_rec, inc_files = build_library_package(
+                program_id=INCUMBENT_PROGRAM_ID,
+                revision=INCUMBENT_REVISION,
+                semver="1.0.0",
+                title=seeded_inc["title"],
+                purpose=seeded_inc["purpose"],
+                tags=seeded_inc["tags"],
+                use_cases=seeded_inc["use_cases"],
+                source_js=(fixtures_dir() / "programs" / "items.titles.js").read_text(encoding="utf-8"),
+                input_schema=seeded_inc["input_schema"],
+                output_schema=seeded_inc["output_schema"],
+                requires=seeded_inc["requires"],
+                budgets=seeded_inc["limits"],
+                authoring_basis="human",
+            )
+            inc_pkg_path = f"programs/items/{INCUMBENT_PROGRAM_ID}/revisions/{INCUMBENT_REVISION}"
+            inc_commit = lib_repo.commit_package(inc_pkg_path, inc_rec, inc_files)
+            import_package(catalog, str(lib_repo.root), inc_commit, inc_pkg_path, catalog_owner)
+
+            auth = AuthArcanaAuthPort(default_namespace="demo")
+            alice_bearer = f"synth-alice-{uuid.uuid4().hex}"
+            bob_bearer = f"synth-bob-{uuid.uuid4().hex}"
+            ephemeral_tokens.extend((alice_bearer, bob_bearer))
+            auth.register_binding(alice_bearer, actor_id="alice", namespace="demo", expected_identity="alice")
+            auth.register_binding(bob_bearer, actor_id="bob", namespace="demo", expected_identity="bob")
+            alice = auth.authenticate(alice_bearer)
+            bob = auth.authenticate(bob_bearer)
+            assert alice is not None and bob is not None
+
+            policy = auth.wrap_policy(
+                FilePolicy(
+                    {
+                        alice.principal: {
+                            "projects": {"demo-work": ["read"], "demo-notes": ["read"]},
+                            "programs": [INCUMBENT_PROGRAM_ID, CANDIDATE_PROGRAM_ID],
+                        },
+                        bob.principal: {"projects": {}, "programs": []},
+                    }
+                )
+            )
+            datasets_dir = fixtures_dir() / "datasets"
+            counter = CountingAdapter(FixtureAdapter.from_dir(datasets_dir))
+            gateway = Gateway(catalog, policy, MemorySecrets({}), {"fixture": counter})
+
+            seed_env = gateway.execute(
+                alice,
+                {
+                    "program_id": INCUMBENT_PROGRAM_ID,
+                    "revision": INCUMBENT_REVISION,
+                    "arguments": {"project_id": "demo-work", "state": "open", "limit": 2, "page_size": 1},
+                },
+            )
+            assert seed_env["state"] == "succeeded" and seed_env["result"]["complete"] is False
+
+            criteria_strict = PromotionCriteria(
+                min_paired_trials=20,
+                min_task_families=2,
+                require_quality_parity=True,
+                require_zero_authority_violations=True,
+                require_full_coverage=True,
+                min_round_trip_reduction_pct=20.0,
+                max_amortized_wall_ratio=1.25,
+            )
+            gap = detect_obs01_gap(
+                catalog=catalog,
+                cat_path=cat_path,
+                gateway=gateway,
+                actor=alice,
+                spool_dir=spool_dir,
+                central_store=central_store,
+                since_seq=0,
+                producer_id=f"evolve01-owner-{owner_job_id}",
+                incarnation=f"inc-{uuid.uuid4().hex[:8]}",
+            )
+            hypothesis = formulate_hypothesis(gap, criteria_strict)
+
+            limits = {"max_calls": 8, "wall_time_ms": 5000, "memory_mib": 32, "max_output_bytes": 65536}
+            sample_pages = [
+                {
+                    "items": [
+                        {"id": "t-01", "title": "Synthetic task 1", "state": "open"},
+                        {"id": "t-02", "title": "Synthetic task 2", "state": "open"},
+                    ],
+                    "next_cursor": "c1",
+                },
+                {
+                    "items": [{"id": "t-04", "title": "Synthetic task 4", "state": "open"}],
+                    "next_cursor": None,
+                },
+            ]
+            sample_input = {"project_id": "demo-work", "state": "open", "limit": 3, "page_size": 2}
+            sample_expected = {
+                "project_id": "demo-work",
+                "state": "open",
+                "count": 3,
+                "titles": ["Synthetic task 1", "Synthetic task 2", "Synthetic task 4"],
+                "complete": True,
+                "continuation": None,
+            }
+            check_res = run_focused_candidate_checks(
+                source_js=CANDIDATE_V1_JS,
+                input_schema=CANDIDATE_INPUT_SCHEMA,
+                output_schema=CANDIDATE_OUTPUT_SCHEMA,
+                limits=limits,
+                dataset_pages=sample_pages,
+                sample_input=sample_input,
+                expected_result=sample_expected,
+            )
+            assert check_res["passed"] is True
+            attempt_rec = DevelopmentAttemptRecord(
+                attempt_index=1,
+                candidate_id=CANDIDATE_PROGRAM_ID,
+                revision=CANDIDATE_REVISION_V1,
+                status="admitted",
+                wall_ms=check_res["wall_ms"],
+                checks_passed=sum(1 for v in check_res["checks"].values() if v),
+                checks_failed=sum(1 for v in check_res["checks"].values() if not v),
+                cost_usd=0.0,
+                failure_reason=None,
+            )
+
+            pkg_path = f"programs/items/{CANDIDATE_PROGRAM_ID}/revisions/{CANDIDATE_REVISION_V1}"
+            rec_v1, files_v1 = build_library_package(
+                program_id=CANDIDATE_PROGRAM_ID,
+                revision=CANDIDATE_REVISION_V1,
+                semver="1.0.0",
+                title="Summarize item titles and count by state",
+                purpose="Collect bounded item titles and count by state across pages of items.list/1",
+                tags=["items", "summary", "read", "evolve01"],
+                use_cases=["summarize open tasks across pages", "summarize closed notes across pages"],
+                source_js=CANDIDATE_V1_JS,
+                input_schema=CANDIDATE_INPUT_SCHEMA,
+                output_schema=CANDIDATE_OUTPUT_SCHEMA,
+                requires=["items.list/1"],
+                budgets=limits,
+                authoring_basis="generated-reviewed",
+            )
+            valid_commit = lib_repo.commit_package(pkg_path, rec_v1, files_v1)
+            admitted = import_package(catalog, str(lib_repo.root), valid_commit, pkg_path, catalog_owner)
+            assert admitted["changed"] is True
+
+            served_mcp: dict[str, Any] | str = NOT_MEASURED
+            if include_served_mcp:
+                served_mcp = _verify_served_mcp_surface(
+                    gateway=gateway,
+                    auth=auth,
+                    bearer_token=alice_bearer,
+                    program_id=CANDIDATE_PROGRAM_ID,
+                    revision=CANDIDATE_REVISION_V1,
+                    contract_digest=admitted["contract_digest"],
+                    unadmitted_program_id="items.unadmitted_draft",
+                )
+
+            workload_cases = [
+                WorkloadCase("case-work-open", "work_tasks", "demo-work", "open", limit=4, page_size=2),
+                WorkloadCase("case-work-closed", "work_tasks", "demo-work", "closed", limit=3, page_size=1),
+                WorkloadCase("case-notes-open", "notes_items", "demo-notes", "open", limit=3, page_size=1),
+                WorkloadCase("case-notes-closed", "notes_items", "demo-notes", "closed", limit=3, page_size=1),
+            ]
+            assessment = evaluate_paired_workload(
+                catalog=catalog,
+                cat_path=cat_path,
+                gateway=gateway,
+                counter=counter,
+                actor=alice,
+                unauthorized_actor=bob,
+                datasets_dir=datasets_dir,
+                cases=workload_cases,
+                candidate_program_id=CANDIDATE_PROGRAM_ID,
+                candidate_revision=CANDIDATE_REVISION_V1,
+                candidate_contract_digest=admitted["contract_digest"],
+                candidate_code_digest=admitted["code_digest"],
+                development_attempts=[attempt_rec],
+                criteria=criteria_strict,
+                spool_dir=spool_dir,
+                central_store=central_store,
+                obs_since_seq=gap["obs_cutoff_h"],
+                producer_id=f"evolve01-owner-{owner_job_id}",
+            )
+            decision_outcome = decide_evolution_outcome(
+                assessment, criteria_strict, candidate_currently_active=False
+            )
+            assert decision_outcome["decision"] == "no_promotion"
+
+            owner_authority = LifecycleAuthority(
+                subject=owner_role,
+                scopes=(LIFECYCLE_MANAGE_SCOPE,),
+                verified=True,
+            )
+            arch_ev = catalog.apply_program_lifecycle_event(
+                CANDIDATE_PROGRAM_ID,
+                CANDIDATE_REVISION_V1,
+                action="archive",
+                event_seq=1,
+                contract_digest=admitted["contract_digest"],
+                authority=owner_authority,
+                reason=f"EVOLVE-01 owner tick ({owner_job_id}): honest no_promotion archival",
+            )
+            arch_lc = catalog.program_lifecycle(CANDIDATE_PROGRAM_ID, CANDIDATE_REVISION_V1)
+            assert arch_lc is not None and arch_lc["state"] == "archived"
+
+            decision_receipt = build_decision_receipt(
+                decision_outcome=decision_outcome,
+                candidate_program_id=CANDIDATE_PROGRAM_ID,
+                candidate_revision=CANDIDATE_REVISION_V1,
+                incumbent_program_id=INCUMBENT_PROGRAM_ID,
+                incumbent_revision=INCUMBENT_REVISION,
+                evidence_digests={
+                    "obs_gap_spool_sha256": gap["obs_spool_sha256"],
+                    "obs_gap_ack_manifest_digest": gap["obs_ack_manifest_digest"],
+                    "obs_assessment_spool_sha256": assessment["coverage"]["obs_spool_sha256"],
+                    "obs_assessment_ack_manifest_digest": assessment["coverage"]["obs_ack_manifest_digest"],
+                    "hypothesis_digest": hypothesis["hypothesis_digest"],
+                    "candidate_source_commit": valid_commit,
+                    "candidate_manifest_sha256": admitted["manifest_sha256"],
+                    "candidate_code_digest": admitted["code_digest"],
+                    "candidate_contract_digest": admitted["contract_digest"],
+                    "assessment_enrollment_digest": assessment["enrollment"]["enrollment_digest"],
+                    "assessment_digest": assessment["assessment_digest"],
+                },
+                archival_and_recovery={
+                    "immutable_revisions_preserved": True,
+                    "audit_evidence_retained": True,
+                    "archive_event_seq": arch_ev["event_seq"],
+                    "archive_event_digest": arch_ev["event_digest"],
+                    "final_program_lifecycle_state": arch_lc["state"],
+                },
+            )
+            obs_events_processed = int(assessment["coverage"]["obs_cutoff_h"])
+            return {
+                "decision": decision_outcome["decision"],
+                "cost_usd": 0.0,
+                "obs_seq_end": int(cp["last_obs_seq"]) + obs_events_processed,
+                "summary": {
+                    "candidate": f"{CANDIDATE_PROGRAM_ID}@{CANDIDATE_REVISION_V1}",
+                    "decision": decision_outcome["decision"],
+                    "decision_receipt_digest": decision_receipt["receipt_digest"],
+                    "assessment_digest": assessment["assessment_digest"],
+                    "hypothesis_digest": hypothesis["hypothesis_digest"],
+                    "candidate_contract_digest": admitted["contract_digest"],
+                    "candidate_code_digest": admitted["code_digest"],
+                    "obs_events_processed": obs_events_processed,
+                    "archive_event_digest": arch_ev["event_digest"],
+                    "final_program_lifecycle_state": arch_lc["state"],
+                    "served_mcp_check": served_mcp,
+                },
+            }
+
+    # Strictly pass now_epoch_s=None so BoundedEvolutionRunner uses real UTC wall clock.
+    tick_receipt = runner.run_tick(
+        target_scope=target_scope,
+        work_fn=_real_owner_work,
+        now_epoch_s=None,
+    )
+    assert tick_receipt["clock_mode"] == CLOCK_MODE_REAL_UTC
+    assert tick_receipt["injected_clock_used"] is False
+
+    checkpoint_exists_after = cp_path.exists()
+    checkpoint_sha256_after = _file_sha256(cp_path)
+    checkpoint_readback = runner.load_checkpoint()
+    checkpoint_readback_verified = (
+        checkpoint_exists_after
+        and checkpoint_sha256_after is not None
+        and checkpoint_sha256_after == tick_receipt["checkpoint_sha256"]
+        and checkpoint_readback["checkpoint_digest"] == tick_receipt["checkpoint_digest"]
+        and checkpoint_readback["job_id"] == owner_spec.job_id
+        and checkpoint_readback["owner_subject"] == owner_spec.owner_subject
+    )
+    completed_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    preliminary: dict[str, Any] = {
+        "schema": EVOLVE_REAL_OWNER_TICK_SCHEMA,
+        "custodium_version": __version__,
+        "profile": PROFILE,
+        "mode": "real_owner_tick",
+        "clock_mode": CLOCK_MODE_REAL_UTC,
+        "injected_clock_used": False,
+        "invoked_at_utc": invoked_at_utc,
+        "completed_at_utc": completed_at_utc,
+        "invoked_epoch_s": round(invoked_epoch_s, 6),
+        "owner_job": {
+            "job_id": owner_spec.job_id,
+            "owner_role": owner_spec.owner_subject,
+            "owner_subject": owner_spec.owner_subject,
+            "scheduler_mode": owner_spec.scheduler_mode,
+            "duplicate_scheduler_created": False,
+            "cadence_seconds": owner_spec.cadence_seconds,
+            "allowed_scopes": list(owner_spec.allowed_scopes),
+            "budget": asdict(owner_spec.budget),
+        },
+        "target_scope": target_scope,
+        "status": tick_receipt["status"],
+        "decision": tick_receipt["decision"],
+        "work_executed": tick_receipt["status"] == "completed",
+        "checkpoint_path": str(cp_path),
+        "checkpoint_existed_before": checkpoint_existed_before,
+        "checkpoint_exists_after": checkpoint_exists_after,
+        "checkpoint_sha256_before": checkpoint_sha256_before,
+        "checkpoint_sha256": checkpoint_sha256_after,
+        "checkpoint_digest": tick_receipt["checkpoint_digest"],
+        "checkpoint_readback_verified": checkpoint_readback_verified,
+        "checkpoint_state": checkpoint_readback,
+        "tick_receipt": tick_receipt,
+        "honest_not_measured_boundaries": {
+            "outer_agent_llm_calls": NOT_MEASURED,
+            "external_model_tokens_in": NOT_MEASURED,
+            "external_model_tokens_out": NOT_MEASURED,
+            "external_model_cost_usd": NOT_MEASURED,
+            "live_central_pg_obs_ingest": NOT_MEASURED,
+            "production_workload_generalization": NOT_CLAIMED,
+        },
+    }
+    blob = json.dumps(preliminary, sort_keys=True)
+    for tok in ephemeral_tokens:
+        assert tok not in blob
+    preliminary["secrets_present"] = False
+    preliminary["receipt_digest"] = _digest_obj(preliminary)
+    return preliminary
+
+
 def main(argv: list[str] | None = None) -> int:
     import logging
 
     for noisy in ("httpx", "httpcore", "mcp", "uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(
-        description="Run reproducible EVOLVE-01 4/4 bounded evolution qualification (synthetic local fixture)."
+        description="Run EVOLVE-01 bounded evolution qualification or a real-UTC-wall-clock owner-job tick."
     )
-    parser.add_argument("--out", type=str, default=None, help="Optional JSON file path to write the qualification receipt")
+    parser.add_argument("--out", type=str, default=None, help="Optional JSON file path to write the receipt")
     parser.add_argument("--skip-mcp-http", action="store_true", help="Skip served /mcp HTTP verification")
+    parser.add_argument(
+        "--real-clock",
+        action="store_true",
+        help="Execute real-owner-tick mode using real UTC system clock (time.time()/datetime.now(UTC); zero injected clock)",
+    )
+    parser.add_argument(
+        "--owner-job-id",
+        type=str,
+        default=None,
+        help="Existing admitted owner job ID to bind in real-owner-tick mode",
+    )
+    parser.add_argument(
+        "--owner-role",
+        type=str,
+        default=None,
+        help="Authorized owner role/subject to bind in real-owner-tick mode",
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        type=str,
+        default=None,
+        help="Persistent atomic checkpoint JSON file path for real-owner-tick mode",
+    )
+    parser.add_argument(
+        "--cadence-seconds",
+        type=int,
+        default=1800,
+        help="Finite cadence window in seconds between real owner ticks (default: 1800)",
+    )
+    parser.add_argument(
+        "--target-scope",
+        type=str,
+        default="items.list/1",
+        help="Target scope for real-owner-tick mode (default: items.list/1)",
+    )
     args = parser.parse_args(argv)
+
+    real_owner_mode = bool(
+        args.real_clock or args.owner_job_id or args.owner_role or args.checkpoint_path
+    )
+    if real_owner_mode:
+        missing = []
+        if not (args.owner_job_id and args.owner_job_id.strip()):
+            missing.append("--owner-job-id")
+        if not (args.owner_role and args.owner_role.strip()):
+            missing.append("--owner-role")
+        if not (args.checkpoint_path and args.checkpoint_path.strip()):
+            missing.append("--checkpoint-path")
+        if missing:
+            parser.error("real-owner-tick mode requires: " + ", ".join(missing))
+
+        receipt = run_evolve01_real_owner_tick(
+            owner_job_id=args.owner_job_id.strip(),
+            owner_role=args.owner_role.strip(),
+            checkpoint_path=args.checkpoint_path.strip(),
+            cadence_seconds=args.cadence_seconds,
+            target_scope=args.target_scope.strip(),
+            include_served_mcp=False,
+        )
+        rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+            print(
+                json.dumps(
+                    {
+                        "out": str(out_path),
+                        "mode": receipt["mode"],
+                        "owner_job_id": receipt["owner_job"]["job_id"],
+                        "owner_role": receipt["owner_job"]["owner_role"],
+                        "status": receipt["status"],
+                        "decision": receipt["decision"],
+                        "clock_mode": receipt["clock_mode"],
+                        "injected_clock_used": receipt["injected_clock_used"],
+                        "invoked_at_utc": receipt["invoked_at_utc"],
+                        "checkpoint_path": receipt["checkpoint_path"],
+                        "checkpoint_sha256": receipt["checkpoint_sha256"],
+                        "checkpoint_readback_verified": receipt["checkpoint_readback_verified"],
+                        "secrets_present": receipt["secrets_present"],
+                        "receipt_digest": receipt["receipt_digest"],
+                        "file_sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(rendered, end="")
+        return 0
 
     receipt = run_evolve01_qualification(include_served_mcp=not args.skip_mcp_http)
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"

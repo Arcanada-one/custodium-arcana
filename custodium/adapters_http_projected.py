@@ -2,8 +2,8 @@
 
 Implements the Custodium ``Adapter`` protocol (``invoke`` and ``reconcile``) for read-only
 HTTP/JSON endpoints whose raw payload must be bounded, parsed, and projected to a strictly
-bounded typed output before release (for example ``i10.atlas.get_node`` r2 and future
-aggregate readers such as ``cubrim.benchmark.get_aggregate``).
+bounded typed output before release (for example ``i10.atlas.get_node`` r2 and
+``cubrim.benchmark.get_overall`` v1).
 
 Security and operational invariants:
 - Reuses Custodium's registered-origin and route containment guards from ``custodium.adapters``
@@ -53,6 +53,7 @@ from .errors import (
     CustodiumError,
 )
 from .ports import CallContext
+from .schemas import strict_loads
 
 
 HTTP_PROJECTED_ADAPTER_KIND = "http_projected"
@@ -67,7 +68,7 @@ ABSOLUTE_MAX_OUTPUT_BYTES = 262_144  # 256 KiB
 I10_NODE_ID_RE = re.compile(r"^d[0-9]{2}(-[a-z0-9]{2,3}){0,4}$")
 I10_LOCALES: tuple[str, ...] = ("en", "ru", "zh")
 _SUPPORTED_PROJECTIONS: frozenset[str] = frozenset(
-    {"i10_atlas_node", "select_fields", "collection_aggregate"}
+    {"i10_atlas_node", "select_fields", "collection_aggregate", "cubrim_overall"}
 )
 _AGGREGATE_OPS: frozenset[str] = frozenset({"count", "sum", "min", "max", "mean"})
 
@@ -284,6 +285,9 @@ def check_http_projected_config(
         where=where,
         code=code,
     )
+    exact_status_200 = cfg.get("exact_status_200", False)
+    if type(exact_status_200) is not bool:
+        raise CustodiumError(code, f"{where}: exact_status_200 must be a boolean")
     projection = cfg.get("projection")
     if not isinstance(projection, dict) or projection.get("kind") not in _SUPPORTED_PROJECTIONS:
         raise CustodiumError(
@@ -312,6 +316,15 @@ def check_http_projected_config(
                     code,
                     f"{where}: aggregate metric op {spec['op']!r} requires a 'field' path",
                 )
+    elif kind == "cubrim_overall":
+        if not exact_status_200:
+            raise CustodiumError(code, f"{where}: cubrim_overall projection requires exact_status_200=true")
+        if cfg.get("auth") is not None:
+            raise CustodiumError(code, f"{where}: cubrim_overall projection does not permit auth")
+        if cfg.get("query"):
+            raise CustodiumError(code, f"{where}: cubrim_overall projection does not permit caller query slots")
+        if "{" in path or "}" in path:
+            raise CustodiumError(code, f"{where}: cubrim_overall projection does not permit caller path slots")
     user_agent = cfg.get("user_agent", "custodium/0.1")
     if not isinstance(user_agent, str) or not 1 <= len(user_agent) <= 128 or "\r" in user_agent or "\n" in user_agent:
         raise CustodiumError(code, f"{where}: user_agent must be a single-line string of 1-128 characters")
@@ -323,6 +336,7 @@ def check_http_projected_config(
         "max_retries": 0,
         "max_upstream_bytes": max_upstream_bytes,
         "max_output_bytes": max_output_bytes,
+        "exact_status_200": exact_status_200,
         "projection": projection,
         "user_agent": user_agent,
     }
@@ -585,6 +599,107 @@ def _project_collection_aggregate(
     return out
 
 
+def _validate_cubrim_overall_args(args: Any) -> None:
+    """Defense-in-depth validation matching cubrim.benchmark.get_overall v1 input_schema."""
+    if not isinstance(args, dict) or args:
+        raise CustodiumError(
+            INVALID_ARGUMENTS,
+            "cubrim.benchmark.get_overall accepts no input arguments",
+            upstream_code="invalid_input",
+        )
+
+
+def project_cubrim_overall(
+    payload: Any,
+    args: Mapping[str, Any],
+    spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Strict Cubrim-Brain C224 Option A projection for ``cubrim.benchmark.get_overall`` v1.
+
+    Projects ONLY ``aggregate_overall`` as a non-empty mapping of finite nonnegative numeric ratios
+    (or ``None`` for missing) with at least one measured numeric value, zero coercion or invented
+    values, and keys validated strictly against ``archiver_order`` from the same payload.
+    """
+    _ = spec
+    _validate_cubrim_overall_args(args)
+    if not isinstance(payload, Mapping):
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "upstream benchmark payload must be a JSON object",
+            upstream_code="upstream_malformed",
+        )
+    raw_order = payload.get("archiver_order")
+    if not isinstance(raw_order, list) or not raw_order:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "upstream benchmark payload is missing a non-empty archiver_order list",
+            upstream_code="upstream_malformed",
+        )
+    allowed_order: list[str] = []
+    allowed_set: set[str] = set()
+    for item in raw_order:
+        if (
+            not isinstance(item, str)
+            or not 1 <= len(item) <= 64
+            or item != item.strip()
+            or item in allowed_set
+        ):
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                "upstream archiver_order contains invalid or duplicate archiver names",
+                upstream_code="upstream_malformed",
+            )
+        allowed_set.add(item)
+        allowed_order.append(item)
+
+    raw_agg = payload.get("aggregate_overall")
+    if not isinstance(raw_agg, Mapping) or not raw_agg:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "upstream benchmark payload is missing a non-empty aggregate_overall object",
+            upstream_code="upstream_malformed",
+        )
+    for key in raw_agg:
+        if not isinstance(key, str) or key not in allowed_set:
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                "upstream aggregate_overall contains an archiver key not in archiver_order",
+                upstream_code="upstream_malformed",
+            )
+
+    projected_agg: dict[str, int | float | None] = {}
+    measured_count = 0
+    for key in allowed_order:
+        if key not in raw_agg:
+            continue
+        val = raw_agg[key]
+        if val is None:
+            projected_agg[key] = None
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                f"upstream aggregate_overall value for {key!r} must be a number or null",
+                upstream_code="upstream_malformed",
+            )
+        if not math.isfinite(val) or val < 0:
+            raise CustodiumError(
+                UPSTREAM_ERROR,
+                f"upstream aggregate_overall value for {key!r} must be finite and nonnegative",
+                upstream_code="upstream_malformed",
+            )
+        projected_agg[key] = val
+        measured_count += 1
+
+    if measured_count < 1:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "upstream aggregate_overall contains no measured numeric ratio",
+            upstream_code="upstream_malformed",
+        )
+    return {"aggregate_overall": projected_agg}
+
+
 class HttpProjectedReadAdapter:
     """Bounded read-only HTTP JSON projection adapter (``kind: "http_projected"``).
 
@@ -613,6 +728,8 @@ class HttpProjectedReadAdapter:
         # Defense-in-depth argument check before touching any secret or network socket.
         if projection["kind"] == "i10_atlas_node":
             _validate_i10_args(args)
+        elif projection["kind"] == "cubrim_overall":
+            _validate_cubrim_overall_args(args)
 
         path = cfg["path"]
         for name in list(args):
@@ -659,8 +776,14 @@ class HttpProjectedReadAdapter:
                 timeout=cfg["timeout_s"],
                 follow_redirects=False,
             ) as resp:
-                # Only 2xx is a result; 3xx redirects are never followed and their body is never read.
-                if not 200 <= resp.status_code < 300:
+                # Only 2xx is a result (or strictly HTTP 200 when exact_status_200 is enabled);
+                # 3xx redirects are never followed and their body is never read.
+                status_ok = (
+                    resp.status_code == 200
+                    if cfg["exact_status_200"]
+                    else 200 <= resp.status_code < 300
+                )
+                if not status_ok:
                     raise CustodiumError(
                         UPSTREAM_ERROR,
                         f"upstream returned HTTP {resp.status_code}",
@@ -701,7 +824,10 @@ class HttpProjectedReadAdapter:
             ) from None
 
         try:
-            payload = json.loads(buf.decode("utf-8"))
+            if projection["kind"] == "cubrim_overall":
+                payload = strict_loads(bytes(buf))
+            else:
+                payload = json.loads(buf.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise CustodiumError(
                 UPSTREAM_ERROR,
@@ -725,6 +851,8 @@ class HttpProjectedReadAdapter:
             projected = _project_select_fields(payload, args, projection)
         elif kind == "collection_aggregate":
             projected = _project_collection_aggregate(payload, args, projection)
+        elif kind == "cubrim_overall":
+            projected = project_cubrim_overall(payload, args, projection)
         else:  # pragma: no cover - guarded by check_http_projected_config
             raise CustodiumError(UPSTREAM_ERROR, f"unsupported projection kind {kind!r}")
 

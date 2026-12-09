@@ -4,7 +4,7 @@ Covers:
 - KC r2 (contract-place / kc.journal.list_published) via http_text (kc_atom_journal)
 - FoodAmmo v1/r3 (foodammo / foodammo.catalog.list_routes) via http_text (sitemap_routes)
 - Talomnia C437 rev 1 (talomnia / talomnia.roadmap.stage.get) via http_text (talomnia_roadmap_stage)
-- Cubrim rev 1 (cubrim / cubrim.benchmark.get_aggregate) via http_projected (collection_aggregate)
+- Cubrim Option A C224 v1 (cubrim / cubrim.benchmark.get_overall) via http_projected (cubrim_overall)
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from custodium.adapters_http_projected import (
     compute_operation_contract_digest,
     compute_operation_schema_digest,
     project_card_to_c154_descriptor,
+    project_cubrim_overall,
 )
 from custodium.adapters_http_text import (
     HTTP_TEXT_ADAPTER_KIND,
@@ -82,7 +83,7 @@ PRODUCER_CARDS: tuple[tuple[str, str, str], ...] = (
     ("kc.json", "contract-place", "kc.journal.list_published"),
     ("foodammo.json", "foodammo", "foodammo.catalog.list_routes"),
     ("talomnia.json", "talomnia", "talomnia.roadmap.stage.get"),
-    ("cubrim.json", "cubrim", "cubrim.benchmark.get_aggregate"),
+    ("cubrim.json", "cubrim", "cubrim.benchmark.get_overall"),
 )
 
 C154_INVARIANT_EDITS: tuple[tuple[str, object], ...] = (
@@ -160,6 +161,30 @@ def _cubrim_payload() -> dict:
         "task": "CUBR-v032-release-sync",
         "generated": "2026-07-24",
         "code_sha": "09ef2bbd00c359c5485a0ef4c6fd59f464382270+tag:v0.3.2",
+        "archiver_order": [
+            "cubrim",
+            "gzip",
+            "bzip2",
+            "xz",
+            "zstd",
+            "brotli",
+            "lz4",
+            "ppmd",
+            "7z",
+            "rar",
+        ],
+        "aggregate_overall": {
+            "7z": 0.23547607387132005,
+            "brotli": 0.24081734064279475,
+            "bzip2": 0.2670634871960059,
+            "cubrim": 0.1890065868409507,
+            "gzip": 0.33298831176263793,
+            "lz4": 0.38219584691608144,
+            "ppmd": 0.22859141249781206,
+            "rar": 0.25734831466827685,
+            "xz": 0.2344104966773245,
+            "zstd": 0.24903377506053992,
+        },
         "corpora": ["silesia", "enwik8", "canterbury"],
         "files": [
             {
@@ -169,32 +194,9 @@ def _cubrim_payload() -> dict:
                 "orig": 152089,
                 "cubrim_rank": 1,
                 "ratio": {"cubrim": 0.24, "zstd": 0.32, "xz": 0.31, "gzip": 0.35},
-            },
-            {
-                "corpus": "canterbury",
-                "file": "fields.c",
-                "type": "code",
-                "orig": 11150,
-                "cubrim_rank": 1,
-                "ratio": {"cubrim": 0.22, "zstd": 0.28, "xz": 0.29, "gzip": 0.30},
-            },
-            {
-                "corpus": "silesia",
-                "file": "nci",
-                "type": "database",
-                "orig": 33553445,
-                "cubrim_rank": 2,
-                "ratio": {"cubrim": 0.05, "zstd": 0.12, "xz": 0.10, "gzip": 0.18},
-            },
-            {
-                "corpus": "enwik8",
-                "file": "enwik8",
-                "type": "text",
-                "orig": 100000000,
-                "cubrim_rank": 1,
-                "ratio": {"cubrim": 0.19, "zstd": 0.25, "xz": 0.24, "gzip": 0.36},
-            },
+            }
         ],
+        "source": "arcanada_cubrim (cached benchmark snapshot)",
     }
 
 
@@ -301,6 +303,8 @@ def xproj_upstream():
             + "</body></html>"
         ).encode("utf-8"),
         "cubrim_json": _cubrim_payload(),
+        "cubrim_raw_body": b"{}",
+        "cubrim_raw_status": 200,
         "oversize_bytes": 32_768,
     }
 
@@ -339,6 +343,18 @@ def xproj_upstream():
                 return
             if u.path == "/api/world-benchmark":
                 body = json.dumps(state["cubrim_json"], ensure_ascii=False).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", body)
+                return
+            if u.path == "/fault/cubrim-raw":
+                self._send(int(state["cubrim_raw_status"]), "application/json; charset=utf-8", state["cubrim_raw_body"])
+                return
+            if u.path == "/fault/status":
+                code = int(q.get("code", "503"))
+                body = b"" if code == 204 else json.dumps(state["cubrim_json"], ensure_ascii=False).encode("utf-8")
+                self._send(code, "application/json; charset=utf-8", body)
+                return
+            if u.path == "/fault/cubrim-oversize-cl":
+                body = b'{"pad":"' + (b"a" * 1_048_577) + b'"}'
                 self._send(200, "application/json; charset=utf-8", body)
                 return
 
@@ -644,19 +660,7 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
                     idempotency_key="idem-cub-1",
                 ),
             )
-            cub_cant = await s.call_tool(
-                TOOL_NAMES[2],
-                _direct_request(ops["cubrim"], {"corpus": "canterbury"}, request_id="req-cub-cant"),
-            )
-            cub_miss = await s.call_tool(
-                TOOL_NAMES[2],
-                _direct_request(
-                    ops["cubrim"],
-                    {"corpus": "enwik8", "file_type": "image"},
-                    request_id="req-cub-miss",
-                ),
-            )
-            return tools, searches, describes, (kc_en, kc_zh, fa_all, fa_proj, tal_p1, tal_p2, cub_all, cub_cant, cub_miss)
+            return tools, searches, describes, (kc_en, kc_zh, fa_all, fa_proj, tal_p1, tal_p2, cub_all)
 
         tools, searches, describes, exec_results = asyncio.run(call_mcp(tokens_raw["alice"], positive_flow))
         assert tools == sorted(TOOL_NAMES)
@@ -673,7 +677,7 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
             assert upstream_url not in summary_json
             assert not re.search(r"https?://|\b[a-z0-9-]+\.(org|com|ai|net|place|group)\b", summary_json)
 
-        kc_en, kc_zh, fa_all, fa_proj, tal_p1, tal_p2, cub_all, cub_cant, cub_miss = exec_results
+        kc_en, kc_zh, fa_all, fa_proj, tal_p1, tal_p2, cub_all = exec_results
 
         # KC assertions
         kc_en_env = json.loads(kc_en.content[0].text)
@@ -722,27 +726,17 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
         assert tal_p2_env["result"]["revision"] == 3
         assert tal_p2_env["result"]["title_ru"] == RU_TITLE_P2
 
-        # Cubrim assertions
+        # Cubrim Option A C224 assertions (ONLY aggregate_overall projected)
         cub_all_env = json.loads(cub_all.content[0].text)
         assert cub_all_env["state"] == "succeeded"
         validators["cubrim"].validate(cub_all_env["result"])
-        assert cub_all_env["result"]["file_count"] == 4
-        assert cub_all_env["result"]["total_orig_bytes"] == 133716684.0
-        assert cub_all_env["result"]["cubrim_min_ratio"] == 0.05
-        assert cub_all_env["result"]["cubrim_max_ratio"] == 0.24
+        assert set(cub_all_env["result"].keys()) == {"aggregate_overall"}
+        expected_order = _cubrim_payload()["archiver_order"]
+        assert list(cub_all_env["result"]["aggregate_overall"].keys()) == expected_order
+        assert cub_all_env["result"]["aggregate_overall"]["cubrim"] == 0.1890065868409507
+        assert cub_all_env["result"]["aggregate_overall"]["gzip"] == 0.33298831176263793
 
-        cub_cant_env = json.loads(cub_cant.content[0].text)
-        assert cub_cant_env["state"] == "succeeded"
-        validators["cubrim"].validate(cub_cant_env["result"])
-        assert cub_cant_env["result"]["corpus"] == "canterbury"
-        assert cub_cant_env["result"]["file_count"] == 2
-        assert cub_cant_env["result"]["cubrim_mean_ratio"] == 0.23
-
-        cub_miss_err = _parse_mcp_error(cub_miss)
-        assert cub_miss_err["code"] == NOT_FOUND
-        assert cub_miss_err["details"]["upstream_code"] == "not_found"
-
-        assert len(upstream_state["requests"]) == 9
+        assert len(upstream_state["requests"]) == 7
         assert resolved_secrets == []
 
         # 2b. Pre-fetch revoked-grant denial across ALL 4 producers -> 0 upstream fetches!
@@ -751,7 +745,7 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
             "contract-place": {"locale": "en"},
             "foodammo": {},
             "talomnia": {"stage_id": "P1"},
-            "cubrim": {"corpus": "canterbury"},
+            "cubrim": {},
         }
 
         async def denied_all_flow(s: ClientSession):
@@ -824,9 +818,9 @@ def test_served_mcp_all_4_producers_positive_revocation_and_invalid_inputs(tmp_p
             ("talomnia", {"stage_id": "P6"}, INVALID_ARGUMENTS),
             ("talomnia", {}, ARGUMENTS_REQUIRED),
             ("talomnia", {"stage_id": "P1", "extra": 1}, INVALID_ARGUMENTS),
-            ("cubrim", {"corpus": "unknown"}, INVALID_ARGUMENTS),
-            ("cubrim", {"file_type": "video"}, INVALID_ARGUMENTS),
-            ("cubrim", {"corpus": "silesia", "extra": True}, INVALID_ARGUMENTS),
+            ("cubrim", {"corpus": "canterbury"}, INVALID_ARGUMENTS),
+            ("cubrim", {"extra": True}, INVALID_ARGUMENTS),
+            ("cubrim", {"url": "https://evil.example"}, INVALID_ARGUMENTS),
         ]
 
         async def invalid_input_flow(s: ClientSession):
@@ -997,6 +991,14 @@ def test_direct_adapter_refuses_invalid_inputs_before_any_http_request(xproj_ups
             adapter.invoke(tal_op, bad, ctx)
         assert ei.value.code == INVALID_ARGUMENTS
 
+    proj_adapter = HttpProjectedReadAdapter()
+    cub_op = _card_for_base("cubrim.json", upstream_url)["operations"][0]
+    for bad in ({"corpus": "silesia"}, {"extra": 1}, {"url": "https://evil.example"}):
+        with pytest.raises(CustodiumError) as ei:
+            proj_adapter.invoke(cub_op, bad, ctx)
+        assert ei.value.code == INVALID_ARGUMENTS
+        assert ei.value.details["upstream_code"] == "invalid_input"
+
     assert upstream_state["requests"] == []
 
 
@@ -1116,3 +1118,224 @@ def test_talomnia_extractor_c437_negative_cases():
 def test_unsafe_http_text_configs_fail_closed(bad_cfg):
     with pytest.raises(CustodiumError):
         check_http_text_config(bad_cfg, "test-http-text-config")
+
+
+# ---------------------------------------------------------------- 6. Cubrim C224 Option A strict controls
+@pytest.mark.parametrize("code", [201, 202, 204, 206, 400, 404, 500, 503])
+def test_cubrim_c224_rejects_any_non_200_including_201_204(xproj_upstream, code):
+    """Cubrim C224 requires exact HTTP 200; any other status (including 201/204) fails closed."""
+    upstream_url, _ = xproj_upstream
+    card = _card_for_base("cubrim.json", upstream_url, path="/fault/status", fixed_query={"code": str(code)})
+    op = card["operations"][0]
+    ctx = CallContext(actor=Actor("alice", "arcana"), invocation_id="inv-c-st", call_key="k-c-st", secrets=MemorySecrets({}))
+
+    with pytest.raises(CustodiumError) as ei:
+        HttpProjectedReadAdapter().invoke(op, {}, ctx)
+    assert ei.value.code == UPSTREAM_ERROR
+    assert ei.value.details["status"] == code
+    assert ei.value.details["upstream_code"] == "upstream_unavailable"
+
+
+def test_cubrim_c224_oversize_over_1mib_enforced_before_full_buffering(xproj_upstream):
+    """Upstream > 1 MiB (1048576 B) fails closed both on Content-Length and streaming before full buffering."""
+    upstream_url, _ = xproj_upstream
+    ctx = CallContext(actor=Actor("alice", "arcana"), invocation_id="inv-c-ov", call_key="k-c-ov", secrets=MemorySecrets({}))
+
+    # (a) Declared Content-Length > 1 MiB rejected immediately.
+    op_cl = _card_for_base("cubrim.json", upstream_url, path="/fault/cubrim-oversize-cl")["operations"][0]
+    with pytest.raises(CustodiumError) as ei_cl:
+        HttpProjectedReadAdapter().invoke(op_cl, {}, ctx)
+    assert ei_cl.value.code == UPSTREAM_ERROR
+    assert ei_cl.value.details["upstream_code"] == "upstream_malformed"
+    assert ei_cl.value.details["max_upstream_bytes"] == 1_048_576
+
+    # (b) Streaming > 1 MiB without Content-Length stops before buffering full 3 MiB stream.
+    bytes_yielded = 0
+    chunk_size = 65_536
+    total_stream_chunks = 48  # 3 MiB total if fully buffered
+
+    class CountingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal bytes_yielded
+            for _ in range(total_stream_chunks):
+                chunk = b" " * chunk_size
+                bytes_yielded += len(chunk)
+                yield chunk
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=CountingStream())
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+    op_stream = _load_card("cubrim.json")["operations"][0]
+    with pytest.raises(CustodiumError) as ei_st:
+        HttpProjectedReadAdapter(client=client).invoke(op_stream, {}, ctx)
+    assert ei_st.value.code == UPSTREAM_ERROR
+    assert ei_st.value.details["upstream_code"] == "upstream_malformed"
+    assert ei_st.value.details["max_upstream_bytes"] == 1_048_576
+    # Stopped strictly before full 3 MiB buffering (at first chunk crossing 1 MiB).
+    assert 1_048_576 < bytes_yielded <= 1_048_576 + chunk_size
+
+
+def test_cubrim_c224_projection_nullable_positive_and_malformed_negative_cases(xproj_upstream):
+    """Validates nullable missing ratio positive case and all C224 malformed payload negative cases."""
+    upstream_url, upstream_state = xproj_upstream
+    card = _card_for_base("cubrim.json", upstream_url, path="/fault/cubrim-raw")
+    op = card["operations"][0]
+    out_validator = jsonschema.Draft202012Validator(op["exec"]["output_schema"])
+    ctx = CallContext(actor=Actor("alice", "arcana"), invocation_id="inv-c-p", call_key="k-c-p", secrets=MemorySecrets({}))
+    adapter = HttpProjectedReadAdapter()
+
+    # Positive: nullable missing ratio + zero ratio + stripped extra upstream fields (no invented values).
+    valid_with_null = {
+        "task": "CUBR-v032-release-sync",
+        "generated": "2026-07-24",
+        "archiver_order": ["cubrim", "gzip", "rar"],
+        "aggregate_overall": {"cubrim": 0.189, "gzip": 0.0, "rar": None},
+        "files": [{"corpus": "silesia"}],
+        "timing_aggregate_overall": {"cubrim": {"compress_ms": 123}},
+    }
+    upstream_state["cubrim_raw_status"] = 200
+    upstream_state["cubrim_raw_body"] = json.dumps(valid_with_null).encode("utf-8")
+    res = adapter.invoke(op, {}, ctx)
+    out_validator.validate(res)
+    assert res == {"aggregate_overall": {"cubrim": 0.189, "gzip": 0.0, "rar": None}}
+    assert list(res["aggregate_overall"].keys()) == ["cubrim", "gzip", "rar"]
+
+    # Negative raw HTTP JSON payloads: invalid JSON, NaN, Infinity, -Infinity, duplicate key, non-object.
+    bad_raw_bodies = [
+        b"{not valid json",
+        b"[]",
+        b'"just a string"',
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":NaN}}',
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":Infinity}}',
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":-Infinity}}',
+        b'{"archiver_order":["cubrim"],"aggregate_overall":{"cubrim":0.2,"cubrim":0.3}}',
+        b"\xff\xfe",
+    ]
+    for raw_body in bad_raw_bodies:
+        upstream_state["cubrim_raw_body"] = raw_body
+        with pytest.raises(CustodiumError) as ei:
+            adapter.invoke(op, {}, ctx)
+        assert ei.value.code == UPSTREAM_ERROR
+        assert ei.value.details["upstream_code"] == "upstream_malformed"
+
+    # Negative structured payloads: unknown archiver key, all-null, negative, bool, string, missing/empty maps.
+    bad_payloads = [
+        {"archiver_order": ["cubrim", "gzip"], "aggregate_overall": {"cubrim": 0.19, "unknown_arch": 0.25}},
+        {"archiver_order": ["cubrim", "gzip"], "aggregate_overall": {"cubrim": None, "gzip": None}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {}},
+        {"archiver_order": ["cubrim"]},
+        {"aggregate_overall": {"cubrim": 0.19}},
+        {"archiver_order": [], "aggregate_overall": {"cubrim": 0.19}},
+        {"archiver_order": ["cubrim", "cubrim"], "aggregate_overall": {"cubrim": 0.19}},
+        {"archiver_order": [""], "aggregate_overall": {"": 0.19}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": -0.01}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": True}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": False}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": "0.19"}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": [0.19]}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": {"v": 0.19}}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": float("nan")}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": float("inf")}},
+        {"archiver_order": ["cubrim"], "aggregate_overall": {"cubrim": float("-inf")}},
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(CustodiumError) as ei:
+            project_cubrim_overall(payload, {}, {"kind": "cubrim_overall"})
+        assert ei.value.code == UPSTREAM_ERROR, payload
+        assert ei.value.details["upstream_code"] == "upstream_malformed", payload
+
+
+def test_cubrim_c224_output_over_4096_bytes_fails_closed(xproj_upstream):
+    """Projected aggregate_overall > 4096 UTF-8 bytes fails closed with BUDGET_EXCEEDED / result_too_large."""
+    upstream_url, upstream_state = xproj_upstream
+    card = _card_for_base("cubrim.json", upstream_url, path="/fault/cubrim-raw")
+    op = card["operations"][0]
+    ctx = CallContext(actor=Actor("alice", "arcana"), invocation_id="inv-c-big", call_key="k-c-big", secrets=MemorySecrets({}))
+
+    # 180 valid archiver entries (~6.5 KB projected JSON > 4096 B, well under 1 MiB upstream).
+    archivers = [f"archiver-{i:03d}-benchmark-entry" for i in range(180)]
+    big_payload = {
+        "archiver_order": archivers,
+        "aggregate_overall": {name: 0.25 for name in archivers},
+    }
+    upstream_state["cubrim_raw_status"] = 200
+    upstream_state["cubrim_raw_body"] = json.dumps(big_payload).encode("utf-8")
+
+    with pytest.raises(CustodiumError) as ei:
+        HttpProjectedReadAdapter().invoke(op, {}, ctx)
+    assert ei.value.code == BUDGET_EXCEEDED
+    assert ei.value.details["upstream_code"] == "result_too_large"
+    assert ei.value.details["max_output_bytes"] == 4096
+    assert ei.value.details["result_bytes"] > 4096
+
+
+@pytest.mark.parametrize(
+    "bad_cfg",
+    [
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/world-benchmark",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "projection": {"kind": "cubrim_overall"},
+        },
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/world-benchmark",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "exact_status_200": False,
+            "projection": {"kind": "cubrim_overall"},
+        },
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/world-benchmark",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "exact_status_200": "yes",
+            "projection": {"kind": "cubrim_overall"},
+        },
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/world-benchmark",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "exact_status_200": True,
+            "auth": {"secret_ref": "cubrim-token", "scheme": "Bearer"},
+            "projection": {"kind": "cubrim_overall"},
+        },
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/world-benchmark",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "exact_status_200": True,
+            "query": {"corpus": "corpus"},
+            "projection": {"kind": "cubrim_overall"},
+        },
+        {
+            "base_url": "https://cubrim.com",
+            "path": "/api/{slot}",
+            "timeout_s": 5,
+            "max_retries": 0,
+            "max_upstream_bytes": 1048576,
+            "max_output_bytes": 4096,
+            "exact_status_200": True,
+            "projection": {"kind": "cubrim_overall"},
+        },
+    ],
+)
+def test_cubrim_c224_unsafe_configs_fail_closed(bad_cfg):
+    with pytest.raises(CustodiumError):
+        check_http_projected_config(bad_cfg, "test-cubrim-config")

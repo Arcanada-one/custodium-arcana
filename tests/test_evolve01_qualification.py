@@ -17,8 +17,10 @@ Exercises all four frozen criteria for package EVOLVE-01:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import time
 from pathlib import Path
 
 import pytest
@@ -36,7 +38,9 @@ from custodium.evolve01 import (
     CANDIDATE_PROGRAM_ID,
     CANDIDATE_REVISION_V1,
     CANDIDATE_V1_JS,
+    CLOCK_MODE_REAL_UTC,
     DEFAULT_OWNER,
+    EVOLVE_REAL_OWNER_TICK_SCHEMA,
     INCUMBENT_PROGRAM_ID,
     INCUMBENT_REVISION,
     NOT_CLAIMED,
@@ -609,3 +613,127 @@ def test_evolve01_full_qualification_and_cli_receipt(tmp_path):
     assert nm["outer_agent_llm_calls"] == NOT_MEASURED
     assert nm["external_model_cost_usd"] == NOT_MEASURED
     assert nm["production_workload_generalization"] == NOT_CLAIMED
+
+
+def test_evolve01_1_real_wall_clock_owner_tick_cli_and_cadence_gate(tmp_path):
+    """Exercise real-UTC-wall-clock CLI mode bound to an admitted owner job and persistent checkpoint.
+
+    Tick 1 executes under real system UTC clock (no injected clock) and atomically writes
+    the checkpoint. Immediate tick 2 reads back the exact same checkpoint from disk and
+    enforces real wall-clock ``skipped_cadence`` without injecting any fake clock.
+    """
+    cp_path = tmp_path / "custodium-evolve" / "checkpoint.json"
+    tick1_out = tmp_path / "tick1-receipt.json"
+    tick2_out = tmp_path / "tick2-receipt.json"
+
+    owner_job_id = "pax-arcana-task-747-monitoring-tick"
+    owner_role = "Pax-Arcana"
+
+    t_before = time.time()
+    rc1 = evolve01_main(
+        [
+            "--real-clock",
+            "--owner-job-id",
+            owner_job_id,
+            "--owner-role",
+            owner_role,
+            "--checkpoint-path",
+            str(cp_path),
+            "--cadence-seconds",
+            "1800",
+            "--out",
+            str(tick1_out),
+        ]
+    )
+    t_after_tick1 = time.time()
+    assert rc1 == 0 and cp_path.exists() and tick1_out.exists()
+
+    cp_sha256_after_tick1 = hashlib.sha256(cp_path.read_bytes()).hexdigest()
+    r1 = json.loads(tick1_out.read_text(encoding="utf-8"))
+    assert r1["schema"] == EVOLVE_REAL_OWNER_TICK_SCHEMA
+    assert r1["mode"] == "real_owner_tick"
+    assert r1["clock_mode"] == CLOCK_MODE_REAL_UTC
+    assert r1["injected_clock_used"] is False
+    assert r1["tick_receipt"]["clock_mode"] == CLOCK_MODE_REAL_UTC
+    assert r1["tick_receipt"]["injected_clock_used"] is False
+    assert r1["owner_job"]["job_id"] == owner_job_id
+    assert r1["owner_job"]["owner_role"] == owner_role
+    assert r1["owner_job"]["owner_subject"] == owner_role
+    assert r1["owner_job"]["scheduler_mode"] == ADMITTED_SCHEDULER_MODE
+    assert r1["owner_job"]["duplicate_scheduler_created"] is False
+    assert r1["owner_job"]["cadence_seconds"] == 1800
+    assert r1["status"] == "completed"
+    assert r1["work_executed"] is True
+    assert r1["decision"] == "no_promotion"
+    assert r1["checkpoint_path"] == str(cp_path)
+    assert r1["checkpoint_existed_before"] is False
+    assert r1["checkpoint_exists_after"] is True
+    assert r1["checkpoint_sha256"] == cp_sha256_after_tick1
+    assert r1["tick_receipt"]["checkpoint_sha256"] == cp_sha256_after_tick1
+    assert r1["checkpoint_readback_verified"] is True
+    assert r1["checkpoint_state"]["runs_completed"] == 1
+    assert r1["checkpoint_state"]["job_id"] == owner_job_id
+    assert r1["checkpoint_state"]["owner_subject"] == owner_role
+    assert r1["invoked_at_utc"].endswith("Z")
+    assert r1["completed_at_utc"].endswith("Z")
+    assert r1["tick_receipt"]["tick_utc"].endswith("Z")
+    assert (t_before - 1.0) <= r1["invoked_epoch_s"] <= (t_after_tick1 + 1.0)
+    assert r1["secrets_present"] is False
+    assert r1["receipt_digest"] == _digest_obj({k: v for k, v in r1.items() if k != "receipt_digest"})
+
+    # Immediate second invocation using real UTC wall clock must enforce skipped_cadence
+    rc2 = evolve01_main(
+        [
+            "--real-clock",
+            "--owner-job-id",
+            owner_job_id,
+            "--owner-role",
+            owner_role,
+            "--checkpoint-path",
+            str(cp_path),
+            "--cadence-seconds",
+            "1800",
+            "--out",
+            str(tick2_out),
+        ]
+    )
+    assert rc2 == 0 and tick2_out.exists()
+
+    cp_sha256_after_tick2 = hashlib.sha256(cp_path.read_bytes()).hexdigest()
+    assert cp_sha256_after_tick2 == cp_sha256_after_tick1
+
+    r2 = json.loads(tick2_out.read_text(encoding="utf-8"))
+    assert r2["schema"] == EVOLVE_REAL_OWNER_TICK_SCHEMA
+    assert r2["clock_mode"] == CLOCK_MODE_REAL_UTC
+    assert r2["injected_clock_used"] is False
+    assert r2["tick_receipt"]["clock_mode"] == CLOCK_MODE_REAL_UTC
+    assert r2["tick_receipt"]["injected_clock_used"] is False
+    assert r2["status"] == "skipped_cadence"
+    assert r2["work_executed"] is False
+    assert r2["decision"] is None
+    assert r2["checkpoint_existed_before"] is True
+    assert r2["checkpoint_exists_after"] is True
+    assert r2["checkpoint_sha256_before"] == cp_sha256_after_tick1
+    assert r2["checkpoint_sha256"] == cp_sha256_after_tick1
+    assert r2["checkpoint_readback_verified"] is True
+    assert r2["checkpoint_state"]["runs_completed"] == 1
+    elapsed_s = r2["tick_receipt"]["work_summary"]["seconds_since_last_run"]
+    assert 0.0 <= elapsed_s < 1800.0
+    assert r2["secrets_present"] is False
+    assert r2["receipt_digest"] == _digest_obj({k: v for k, v in r2.items() if k != "receipt_digest"})
+
+    # Owner-job mismatch against existing checkpoint must fail closed
+    with pytest.raises(ValueError, match="does not match OwnerJobSpec"):
+        evolve01_main(
+            [
+                "--real-clock",
+                "--owner-job-id",
+                "other-unauthorized-job",
+                "--owner-role",
+                owner_role,
+                "--checkpoint-path",
+                str(cp_path),
+                "--cadence-seconds",
+                "1800",
+            ]
+        )
