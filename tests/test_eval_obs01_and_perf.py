@@ -470,6 +470,28 @@ def test_obs01_baseline_failure_is_retained_and_not_promoted(monkeypatch, kind):
     assert len(report["pre_enrollment"]["counterbalance_schedule"]) == 6
 
 
+def test_obs01_warmup_failure_is_retained_and_nothing_is_promoted(monkeypatch):
+    def fake_execute(self, actor, req):
+        raise OutcomeUnknown("warmup boom secret-token-xyz")
+
+    monkeypatch.setattr(Gateway, "execute", fake_execute)
+    report = _run_small()
+    acct = report["trial_accounting"]
+    assert report["comparison_status"] == "INCOMPLETE"
+    assert report["independent_goal_assessment"]["verdict"] == "FAIL"
+    assert acct["abort"] == "WARMUP_FAILURE_BOUNDED_ABORT"
+    assert acct["warmup_failure"] == {
+        "warmup_index": 0,
+        "arm": "typed_reuse",
+        "error_class": "OutcomeUnknown",
+        "invocation_id": "NOT_MEASURED",
+    }
+    assert (acct["scheduled"], acct["succeeded"], acct["failed"], acct["unattempted"]) == (6, 0, 0, 6)
+    assert report["fair_warm_comparison"]["delta"]["mean_ms"] == "NOT_MEASURED"
+    assert "secret-token-xyz" not in json.dumps(report)
+    assert report["obs01_telemetry"]["local_central_ingest_ack"]["status"] == "accepted"
+
+
 def test_obs01_reuse_failure_is_retained_with_invocation_ref_and_not_promoted(monkeypatch):
     real_execute = Gateway.execute
     state = {"n": 0}

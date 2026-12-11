@@ -605,10 +605,24 @@ def run_comparative_benchmark(
                         raise _TrialFailure("ReuseNotSucceeded", invocation_id=out.get("invocation_id"))
                     return dt, int(out["result"]), out
 
-                # Equalized warmup on both arms before measurement
+                # Equalized warmup on both arms before measurement. A warmup failure is retained too: no measured
+                # trial is attempted and the whole frozen schedule is recorded as unattempted.
+                warmup_failure: dict[str, Any] | None = None
                 for w in range(warmup):
-                    _run_baseline_once()
-                    _run_reuse_once(w)
+                    for warm_arm in ("baseline", "typed_reuse"):
+                        try:
+                            if warm_arm == "baseline":
+                                _run_baseline_once()
+                            else:
+                                _run_reuse_once(w)
+                        except Exception as exc:  # noqa: BLE001 - every failure must be accounted, never escape
+                            warmup_failure = {"warmup_index": w, "arm": warm_arm, **_failure_descriptor(exc)}
+                            if warm_arm != "baseline":
+                                inv = getattr(exc, "invocation_id", None)
+                                warmup_failure["invocation_id"] = inv if isinstance(inv, str) and inv else NOT_MEASURED
+                            break
+                    if warmup_failure is not None:
+                        break
 
                 pre_state = target.snapshot_state()
                 target.calls.clear()
@@ -626,7 +640,12 @@ def run_comparative_benchmark(
                 trial_records: list[dict[str, Any]] = []
                 schedule = list(manifest.counterbalance_schedule)
                 reuse_counter = 0
-                for pos, arm in enumerate(schedule):
+                if warmup_failure is not None:
+                    trial_records.extend(
+                        {"position": upos, "arm": "baseline" if a == "baseline" else "typed_reuse", "status": "unattempted"}
+                        for upos, a in enumerate(schedule)
+                    )
+                for pos, arm in enumerate(schedule if warmup_failure is None else []):
                     calls_before = len(target.calls)
                     rec: dict[str, Any] = {"position": pos, "arm": "baseline" if arm == "baseline" else "typed_reuse"}
                     try:
@@ -676,7 +695,14 @@ def run_comparative_benchmark(
                     "succeeded": n_succeeded,
                     "failed": n_failed,
                     "unattempted": n_unattempted,
-                    "abort": "NONE" if comparison_complete else "FIRST_FAILURE_BOUNDED_ABORT",
+                    "abort": (
+                        "NONE"
+                        if comparison_complete
+                        else "WARMUP_FAILURE_BOUNDED_ABORT"
+                        if warmup_failure is not None
+                        else "FIRST_FAILURE_BOUNDED_ABORT"
+                    ),
+                    "warmup_failure": warmup_failure,
                     "trials": trial_records,
                 }
 
