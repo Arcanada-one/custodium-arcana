@@ -407,3 +407,125 @@ def test_obs01_comparative_benchmark_cli_outputs_clean_json():
         )
         assert bad_proc.returncode == 2
         assert "invalid choice" in bad_proc.stderr
+
+
+# --- C177 failed-trial accounting: synthetic failure controls -------------------------------------------------------
+
+import httpx  # noqa: E402
+
+
+def _fail_baseline_get(monkeypatch, *, fail_on_call: int, exc_factory=None, status: int | None = None):
+    """Make the Nth direct-baseline GET (the one without an adapter `timeout` kwarg) fail."""
+    real_get = httpx.Client.get
+    state = {"n": 0}
+
+    def fake_get(self, url, *args, **kwargs):
+        if "timeout" not in kwargs:  # gateway HttpReadAdapter always passes timeout; direct baseline does not
+            state["n"] += 1
+            if state["n"] == fail_on_call:
+                if exc_factory is not None:
+                    raise exc_factory()
+                return httpx.Response(status, request=httpx.Request("GET", url), json={"error": "x"})
+        return real_get(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+
+def _run_small(**kw):
+    return eval_obs01.run_comparative_benchmark(trials=3, warmup=1, catalog_ops=10, include_mcp_http=False, **kw)
+
+
+def _assert_incomplete_not_promoted(report):
+    assert report["comparison_status"] == "INCOMPLETE"
+    assert report["independent_goal_assessment"]["verdict"] == "FAIL"
+    assert report["independent_goal_assessment"]["checks"]["all_scheduled_trials_attempted_and_succeeded"] is False
+    # failed outcomes never enter the success sample sets
+    acct = report["trial_accounting"]
+    assert acct["scheduled"] == 6
+    assert acct["succeeded"] + acct["failed"] + acct["unattempted"] == 6
+    assert acct["failed"] >= 1
+
+
+@pytest.mark.parametrize("kind", ["non200", "timeout"])
+def test_obs01_baseline_failure_is_retained_and_not_promoted(monkeypatch, kind):
+    if kind == "non200":
+        _fail_baseline_get(monkeypatch, fail_on_call=1 + 2, status=503)  # warmup=1, 2nd measured baseline call
+    else:
+        _fail_baseline_get(monkeypatch, fail_on_call=1 + 2, exc_factory=lambda: httpx.ReadTimeout("t/o sk-leak"))
+    report = _run_small()
+    _assert_incomplete_not_promoted(report)
+    acct = report["trial_accounting"]
+    failed = [t for t in acct["trials"] if t["status"] == "failed"]
+    assert len(failed) == 1 and failed[0]["arm"] == "baseline"
+    assert failed[0]["error_class"] in ("BaselineHttpStatus", "ReadTimeout")
+    # the fake transport raises before or instead of reaching the target: zero observed physical calls
+    assert failed[0]["physical_target_calls"] == 0
+    assert "sk-leak" not in json.dumps(report)
+    unattempted = [t for t in acct["trials"] if t["status"] == "unattempted"]
+    assert len(unattempted) == acct["unattempted"] > 0
+    assert all("latency_ms" not in t for t in unattempted)
+    # durable observations/spool still captured
+    assert report["obs01_telemetry"]["local_central_ingest_ack"]["status"] == "accepted"
+    # frozen schedule preserved
+    assert len(report["pre_enrollment"]["counterbalance_schedule"]) == 6
+
+
+def test_obs01_reuse_failure_is_retained_with_invocation_ref_and_not_promoted(monkeypatch):
+    real_execute = Gateway.execute
+    state = {"n": 0}
+
+    def fake_execute(self, actor, req):
+        state["n"] += 1
+        if state["n"] == 1 + 2:  # warmup=1 then 2nd measured reuse call
+            raise OutcomeUnknown("boom secret-token-xyz")
+        return real_execute(self, actor, req)
+
+    monkeypatch.setattr(Gateway, "execute", fake_execute)
+    report = _run_small()
+    _assert_incomplete_not_promoted(report)
+    failed = [t for t in report["trial_accounting"]["trials"] if t["status"] == "failed"]
+    assert len(failed) == 1 and failed[0]["arm"] == "typed_reuse"
+    assert failed[0]["error_class"] == "OutcomeUnknown"
+    # the injected exception carries no admitted invocation id, so the reference is explicitly unknown
+    assert failed[0]["invocation_id"] == "NOT_MEASURED"
+    assert "secret-token-xyz" not in json.dumps(report)
+    assert report["obs01_telemetry"]["facts_captured"] >= 1
+
+
+def test_obs01_diagnostic_failure_after_complete_pair_does_not_erase_comparison(monkeypatch):
+    real_execute = Gateway.execute
+
+    def fake_execute(self, actor, req):
+        if req["capability_request"]["request_id"].startswith("cold-diag"):
+            raise RuntimeError("diag failure")
+        return real_execute(self, actor, req)
+
+    monkeypatch.setattr(Gateway, "execute", fake_execute)
+    report = _run_small()
+    fw = report["fair_warm_comparison"]
+    assert fw["baseline"]["latency"]["n"] == 3 and fw["typed_reuse"]["latency"]["n"] == 3
+    assert report["trial_accounting"]["failed"] == 0
+    diag = report["cold_client_diagnostic"]
+    assert diag["status"] == "failed" and diag["error_class"] == "RuntimeError"
+    assert "diag failure" not in json.dumps(report)
+    assert report["obs01_telemetry"]["local_central_ingest_ack"]["status"] == "accepted"
+    # the pair itself is complete and verdict is not poisoned by the optional diagnostic
+    assert report["comparison_status"] == "COMPLETE"
+    assert report["independent_goal_assessment"]["verdict"] == "PASS"
+
+
+def test_obs01_normal_success_reports_complete_accounting():
+    report = _run_small()
+    assert report["comparison_status"] == "COMPLETE"
+    acct = report["trial_accounting"]
+    assert (acct["scheduled"], acct["succeeded"], acct["failed"], acct["unattempted"]) == (6, 6, 0, 0)
+    assert report["independent_goal_assessment"]["verdict"] == "PASS"
+    assert report["cold_client_diagnostic"]["status"] == "succeeded"
+    assert report["independent_goal_assessment"]["checks"]["all_scheduled_trials_attempted_and_succeeded"] is True
+
+
+def test_obs01_cli_prints_incomplete_receipt_on_failure(monkeypatch, capsys):
+    _fail_baseline_get(monkeypatch, fail_on_call=2, status=500)
+    rc = eval_obs01.main(["--trials", "3", "--warmup", "1", "--catalog-ops", "10", "--skip-mcp-http"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and out["comparison_status"] == "INCOMPLETE"

@@ -60,7 +60,7 @@ from .obs_export import (
 from .ports import Actor, FilePolicy, MemorySecrets
 from .server import create_app
 
-EVAL_SCHEMA = "custodium.obs01-comparative-eval/1"
+EVAL_SCHEMA = "custodium.obs01-comparative-eval/2"
 RUBRIC_VERSION = "obs01-4-rubric/1"
 NOT_MEASURED = "NOT_MEASURED"
 NOT_CLAIMED = "NOT_CLAIMED"
@@ -222,6 +222,7 @@ def assess_goal(
     pre_state: dict[str, Any],
     post_state: dict[str, Any],
     secret_leakage_detected: bool,
+    trial_accounting_complete: bool = True,
 ) -> dict[str, Any]:
     """Independent deterministic goal assessment against the pre-frozen rubric."""
     n = manifest.measured_trials
@@ -234,6 +235,7 @@ def assess_goal(
         "target_call_budget_reuse_exact": reuse_target_calls == n * manifest.budgets["max_target_calls_per_arm_trial"],
         "non_mutation_preserved": pre_state == post_state,
         "zero_secret_leakage": not secret_leakage_detected,
+        "all_scheduled_trials_attempted_and_succeeded": bool(trial_accounting_complete),
     }
     passed = all(checks.values())
     return {
@@ -479,6 +481,30 @@ def _measure_served_mcp_http(
         thread.join(timeout=5)
 
 
+class _TrialFailure(Exception):
+    """A measured trial that did not produce a valid success; carries only non-secret descriptors."""
+
+    def __init__(self, error_class: str, *, invocation_id: str | None = None, status_code: int | None = None) -> None:
+        super().__init__(error_class)
+        self.error_class = error_class
+        self.invocation_id = invocation_id
+        self.status_code = status_code
+
+
+def _failure_descriptor(exc: BaseException) -> dict[str, Any]:
+    """Secret-safe description of a failure: class and typed code only, never the message."""
+    if isinstance(exc, _TrialFailure):
+        out: dict[str, Any] = {"error_class": exc.error_class}
+        if exc.status_code is not None:
+            out["http_status"] = exc.status_code
+        return out
+    out = {"error_class": type(exc).__name__}
+    code = getattr(exc, "code", None)
+    if isinstance(code, str):
+        out["error_code"] = code
+    return out
+
+
 def run_comparative_benchmark(
     *,
     trials: int = 30,
@@ -565,7 +591,8 @@ def run_comparative_benchmark(
                         params={"peek": "true", "limit": "1"},
                         headers=base_headers,
                     )
-                    assert r.status_code == 200
+                    if r.status_code != 200:
+                        raise _TrialFailure("BaselineHttpStatus", status_code=r.status_code)
                     count_val = int(r.json()["count"])
                     return (time.perf_counter() - t0) * 1000.0, count_val
 
@@ -574,7 +601,8 @@ def run_comparative_benchmark(
                     t0 = time.perf_counter()
                     out = gw.execute(actor, req)
                     dt = (time.perf_counter() - t0) * 1000.0
-                    assert out["state"] == "succeeded"
+                    if out.get("state") != "succeeded":
+                        raise _TrialFailure("ReuseNotSucceeded", invocation_id=out.get("invocation_id"))
                     return dt, int(out["result"]), out
 
                 # Equalized warmup on both arms before measurement
@@ -593,49 +621,104 @@ def run_comparative_benchmark(
                 baseline_target_calls = 0
                 reuse_target_calls = 0
 
-                # Counterbalanced measured trials
+                # Counterbalanced measured trials. A failed trial is retained (never dropped, never a pass);
+                # the first failure bounds the run and the remaining scheduled trials are recorded as unattempted.
+                trial_records: list[dict[str, Any]] = []
+                schedule = list(manifest.counterbalance_schedule)
                 reuse_counter = 0
-                for arm in manifest.counterbalance_schedule:
+                for pos, arm in enumerate(schedule):
                     calls_before = len(target.calls)
-                    if arm == "baseline":
-                        dt, res = _run_baseline_once()
-                        baseline_ms.append(dt)
-                        baseline_results.append(res)
-                        baseline_target_calls += len(target.calls) - calls_before
-                    else:
-                        dt, res, env = _run_reuse_once(warmup + reuse_counter)
-                        reuse_counter += 1
-                        reuse_ms.append(dt)
-                        reuse_results.append(res)
-                        reuse_envelopes.append(env)
-                        reuse_target_calls += len(target.calls) - calls_before
+                    rec: dict[str, Any] = {"position": pos, "arm": "baseline" if arm == "baseline" else "typed_reuse"}
+                    try:
+                        if arm == "baseline":
+                            dt, res = _run_baseline_once()
+                            baseline_ms.append(dt)
+                            baseline_results.append(res)
+                        else:
+                            dt, res, env = _run_reuse_once(warmup + reuse_counter)
+                            reuse_counter += 1
+                            reuse_ms.append(dt)
+                            reuse_results.append(res)
+                            reuse_envelopes.append(env)
+                            rec["invocation_id"] = env.get("invocation_id", NOT_MEASURED)
+                        rec["status"] = "succeeded"
+                        rec["latency_ms"] = round(dt, 3)
+                    except Exception as exc:  # noqa: BLE001 - every failure must be accounted, never escape
+                        rec["status"] = "failed"
+                        rec.update(_failure_descriptor(exc))
+                        if arm != "baseline":
+                            inv = getattr(exc, "invocation_id", None)
+                            rec["invocation_id"] = inv if isinstance(inv, str) and inv else NOT_MEASURED
+                    finally:
+                        observed = len(target.calls) - calls_before
+                        rec["physical_target_calls"] = observed
+                        if arm == "baseline":
+                            baseline_target_calls += observed
+                        else:
+                            reuse_target_calls += observed
+                        trial_records.append(rec)
+                    if rec["status"] == "failed":
+                        for upos in range(pos + 1, len(schedule)):
+                            trial_records.append(
+                                {
+                                    "position": upos,
+                                    "arm": "baseline" if schedule[upos] == "baseline" else "typed_reuse",
+                                    "status": "unattempted",
+                                }
+                            )
+                        break
+                n_failed = sum(1 for t in trial_records if t["status"] == "failed")
+                n_unattempted = sum(1 for t in trial_records if t["status"] == "unattempted")
+                n_succeeded = sum(1 for t in trial_records if t["status"] == "succeeded")
+                comparison_complete = n_failed == 0 and n_unattempted == 0 and n_succeeded == len(schedule)
+                trial_accounting = {
+                    "scheduled": len(schedule),
+                    "succeeded": n_succeeded,
+                    "failed": n_failed,
+                    "unattempted": n_unattempted,
+                    "abort": "NONE" if comparison_complete else "FIRST_FAILURE_BOUNDED_ABORT",
+                    "trials": trial_records,
+                }
 
                 post_state = target.snapshot_state()
 
-                # Separate cold-client vs warm-client diagnostic (demonstrates connection-pool asymmetry)
+                # Separate cold-client vs warm-client diagnostic (optional; never erases a completed pair)
                 cold_samples: list[float] = []
-                for idx in range(min(5, trials)):
-                    cold_c = httpx.Client(follow_redirects=False, timeout=5)
-                    try:
-                        gw_cold = Gateway(
-                            catalog,
-                            policy,
-                            MemorySecrets({"synthetic-mailbox-token": sentinel_secret}),
-                            {"http": HttpReadAdapter(client=cold_c)},
-                        )
-                        t0 = time.perf_counter()
-                        out_c = gw_cold.execute(actor, _direct_request(op, "cold-diag", idx))
-                        cold_samples.append((time.perf_counter() - t0) * 1000.0)
-                        assert out_c["state"] == "succeeded"
-                    finally:
-                        cold_c.close()
+                cold_diag: dict[str, Any] = {"mode": "custodium_gateway_execute_fresh_client_per_call"}
+                if not comparison_complete:
+                    cold_diag["status"] = NOT_MEASURED
+                else:
+                    cold_diag["status"] = "succeeded"
+                    for idx in range(min(5, trials)):
+                        cold_c = httpx.Client(follow_redirects=False, timeout=5)
+                        try:
+                            gw_cold = Gateway(
+                                catalog,
+                                policy,
+                                MemorySecrets({"synthetic-mailbox-token": sentinel_secret}),
+                                {"http": HttpReadAdapter(client=cold_c)},
+                            )
+                            t0 = time.perf_counter()
+                            out_c = gw_cold.execute(actor, _direct_request(op, "cold-diag", idx))
+                            dt_c = (time.perf_counter() - t0) * 1000.0
+                            if out_c.get("state") != "succeeded":
+                                raise _TrialFailure("ColdDiagNotSucceeded", invocation_id=out_c.get("invocation_id"))
+                            cold_samples.append(dt_c)
+                        except Exception as exc:  # noqa: BLE001
+                            cold_diag["status"] = "failed"
+                            cold_diag.update(_failure_descriptor(exc))
+                            break
+                        finally:
+                            cold_c.close()
+                cold_diag["latency"] = summarize_latencies(cold_samples)
 
                 # Check secret non-leakage across envelopes, ledger rows, and observation facts
                 obs_facts = catalog.observations_since(0, limit=500)
-                sample_ledger = catalog.ledger_get(reuse_envelopes[-1]["invocation_id"])
+                last_env = reuse_envelopes[-1] if reuse_envelopes else None
+                sample_ledger = catalog.ledger_get(last_env["invocation_id"]) if last_env else None
                 leak_blob = json.dumps(
                     {
-                        "last_envelope": reuse_envelopes[-1],
+                        "last_envelope": last_env,
                         "last_ledger": sample_ledger,
                         "observations_sample": obs_facts[-6:],
                     },
@@ -654,19 +737,23 @@ def run_comparative_benchmark(
                     pre_state=pre_state,
                     post_state=post_state,
                     secret_leakage_detected=secret_leaked,
+                    trial_accounting_complete=comparison_complete,
                 )
 
                 # Optional served 3-tool MCP HTTP measurement
                 mcp_http_summary: dict[str, Any] | str = NOT_MEASURED
-                if include_mcp_http:
-                    mcp_http_summary = _measure_served_mcp_http(
-                        gw,
-                        auth,
-                        bearer,
-                        op,
-                        trials=min(15, trials),
-                        warmup=min(3, warmup),
-                    )
+                if include_mcp_http and comparison_complete:
+                    try:
+                        mcp_http_summary = _measure_served_mcp_http(
+                            gw,
+                            auth,
+                            bearer,
+                            op,
+                            trials=min(15, trials),
+                            warmup=min(3, warmup),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - optional diagnostic must not erase the pair
+                        mcp_http_summary = {"status": "failed", **_failure_descriptor(exc)}
             finally:
                 base_client.close()
                 gw_client.close()
@@ -720,19 +807,25 @@ def run_comparative_benchmark(
 
             base_stats = summarize_latencies(baseline_ms)
             reuse_stats = summarize_latencies(reuse_ms)
-            mean_delta_ms = round(reuse_stats["mean_ms"] - base_stats["mean_ms"], 3)
-            p50_delta_ms = round(reuse_stats["p50_ms"] - base_stats["p50_ms"], 3)
-            mean_delta_pct = (
-                round((mean_delta_ms / base_stats["mean_ms"]) * 100.0, 2)
-                if base_stats["mean_ms"] and base_stats["mean_ms"] > 0
-                else None
-            )
+            mean_delta_ms: Any = NOT_MEASURED
+            p50_delta_ms: Any = NOT_MEASURED
+            mean_delta_pct: Any = NOT_MEASURED
+            if comparison_complete:  # an incomplete comparison is never promoted to a delta
+                mean_delta_ms = round(reuse_stats["mean_ms"] - base_stats["mean_ms"], 3)
+                p50_delta_ms = round(reuse_stats["p50_ms"] - base_stats["p50_ms"], 3)
+                mean_delta_pct = (
+                    round((mean_delta_ms / base_stats["mean_ms"]) * 100.0, 2)
+                    if base_stats["mean_ms"] and base_stats["mean_ms"] > 0
+                    else None
+                )
 
             return {
                 "schema": EVAL_SCHEMA,
                 "custodium_version": __version__,
                 "profile": PROFILE,
                 "pre_enrollment": manifest.to_dict(),
+                "comparison_status": "COMPLETE" if comparison_complete else "INCOMPLETE",
+                "trial_accounting": trial_accounting,
                 "fair_warm_comparison": {
                     "baseline": {
                         "mode": "direct_bounded_http_get_warm",
@@ -751,10 +844,7 @@ def run_comparative_benchmark(
                         "mean_pct": mean_delta_pct,
                     },
                 },
-                "cold_client_diagnostic": {
-                    "mode": "custodium_gateway_execute_fresh_client_per_call",
-                    "latency": summarize_latencies(cold_samples),
-                },
+                "cold_client_diagnostic": cold_diag,
                 "served_mcp_http": mcp_http_summary,
                 "independent_goal_assessment": goal_assessment,
                 "obs01_telemetry": {
