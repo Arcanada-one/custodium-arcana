@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -267,7 +268,7 @@ def test_http_missing_malformed_and_unknown_bearer_token_401_zero_writes(pg_clus
     r_unknown = client.post(
         "/v1/obs/exports",
         json=batch,
-        headers={"Authorization": "Bearer completely-unknown-token-value"},
+        headers={"Authorization": f"Bearer {secrets.token_hex(16)}"},  # fresh unknown token: no token-shaped literal in the tree
     )
     assert r_unknown.status_code == 401
     assert r_unknown.json()["error"] == "unauthorized"
