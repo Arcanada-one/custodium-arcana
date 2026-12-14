@@ -4,8 +4,12 @@ WORKDIR /srv/app
 COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
 RUN pip install --no-cache-dir . && rm -rf /root/.cache
+# The catalog volume is initialised from this directory, so the service account owns it on first use.
+RUN mkdir -p /data && chown custodium:custodium /data
 USER custodium
-ENV CUSTODIUM_REVISION=unknown
+# The deploy broker passes the commit it checked out; /health reports it as the served revision.
+ARG BUILD_SHA=unknown
+ENV CUSTODIUM_REVISION=$BUILD_SHA
 EXPOSE 8790
 ENTRYPOINT ["custodium"]
 CMD ["--help"]

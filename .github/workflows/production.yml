@@ -1,0 +1,49 @@
+name: Production deploy
+
+# Every push to main deploys the production Custodium MCP gateway (custodium.arcanada.ai) through the root compose
+# broker on the production host. The runner supplies no content: it names the service and this commit, and the
+# broker refuses any commit that is not on origin/main, checks it out itself, builds with BUILD_SHA and starts it.
+# The job then requires /health to report this exact commit and an unauthenticated /mcp call to be refused (401).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custodium-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, Linux, X64, arcana-prod]
+    timeout-minutes: 25
+    steps:
+      - name: Sync broker checkout to this main commit
+        run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana sync "$GITHUB_SHA"
+
+      - name: Build image with BUILD_SHA
+        run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana build
+
+      - name: Activate
+        run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana up
+
+      - name: Verify served revision and authentication
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            rev="$(curl -fsS --max-time 3 http://127.0.0.1:8796/health 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("revision",""))' 2>/dev/null || true)"
+            [ "$rev" = "$GITHUB_SHA" ] && break
+            sleep 2
+          done
+          if [ "$rev" != "$GITHUB_SHA" ]; then
+            echo "served revision is '$rev', expected $GITHUB_SHA" >&2
+            sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana ps || true
+            sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana logs 100 || true
+            exit 1
+          fi
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' http://127.0.0.1:8796/mcp)"
+          [ "$code" = "401" ] || { echo "unauthenticated /mcp answered $code, expected 401" >&2; exit 1; }
+          echo "custodium serves $GITHUB_SHA; unauthenticated /mcp refused (401)"

@@ -1,0 +1,60 @@
+# Production Custodium MCP gateway behind https://custodium.arcanada.ai/mcp.
+#
+# Deployed only by the root compose broker from a commit on main (see .github/workflows/production.yml).
+# Not the fixture instance: no --fixtures, no synthetic projects. Authentication is TokenFileAuth over a file
+# that holds only sha256 digests of bearer tokens; authorization is a default-deny FilePolicy. Both files are
+# root-owned on the host and mounted read-only; the deploy refuses to start when either is missing rather than
+# letting Docker create an empty directory in its place. The catalog lives in a named volume.
+# No secrets map and no environment file: this release reads no upstream credential.
+services:
+  custodium:
+    container_name: custodium-arcana
+    build:
+      context: .
+      args:
+        BUILD_SHA: "${BUILD_SHA:-unknown}"
+    command:
+      - serve
+      - --catalog
+      - /data/catalog.db
+      - --policy
+      - /config/policy.json
+      - --tokens
+      - /config/tokens.json
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8790"
+    ports:
+      - "127.0.0.1:8796:8790"
+    volumes:
+      - custodium_data:/data
+      - type: bind
+        source: /etc/custodium-prod/policy.json
+        target: /config/policy.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/custodium-prod/tokens.json
+        target: /config/tokens.json
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8790/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  custodium_data:
