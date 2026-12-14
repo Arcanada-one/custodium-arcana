@@ -7,7 +7,8 @@ build
 tests
 specifications
 docs
-deploy
+deploy/*
+!deploy/oauth_pairs.json
 **/__pycache__
 .env
 .env.*

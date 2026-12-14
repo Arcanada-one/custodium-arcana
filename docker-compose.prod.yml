@@ -21,6 +21,8 @@ services:
       - /config/policy.json
       - --tokens
       - /config/tokens.json
+      - --oauth-pairs
+      - /srv/app/oauth_pairs.json
       - --host
       - 0.0.0.0
       - --port

@@ -16,7 +16,7 @@ from .bootstrap import fixtures_dir, load_tree
 from .catalog import INT64_MAX, OBSERVATION_PAGE_MAX, Catalog
 from .errors import CustodiumError
 from .gateway import Gateway
-from .ports import EnvSecrets, FilePolicy, TokenFileAuth
+from .ports import CompositeAuthPort, EnvSecrets, FilePolicy, TokenFileAuth
 
 AUTH_ARCANA_CONFIG_SCHEMA = "custodium.auth-arcana-config/1"
 
@@ -322,11 +322,22 @@ def _build_serve_runtime(args) -> tuple[Any, Gateway, Any]:
 
     tokens_path = getattr(args, "tokens", None)
     auth_arcana_cfg = getattr(args, "auth_arcana_config", None)
+    oauth_pairs_path = getattr(args, "oauth_pairs", None)
     if bool(tokens_path) == bool(auth_arcana_cfg):
         raise ValueError("serve requires exactly one of --tokens or --auth-arcana-config")
+    if oauth_pairs_path and not tokens_path:
+        raise ValueError("--oauth-pairs requires --tokens")
     if auth_arcana_cfg:
         auth_port, use_auth_backed_policy = load_auth_arcana_from_config(auth_arcana_cfg)
         gateway = _gateway(args, auth_port=auth_port, wrap_policy=use_auth_backed_policy)
+    elif oauth_pairs_path:
+        from .auth_arcana_port import AuthArcanaAuthPort, load_oauth_pairs_file
+
+        token_auth = TokenFileAuth(tokens_path)
+        oauth_cfg = load_oauth_pairs_file(oauth_pairs_path)
+        oauth_auth = AuthArcanaAuthPort(oauth_jwt=oauth_cfg)
+        auth_port = CompositeAuthPort(token_auth, oauth_auth)
+        gateway = _gateway(args)
     else:
         auth_port = TokenFileAuth(tokens_path)
         gateway = _gateway(args)
@@ -386,6 +397,10 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_group.add_argument(
         "--auth-arcana-config",
         help="JSON config for AuthArcanaAuthPort (verified bindings, live introspection, AuthBackedPolicy)",
+    )
+    srv.add_argument(
+        "--oauth-pairs",
+        help="optional JSON file enabling Auth Arcana OAuth PKCE JWT verification and RFC 9728 PRM alongside --tokens",
     )
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
     srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")

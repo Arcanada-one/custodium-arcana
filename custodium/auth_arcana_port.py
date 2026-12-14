@@ -16,8 +16,11 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -25,9 +28,239 @@ import httpx
 
 from .adapters import MAX_IDENTITY, check_base_url
 from .catalog import now
-from .ports import Actor, PolicyPort, actor_capabilities
+from .ports import Actor, PolicyPort, actor_capabilities, is_compact_jws
 
 _UNSET: Any = object()
+
+OAUTH_PAIRS_SCHEMA = "custodium-oauth-pairs/1"
+OAUTH_JWKS_HTTP_HEADERS = {"User-Agent": "custodium-arcana/0.3 (oauth-jwks)"}
+OAUTH_ALLOWED_ALGORITHMS: tuple[str, ...] = ("EdDSA", "RS256", "ES256")
+
+_OAUTH_FORBIDDEN_SECRET_KEYS = frozenset(
+    {
+        "bearer",
+        "token",
+        "raw_token",
+        "access_token",
+        "secret",
+        "password",
+        "api_key",
+        "authorization",
+        "private_key",
+        "client_secret",
+    }
+)
+
+_OAUTH_PAIRS_ALLOWED_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "issuer",
+        "audience",
+        "jwks_url",
+        "required_scope",
+        "scopes_supported",
+        "authorization_servers",
+        "resource_metadata_url",
+        "resource_documentation",
+        "realm",
+        "pairs",
+    }
+)
+
+_OAUTH_PAIR_REQUIRED_KEYS = frozenset({"client", "sub", "namespace", "actor_id", "admitted_by"})
+_OAUTH_PAIR_ALLOWED_KEYS = _OAUTH_PAIR_REQUIRED_KEYS | {"enabled"}
+
+
+@dataclass(frozen=True)
+class OAuthPair:
+    """Deterministic mapping from verified OAuth (client_id, sub) to a Custodium principal."""
+
+    client: str
+    sub: str
+    namespace: str
+    actor_id: str
+    admitted_by: str
+    enabled: bool = True
+
+    @property
+    def principal(self) -> str:
+        return f"{self.namespace}/{self.actor_id}"
+
+
+@dataclass(frozen=True)
+class OAuthJwtConfig:
+    """Configuration for Auth Arcana OAuth PKCE JWT verification and RFC 9728 PRM."""
+
+    issuer: str
+    audience: str
+    jwks_url: str
+    required_scope: str = "custodium:mcp"
+    scopes_supported: tuple[str, ...] = ("custodium:mcp", "offline_access")
+    authorization_servers: tuple[str, ...] = ()
+    resource_metadata_url: str = ""
+    resource_documentation: str = "https://github.com/Arcanada-one/custodium-arcana"
+    realm: str = "custodium"
+    pairs: Mapping[tuple[str, str], OAuthPair] = field(default_factory=dict)
+    jwks_cache_ttl_s: float = 3600.0
+
+    def protected_resource_metadata(self) -> dict[str, Any]:
+        return {
+            "resource": self.audience,
+            "authorization_servers": list(self.authorization_servers or (self.issuer,)),
+            "scopes_supported": list(self.scopes_supported),
+            "bearer_methods_supported": ["header"],
+            "resource_documentation": self.resource_documentation,
+        }
+
+    def www_authenticate(self) -> str:
+        if self.resource_metadata_url:
+            return f'Bearer realm="{self.realm}", resource_metadata="{self.resource_metadata_url}"'
+        return f'Bearer realm="{self.realm}"'
+
+
+def _oauth_scope_tokens(scope_claim: Any) -> tuple[str, ...] | None:
+    if isinstance(scope_claim, str):
+        parts = [s.strip() for s in scope_claim.split() if s.strip()]
+        return tuple(sorted(set(parts)))
+    if isinstance(scope_claim, (list, tuple)):
+        if any(not isinstance(s, str) or not s.strip() for s in scope_claim):
+            return None
+        return tuple(sorted({s.strip() for s in scope_claim}))
+    return None
+
+
+def _oauth_client_claim(claims: Mapping[str, Any]) -> str | None:
+    for key in ("client_id", "azp"):
+        val = claims.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def load_oauth_pairs_file(path: str | Path) -> OAuthJwtConfig:
+    """Load and strictly validate a repo-tracked ``oauth_pairs.json`` file.
+
+    Error messages name only the field or 1-based entry position, never the subject UUID.
+    """
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except ValueError:
+        raise ValueError("oauth pairs file is not valid JSON") from None
+    if not isinstance(doc, dict) or doc.get("schema") != OAUTH_PAIRS_SCHEMA:
+        raise ValueError(f"oauth pairs file must be an object with schema {OAUTH_PAIRS_SCHEMA!r}")
+
+    bad_top = sorted(_OAUTH_FORBIDDEN_SECRET_KEYS & {str(k).lower() for k in doc})
+    if bad_top:
+        raise ValueError(f"oauth pairs file must not contain secret keys: {', '.join(bad_top)}")
+    unknown_top = sorted(set(doc) - _OAUTH_PAIRS_ALLOWED_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(f"oauth pairs file contains unsupported keys: {', '.join(unknown_top)}")
+
+    issuer = doc.get("issuer")
+    if not isinstance(issuer, str) or not issuer.strip():
+        raise ValueError("oauth pairs file 'issuer' must be a non-empty string")
+    issuer = check_base_url(issuer.strip(), "oauth_pairs.issuer")
+
+    audience = doc.get("audience")
+    if not isinstance(audience, str) or not audience.strip():
+        raise ValueError("oauth pairs file 'audience' must be a non-empty string")
+    audience = audience.strip()
+
+    jwks_url = doc.get("jwks_url")
+    if not isinstance(jwks_url, str) or not jwks_url.strip():
+        raise ValueError("oauth pairs file 'jwks_url' must be a non-empty string")
+    jwks_url = check_base_url(jwks_url.strip(), "oauth_pairs.jwks_url")
+
+    required_scope = doc.get("required_scope", "custodium:mcp")
+    if not isinstance(required_scope, str) or not required_scope.strip():
+        raise ValueError("oauth pairs file 'required_scope' must be a non-empty string")
+    required_scope = required_scope.strip()
+
+    scopes_raw = doc.get("scopes_supported", [required_scope, "offline_access"])
+    if (
+        not isinstance(scopes_raw, list)
+        or not scopes_raw
+        or any(not isinstance(s, str) or not s.strip() for s in scopes_raw)
+    ):
+        raise ValueError("oauth pairs file 'scopes_supported' must be a non-empty list of strings")
+    scopes_supported = tuple(s.strip() for s in scopes_raw)
+
+    as_raw = doc.get("authorization_servers", [issuer])
+    if (
+        not isinstance(as_raw, list)
+        or not as_raw
+        or any(not isinstance(s, str) or not s.strip() for s in as_raw)
+    ):
+        raise ValueError("oauth pairs file 'authorization_servers' must be a non-empty list of strings")
+    authorization_servers = tuple(check_base_url(s.strip(), "oauth_pairs.authorization_servers") for s in as_raw)
+
+    resource_metadata_url = doc.get("resource_metadata_url", "")
+    if not isinstance(resource_metadata_url, str):
+        raise ValueError("oauth pairs file 'resource_metadata_url' must be a string")
+    resource_metadata_url = resource_metadata_url.strip()
+    if resource_metadata_url:
+        resource_metadata_url = check_base_url(resource_metadata_url, "oauth_pairs.resource_metadata_url")
+
+    resource_documentation = doc.get("resource_documentation", "https://github.com/Arcanada-one/custodium-arcana")
+    if not isinstance(resource_documentation, str) or not resource_documentation.strip():
+        raise ValueError("oauth pairs file 'resource_documentation' must be a non-empty string")
+    resource_documentation = resource_documentation.strip()
+
+    realm = doc.get("realm", "custodium")
+    if not isinstance(realm, str) or not realm.strip() or '"' in realm:
+        raise ValueError("oauth pairs file 'realm' must be a non-empty string without quotes")
+    realm = realm.strip()
+
+    pairs_raw = doc.get("pairs")
+    if not isinstance(pairs_raw, list):
+        raise ValueError("oauth pairs file 'pairs' must be a list")
+
+    pairs: dict[tuple[str, str], OAuthPair] = {}
+    for pos, entry in enumerate(pairs_raw, start=1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"oauth pairs entry #{pos} must be an object")
+        bad_keys = sorted(_OAUTH_FORBIDDEN_SECRET_KEYS & {str(k).lower() for k in entry})
+        if bad_keys:
+            raise ValueError(f"oauth pairs entry #{pos} must not contain secret keys: {', '.join(bad_keys)}")
+        unknown_keys = sorted(set(entry) - _OAUTH_PAIR_ALLOWED_KEYS)
+        if unknown_keys:
+            raise ValueError(f"oauth pairs entry #{pos} contains unsupported keys: {', '.join(unknown_keys)}")
+        missing_keys = sorted(_OAUTH_PAIR_REQUIRED_KEYS - set(entry))
+        if missing_keys:
+            raise ValueError(f"oauth pairs entry #{pos} missing required keys: {', '.join(missing_keys)}")
+        for k in _OAUTH_PAIR_REQUIRED_KEYS:
+            v = entry[k]
+            if not isinstance(v, str) or not v or v.strip() != v:
+                raise ValueError(f"oauth pairs entry #{pos} field {k!r} must be a trimmed non-empty string")
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"oauth pairs entry #{pos} field 'enabled' must be a boolean")
+        ns = _validate_identity_part(entry["namespace"], f"oauth pairs entry #{pos} namespace")
+        aid = _validate_identity_part(entry["actor_id"], f"oauth pairs entry #{pos} actor_id")
+        key = (entry["client"], entry["sub"])
+        if key in pairs:
+            raise ValueError(f"oauth pairs entry #{pos} duplicates an earlier (client, sub) pair")
+        pairs[key] = OAuthPair(
+            client=entry["client"],
+            sub=entry["sub"],
+            namespace=ns,
+            actor_id=aid,
+            admitted_by=entry["admitted_by"],
+            enabled=enabled,
+        )
+
+    return OAuthJwtConfig(
+        issuer=issuer,
+        audience=audience,
+        jwks_url=jwks_url,
+        required_scope=required_scope,
+        scopes_supported=scopes_supported,
+        authorization_servers=authorization_servers,
+        resource_metadata_url=resource_metadata_url,
+        resource_documentation=resource_documentation,
+        realm=realm,
+        pairs=MappingProxyType(pairs),
+    )
 
 
 def _token_digest(bearer: str) -> str:
@@ -164,6 +397,8 @@ class AuthArcanaAuthPort:
         default_audience: str = "custodium",
         allow_unregistered_introspection: bool = False,
         issuer_verifier: Callable[[Actor, PrincipalBinding | None], bool] | None = None,
+        oauth_jwt: OAuthJwtConfig | None = None,
+        jwks_client: Any = None,
     ) -> None:
         if introspection_url is not None:
             # Validate scheme/host safety up front (https, or http only on loopback; no userinfo/query/fragment).
@@ -182,6 +417,10 @@ class AuthArcanaAuthPort:
         self._default_audience = default_audience
         self._allow_unregistered_introspection = bool(allow_unregistered_introspection)
         self._issuer_verifier = issuer_verifier
+        self._oauth_jwt = oauth_jwt
+        self._injected_jwks_client = jwks_client
+        self._jwks_client: Any = None
+        self._jwks_fetched_at: float = 0.0
 
         self._lock = threading.RLock()
         self._bindings_by_digest: dict[str, PrincipalBinding] = {}
@@ -503,6 +742,100 @@ class AuthArcanaAuthPort:
             return None
         return seen
 
+    def protected_resource_metadata(self) -> dict[str, Any] | None:
+        if self._oauth_jwt is None:
+            return None
+        return self._oauth_jwt.protected_resource_metadata()
+
+    def www_authenticate(self) -> str:
+        if self._oauth_jwt is None:
+            return "Bearer"
+        return self._oauth_jwt.www_authenticate()
+
+    def _get_jwks_client(self) -> Any:
+        if self._injected_jwks_client is not None:
+            return self._injected_jwks_client
+        assert self._oauth_jwt is not None
+        with self._lock:
+            now_mono = time.monotonic()
+            if self._jwks_client is None or (now_mono - self._jwks_fetched_at) > self._oauth_jwt.jwks_cache_ttl_s:
+                from jwt import PyJWKClient
+
+                self._jwks_client = PyJWKClient(
+                    self._oauth_jwt.jwks_url,
+                    cache_keys=True,
+                    headers=OAUTH_JWKS_HTTP_HEADERS,
+                )
+                self._jwks_fetched_at = now_mono
+            return self._jwks_client
+
+    def _authenticate_oauth_jwt(self, tok: str, tdig: str) -> Actor | None:
+        """Validate an Auth Arcana OAuth PKCE compact JWS. Strictly fail-closed."""
+        cfg = self._oauth_jwt
+        if cfg is None or not is_compact_jws(tok):
+            return None
+        with self._lock:
+            if tdig in self._revoked_tokens:
+                return None
+        try:
+            import jwt
+
+            signing_key = self._get_jwks_client().get_signing_key_from_jwt(tok).key
+            claims = jwt.decode(
+                tok,
+                signing_key,
+                algorithms=list(OAUTH_ALLOWED_ALGORITHMS),
+                issuer=cfg.issuer,
+                audience=cfg.audience,
+                options={"require": ["exp", "iss", "aud", "sub"]},
+            )
+        except Exception:
+            return None
+
+        scopes = _oauth_scope_tokens(claims.get("scope"))
+        if scopes is None or cfg.required_scope not in scopes:
+            return None
+
+        client_id = _oauth_client_claim(claims)
+        sub_raw = claims.get("sub")
+        sub = sub_raw.strip() if isinstance(sub_raw, str) else ""
+        if not client_id or not sub:
+            return None
+
+        pair = cfg.pairs.get((client_id, sub))
+        if pair is None or not pair.enabled:
+            return None
+
+        with self._lock:
+            if tdig in self._revoked_tokens or pair.principal in self._revoked_principals:
+                return None
+
+        exp_raw = claims.get("exp")
+        if isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)):
+            return None
+        expires_at = datetime.fromtimestamp(float(exp_raw), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        binding_digest = hashlib.sha256(
+            json.dumps(
+                [pair.namespace, pair.actor_id, cfg.audience, client_id, tdig],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        actor = Actor(
+            actor_id=pair.actor_id,
+            namespace=pair.namespace,
+            audience=cfg.audience,
+            expires_at=expires_at,
+        )
+        return _attach_auth_attributes(
+            actor,
+            binding_epoch=1,
+            token_fp=tdig,
+            binding_digest=binding_digest,
+            scopes=scopes,
+        )
+
     def authenticate(self, bearer: str) -> Actor | None:
         """Authenticate a bearer token dynamically. Fails closed on unknown, revoked, expired,
         changed-binding, or wrong-identity callers."""
@@ -512,6 +845,9 @@ class AuthArcanaAuthPort:
         if not tok:
             return None
         tdig = _token_digest(tok)
+
+        if self._oauth_jwt is not None and is_compact_jws(tok):
+            return self._authenticate_oauth_jwt(tok, tdig)
 
         with self._lock:
             if tdig in self._revoked_tokens:

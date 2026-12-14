@@ -3,6 +3,7 @@ RUN useradd --system --uid 10001 --home /srv custodium
 WORKDIR /srv/app
 COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
+COPY deploy/oauth_pairs.json ./oauth_pairs.json
 RUN pip install --no-cache-dir . && rm -rf /root/.cache
 # The catalog volume is initialised from this directory, so the service account owns it on first use.
 RUN mkdir -p /data && chown custodium:custodium /data

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +99,49 @@ class TokenFileAuth:
             if now() >= exp:
                 return None
         return Actor(actor_id=rec["actor_id"], namespace=rec["namespace"], expires_at=exp)
+
+
+_COMPACT_JWS_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+
+
+def is_compact_jws(bearer: str) -> bool:
+    """Return True iff ``bearer`` has the strict 3-segment compact JWS shape."""
+    return isinstance(bearer, str) and bool(_COMPACT_JWS_RE.fullmatch(bearer))
+
+
+class CompositeAuthPort:
+    """Dispatch bearer authentication strictly by token shape (fail-closed, zero fallthrough).
+
+    - ``cst_`` prefix -> validated ONLY via ``token_auth`` (never falls through to OAuth).
+    - Compact JWS (3 dot-separated base64url segments) -> validated ONLY via ``oauth_auth``.
+    - Any other token shape -> fail closed (``None``) without invoking either backend.
+    """
+
+    def __init__(self, token_auth: AuthPort, oauth_auth: AuthPort) -> None:
+        self.token_auth = token_auth
+        self.oauth_auth = oauth_auth
+
+    def authenticate(self, bearer: str) -> Actor | None:
+        if not isinstance(bearer, str):
+            return None
+        tok = bearer.strip()
+        if not tok:
+            return None
+        if tok.startswith("cst_"):
+            return self.token_auth.authenticate(tok)
+        if is_compact_jws(tok):
+            return self.oauth_auth.authenticate(tok)
+        return None
+
+    def protected_resource_metadata(self) -> dict[str, Any] | None:
+        fn = getattr(self.oauth_auth, "protected_resource_metadata", None)
+        return fn() if callable(fn) else None
+
+    def www_authenticate(self) -> str:
+        fn = getattr(self.oauth_auth, "www_authenticate", None)
+        if callable(fn):
+            return fn()
+        return "Bearer"
 
 
 @dataclass

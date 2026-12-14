@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import json
 import os
+from collections.abc import Mapping
 from typing import Annotated, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -103,13 +104,26 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
     return mcp
 
 
+PRM_PATHS: tuple[str, ...] = (
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+)
+
+
 class BearerActor:
     """ASGI middleware: authenticate the bearer token through the AuthPort and bind the actor."""
 
-    def __init__(self, app, auth: AuthPort, open_paths: tuple[str, ...] = ("/health",)) -> None:
+    def __init__(
+        self,
+        app,
+        auth: AuthPort,
+        open_paths: tuple[str, ...] = ("/health",),
+        www_authenticate: str = "Bearer",
+    ) -> None:
         self.app = app
         self.auth = auth
         self.open_paths = open_paths
+        self.www_authenticate = www_authenticate
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["path"] in self.open_paths:
@@ -119,7 +133,11 @@ class BearerActor:
         if header[:7].lower() == "bearer ":
             actor = self.auth.authenticate(header[7:].strip())
         if actor is None:
-            resp = JSONResponse({"code": "UNAUTHENTICATED"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+            resp = JSONResponse(
+                {"code": "UNAUTHENTICATED"},
+                status_code=401,
+                headers={"WWW-Authenticate": self.www_authenticate},
+            )
             return await resp(scope, receive, send)
         token = _actor.set(actor)
         try:
@@ -134,18 +152,44 @@ def health_payload(gateway: Gateway) -> dict:
             "tools": list(TOOL_NAMES), "catalog_revision": gateway.catalog.catalog_revision()}
 
 
-def create_app(gateway: Gateway, auth: AuthPort) -> Starlette:
+def create_app(
+    gateway: Gateway,
+    auth: AuthPort,
+    *,
+    oauth_metadata: Mapping[str, Any] | None = None,
+    www_authenticate: str | None = None,
+) -> Starlette:
     mcp = build_mcp(gateway)
     mcp_app = mcp.streamable_http_app()
 
+    if oauth_metadata is None:
+        fn = getattr(auth, "protected_resource_metadata", None)
+        if callable(fn):
+            oauth_metadata = fn()
+    if www_authenticate is None:
+        fn = getattr(auth, "www_authenticate", None)
+        www_authenticate = fn() if callable(fn) else "Bearer"
+
     async def health(request):
         return JSONResponse(health_payload(gateway))
+
+    routes: list[Any] = [Route("/health", health, methods=["GET"])]
+    open_paths: tuple[str, ...] = ("/health",)
+    if oauth_metadata is not None:
+        prm_payload = dict(oauth_metadata)
+
+        async def prm(request):
+            return JSONResponse(prm_payload)
+
+        for prm_path in PRM_PATHS:
+            routes.append(Route(prm_path, prm, methods=["GET"]))
+        open_paths = ("/health",) + PRM_PATHS
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
         async with mcp.session_manager.run():
             yield
 
-    app = Starlette(routes=[Route("/health", health, methods=["GET"])] + list(mcp_app.routes), lifespan=lifespan)
-    app.add_middleware(BearerActor, auth=auth)
+    app = Starlette(routes=routes + list(mcp_app.routes), lifespan=lifespan)
+    app.add_middleware(BearerActor, auth=auth, open_paths=open_paths, www_authenticate=www_authenticate)
     return app

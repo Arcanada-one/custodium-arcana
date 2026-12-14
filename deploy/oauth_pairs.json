@@ -1,0 +1,34 @@
+{
+  "schema": "custodium-oauth-pairs/1",
+  "issuer": "https://auth.arcanada.ai",
+  "audience": "https://custodium.arcanada.ai/mcp",
+  "jwks_url": "https://auth.arcanada.ai/.well-known/jwks.json",
+  "required_scope": "custodium:mcp",
+  "scopes_supported": [
+    "custodium:mcp",
+    "offline_access"
+  ],
+  "authorization_servers": [
+    "https://auth.arcanada.ai"
+  ],
+  "resource_metadata_url": "https://custodium.arcanada.ai/.well-known/oauth-protected-resource",
+  "resource_documentation": "https://github.com/Arcanada-one/custodium-arcana",
+  "pairs": [
+    {
+      "client": "chatgpt-collective-mcp",
+      "sub": "019f5d38-c603-7e3d-8e9d-b0fd87ce52fb",
+      "namespace": "collective-2",
+      "actor_id": "kristy-cloud",
+      "enabled": true,
+      "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
+    },
+    {
+      "client": "claude-aether-pax",
+      "sub": "019f5d38-c603-7e3d-8e9d-b0fd87ce52fb",
+      "namespace": "aether",
+      "actor_id": "aether-pax",
+      "enabled": true,
+      "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
+    }
+  ]
+}
