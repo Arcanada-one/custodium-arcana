@@ -1,0 +1,107 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcanada",
+  "project_id": "collective-mailbox",
+  "title": "Collective Mailbox",
+  "purpose": "Agent mail of every collective (agent-mailbox service). Each caller acts only as its own mailbox agent.",
+  "owner_route": "arcanada/Custodium-Brain",
+  "operations": [
+    {
+      "operation_id": "mail.mailbox.whoami",
+      "version": "1",
+      "doc": {
+        "title": "Who am I in the Collective Mailbox",
+        "purpose": "Return the caller's own mailbox agent profile",
+        "description": "Reads GET /api/whoami with the caller's own mailbox credential. The answer is released only when its name equals the agent bound to the caller; otherwise the call fails closed. Read only, no mail is marked read.",
+        "tags": [
+          "mail",
+          "mailbox",
+          "collective",
+          "whoami",
+          "identity",
+          "read"
+        ],
+        "use_cases": [
+          "check which mailbox agent I am",
+          "verify my mailbox binding"
+        ],
+        "owner_route": "arcanada/Custodium-Brain"
+      },
+      "exec": {
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_seen": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "internal",
+        "direct_call": true,
+        "adapter": {
+          "kind": "http",
+          "config": {
+            "base_url": "https://collective.arcanada.ai",
+            "path": "/api/whoami",
+            "auth": {
+              "header": "Authorization",
+              "scheme": "Bearer",
+              "identity_field": "name",
+              "callers": {
+                "arcanada/Arcana-SWE": {
+                  "secret_ref": "mailbox.arcana-swe",
+                  "identity": "arcana-swe",
+                  "epoch": 1
+                },
+                "arcanada/Custodium-Brain": {
+                  "secret_ref": "mailbox.custodium-brain",
+                  "identity": "custodium-brain",
+                  "epoch": 1
+                },
+                "knowledge-collective/Agent-SWE": {
+                  "secret_ref": "mailbox.agent-swe",
+                  "identity": "agent-swe",
+                  "epoch": 1
+                },
+                "knowledge-collective/Agent-Brain": {
+                  "secret_ref": "mailbox.agent-brain",
+                  "identity": "agent-brain",
+                  "epoch": 1
+                }
+              }
+            },
+            "timeout_s": 10
+          }
+        }
+      }
+    }
+  ]
+}

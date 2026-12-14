@@ -1,0 +1,10 @@
+{
+  "schema": "custodium.seed/1",
+  "entries": [
+    {
+      "path": "projects/collective-mailbox.json",
+      "sha256": "49bce0391a24e91663b97035d64fc0f16f93e60ee53b3ecf2c12fd4fd444fb2e",
+      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 (collective-mailbox a593fa808b); code review of this file pending"
+    }
+  ]
+}
