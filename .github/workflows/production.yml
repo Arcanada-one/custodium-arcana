@@ -65,7 +65,6 @@ jobs:
           if [ "$rev" != "$GITHUB_SHA" ]; then
             echo "served revision is '$rev', expected $GITHUB_SHA" >&2
             sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana ps || true
-            sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana logs 100 || true
             exit 1
           fi
           code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' http://127.0.0.1:8796/mcp)"
