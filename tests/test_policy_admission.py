@@ -148,3 +148,46 @@ def test_committed_admission_record_is_well_formed_and_matches_the_policy_sha():
     rec = json.loads((PROD.parent / "POLICY-ADMISSION.json").read_text())
     assert set(rec) == {"sha256", "announced_in", "acked_by"}
     assert rec["sha256"] == hashlib.sha256(PROD.read_bytes()).hexdigest()
+
+
+# DEVIL N-5: a repeated key would let a later grant silently replace an earlier one, so the admitted bytes
+# could mean something other than what the reviewers read.
+DUP_POLICY = ('{"enforce_capabilities": true, "actors": {"a/b": {"projects": {"x": ["read"]}},'
+              ' "a/b": {"projects": {"x": ["read", "execute"]}}}}')
+
+
+def _admit_raw(tmp_path, raw):
+    p = tmp_path / "policy.json"
+    p.write_text(raw)
+    a = tmp_path / "admission.json"
+    a.write_text(json.dumps({"sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "announced_in": "t",
+                             "acked_by": ["DEVIL-Arcana", "Custodium-Brain"]}))
+    return p, a
+
+
+def test_duplicate_key_in_policy_refused(tmp_path):
+    p, a = _admit_raw(tmp_path, DUP_POLICY)
+    with pytest.raises(pa.PolicyRefused, match="not valid JSON"):
+        pa.verify(p, a)
+
+
+def test_duplicate_key_in_admission_refused(tmp_path):
+    p, a = _admit_raw(tmp_path, json.dumps({"enforce_capabilities": True, "actors": {}}))
+    rec = json.loads(a.read_text())
+    a.write_text(json.dumps(rec)[:-1] + ', "acked_by": ["DEVIL-Arcana", "Custodium-Brain"]}')
+    with pytest.raises(pa.PolicyRefused, match="unreadable"):
+        pa.verify(p, a)
+
+
+def test_filepolicy_load_refuses_duplicate_key(tmp_path):
+    p = tmp_path / "policy.json"
+    p.write_text(DUP_POLICY)
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        FilePolicy.load(p)
+
+
+def test_nested_non_duplicate_keys_still_load(tmp_path):
+    p, a = _admit_raw(tmp_path, '{"enforce_capabilities": true, "actors": {"a/b": {"projects": {"x": ["read"]}},'
+                                ' "c/d": {"projects": {"x": ["read"]}}}}')
+    _, policy = pa.verify(p, a)
+    assert sorted(policy["actors"]) == ["a/b", "c/d"]

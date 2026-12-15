@@ -17,6 +17,8 @@ import json
 import sys
 from pathlib import Path
 
+from .ports import _refuse_duplicate_keys
+
 REQUIRED_ACKS = frozenset({"DEVIL-Arcana", "Custodium-Brain"})
 _GRANT_KEYS = frozenset({"projects", "visible", "programs", "capabilities"})
 # Mirrors catalog.RISK_ORDER (a test keeps them equal). Kept literal so the CI step can run this file as a plain
@@ -42,7 +44,7 @@ class PolicyRefused(Exception):
 
 def _load_json(path: Path, what: str) -> object:
     try:
-        return json.loads(path.read_bytes())
+        return json.loads(path.read_bytes(), object_pairs_hook=_refuse_duplicate_keys)
     except (OSError, ValueError) as exc:
         raise PolicyRefused(f"{what} unreadable: {path}: {exc.__class__.__name__}") from None
 
@@ -85,7 +87,7 @@ def verify(policy_path: str | Path, admission_path: str | Path) -> tuple[str, di
     if sha != adm["sha256"]:
         raise PolicyRefused(f"policy sha256 {sha} does not match the admitted {adm['sha256']}")
     try:
-        policy = json.loads(raw)
+        policy = json.loads(raw, object_pairs_hook=_refuse_duplicate_keys)
     except ValueError:
         raise PolicyRefused("policy is not valid JSON") from None
     actors = policy.get("actors") if isinstance(policy, dict) else None

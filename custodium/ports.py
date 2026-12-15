@@ -18,6 +18,16 @@ from typing import Any, Protocol
 from .catalog import RISK_ORDER
 
 
+def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json object_pairs_hook: a repeated key would let a later grant silently replace an earlier one."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
 @dataclass(frozen=True)
 class Actor:
     actor_id: str
@@ -168,7 +178,7 @@ class FilePolicy:
 
     @classmethod
     def load(cls, path: str | Path) -> "FilePolicy":
-        data = json.loads(Path(path).read_text())
+        data = json.loads(Path(path).read_text(), object_pairs_hook=_refuse_duplicate_keys)
         return cls(
             actors=data.get("actors", {}),
             enforce_capabilities=bool(data.get("enforce_capabilities", False)),
