@@ -2,9 +2,11 @@
 #
 # Deployed only by the root compose broker from a commit on main (see .github/workflows/production.yml).
 # Not the fixture instance: no --fixtures, no synthetic projects. Authentication is TokenFileAuth over a file
-# that holds only sha256 digests of bearer tokens; authorization is a default-deny FilePolicy. Both files are
-# root-owned on the host and mounted read-only; the deploy refuses to start when either is missing rather than
-# letting Docker create an empty directory in its place. The catalog lives in a named volume.
+# that holds only sha256 digests of bearer tokens, a root-owned host file mounted read-only; the deploy refuses to
+# start when it is missing rather than letting Docker create an empty directory in its place. Authorization is a
+# default-deny FilePolicy committed as deploy/policy/prod-policy.json and baked into the image built from the
+# deployed commit; the entrypoint refuses to start unless POLICY-ADMISSION.json admits its exact sha256 with acks
+# from DEVIL-Arcana and Custodium-Brain (Condition A5). The catalog lives in a named volume.
 # No secrets map and no environment file: this release reads no upstream credential.
 services:
   custodium:
@@ -18,7 +20,7 @@ services:
       - --catalog
       - /data/catalog.db
       - --policy
-      - /config/policy.json
+      - /srv/app/policy/prod-policy.json
       - --tokens
       - /config/tokens.json
       - --oauth-pairs
@@ -31,12 +33,6 @@ services:
       - "127.0.0.1:8796:8790"
     volumes:
       - custodium_data:/data
-      - type: bind
-        source: /etc/custodium-prod/policy.json
-        target: /config/policy.json
-        read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: /etc/custodium-prod/tokens.json
         target: /config/tokens.json

@@ -5,6 +5,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
 COPY deploy/oauth_pairs.json ./oauth_pairs.json
 COPY deploy/seed ./seed
+COPY deploy/policy ./policy
 COPY --chmod=0755 deploy/entrypoint.sh ./entrypoint.sh
 RUN pip install --no-cache-dir . && rm -rf /root/.cache
 # The catalog volume is initialised from this directory, so the service account owns it on first use.

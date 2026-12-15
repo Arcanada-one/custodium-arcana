@@ -463,6 +463,54 @@ def test_pages_components_hidden_under_empty_default_deny_policy(tmp_path, pages
 
 # ---------------------------------------------------------------- Container entrypoint fail-closed wiring
 
+def admitted_policy_dir(tmp_path, acked=("DEVIL-Arcana", "Custodium-Brain")):
+    """A policy directory the A5 admission check accepts (or, with fewer acks, refuses)."""
+    import hashlib
+    import json
+    d = tmp_path / ("policy-" + "-".join(acked or ("none",)))
+    d.mkdir()
+    (d / "prod-policy.json").write_text('{"enforce_capabilities": true, "actors": {}}')
+    sha = hashlib.sha256((d / "prod-policy.json").read_bytes()).hexdigest()
+    (d / "POLICY-ADMISSION.json").write_text(json.dumps({"sha256": sha, "announced_in": "test", "acked_by": list(acked)}))
+    return d
+
+
+def test_entrypoint_refuses_to_serve_an_unadmitted_policy(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "served.txt"
+    fake_custodium = bin_dir / "custodium"
+    fake_custodium.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{marker}'\n")
+    fake_custodium.chmod(stat.S_IRWXU)
+    py_dir = str(Path(sys.executable).parent)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{py_dir}:{os.environ.get('PATH', '')}",
+        "CUSTODIUM_SEED_DIR": str(SEED),
+        "CUSTODIUM_POLICY_DIR": str(admitted_policy_dir(tmp_path, acked=("Custodium-Brain",))),
+    }
+    db = tmp_path / "c.db"
+    unacked = env["CUSTODIUM_POLICY_DIR"] + "/prod-policy.json"
+    res = subprocess.run([str(ENTRYPOINT), "serve", "--catalog", str(db), "--policy", unacked], env=env,
+                         capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "policy admission REFUSED" in res.stderr
+    assert not marker.exists()
+    assert not db.exists()
+
+    # N-1: an admitted policy directory does not cover a different --policy path, nor a missing one.
+    good = admitted_policy_dir(tmp_path)
+    other = tmp_path / "other.json"
+    other.write_text('{"actors": {"a/b": {"projects": {"x": ["privileged"]}}}}')
+    for extra in (["--policy", str(other)], [f"--policy={other}"], []):
+        res = subprocess.run([str(ENTRYPOINT), "serve", "--catalog", str(db), *extra],
+                             env={**env, "CUSTODIUM_POLICY_DIR": str(good)}, capture_output=True, text=True,
+                             check=False)
+        assert res.returncode == 1, extra
+        assert "--policy must be" in res.stderr
+        assert not marker.exists()
+
+
 def test_entrypoint_seeds_catalog_and_fails_closed_on_bad_seed(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -472,23 +520,26 @@ def test_entrypoint_seeds_catalog_and_fails_closed_on_bad_seed(tmp_path):
     fake_custodium.chmod(stat.S_IRWXU)
     # Put the active python interpreter's dir on PATH after fake bin_dir so `python3` finds custodium
     py_dir = str(Path(sys.executable).parent)
+    pdir = admitted_policy_dir(tmp_path)
+    pol = str(pdir / "prod-policy.json")
     env = {
         **os.environ,
         "PATH": f"{bin_dir}:{py_dir}:{os.environ.get('PATH', '')}",
         "CUSTODIUM_SEED_DIR": str(SEED),
+        "CUSTODIUM_POLICY_DIR": str(pdir),
     }
 
     # 1. Valid seed: entrypoint applies seed and hands off to `custodium serve ...`
     db_ok = tmp_path / "ok.db"
     res = subprocess.run(
-        [str(ENTRYPOINT), "serve", "--catalog", str(db_ok), "--policy", "/config/policy.json"],
+        [str(ENTRYPOINT), "serve", "--catalog", str(db_ok), "--policy", pol],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     assert res.returncode == 0, res.stderr
-    assert marker.read_text().strip() == f"serve --catalog {db_ok} --policy /config/policy.json"
+    assert marker.read_text().strip() == f"serve --catalog {db_ok} --policy {pol}"
     cat = Catalog(db_ok)
     assert cat.operation("collective-mailbox", "mail.mailbox.whoami") is not None
     assert cat.operation("pages-arcana", "pages.components") is not None
@@ -499,7 +550,7 @@ def test_entrypoint_seeds_catalog_and_fails_closed_on_bad_seed(tmp_path):
     marker.unlink()
     db_bad = tmp_path / "bad.db"
     res_bad = subprocess.run(
-        [str(ENTRYPOINT), "serve", f"--catalog={db_bad}", "--policy", "/config/policy.json"],
+        [str(ENTRYPOINT), "serve", f"--catalog={db_bad}", f"--policy={pol}"],
         env={**env, "CUSTODIUM_SEED_DIR": str(bad_seed)},
         capture_output=True,
         text=True,

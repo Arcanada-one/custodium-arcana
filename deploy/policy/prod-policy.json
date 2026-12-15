@@ -1,0 +1,8 @@
+{
+  "enforce_capabilities": true,
+  "actors": {
+    "arcanada/Arcana-SWE": {"projects": {"pages-arcana": ["read"]}},
+    "arcanada/Custodium-Brain": {"projects": {"pages-arcana": ["read"]}},
+    "knowledge-collective/DEVIL-Arcana": {"projects": {"pages-arcana": ["read"]}}
+  }
+}

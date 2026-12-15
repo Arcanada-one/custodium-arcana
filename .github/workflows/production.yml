@@ -25,12 +25,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       # Refuse to escalate from a runner that still holds the retired docker group, or through a broker that is not
       # root-owned 755 (A2-457). Vendored byte-identical from arcanada-workspace dev-tools/ci (blob 273ee95b).
       - name: Runner broker preflight (A2-457)
         run: scripts/ci/runner-broker-preflight.sh
         env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/arcanada-compose-broker }
+
+      # Condition A5: refuse before any privileged step unless the committed production policy matches its admitted
+      # sha256 with acks from DEVIL-Arcana and Custodium-Brain. The log shows the sha256 and the grant diff against
+      # the previous commit's policy (default-deny when it had none); no token is read. The container entrypoint
+      # repeats the same check on the image the broker builds, so a policy can only start from the deployed commit.
+      - name: Policy admission (A5)
+        run: |
+          set -euo pipefail
+          prev="${RUNNER_TEMP}/prev-policy.json"
+          git show HEAD^:deploy/policy/prod-policy.json > "$prev" 2>/dev/null || echo '{"actors": {}}' > "$prev"
+          python3 -I -B custodium/policy_admission.py deploy/policy/prod-policy.json \
+            deploy/policy/POLICY-ADMISSION.json --diff-against "$prev"
 
       - name: Sync broker checkout to this main commit
         run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana sync "$GITHUB_SHA"
