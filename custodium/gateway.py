@@ -69,6 +69,43 @@ def _admitted(schema: Any, what: str) -> Any:
 _UNSET: Any = object()
 
 
+def _schema_error_detail(err: Any) -> str:
+    """Return a value-free, secret-safe explanation of a JSON Schema validation error."""
+    v = err.validator
+    if v == "required":
+        msg = str(getattr(err, "message", ""))
+        if "'" in msg:
+            parts = msg.split("'")
+            if len(parts) >= 2 and parts[1]:
+                return f"missing required property '{parts[1]}'"
+        return "missing required property"
+    if v == "additionalProperties":
+        if isinstance(err.instance, dict) and isinstance(err.schema, dict):
+            allowed = set(err.schema.get("properties", ()))
+            extra = sorted(str(k) for k in err.instance if k not in allowed)
+            if extra:
+                return f"unexpected properties: {', '.join(extra[:8])}"
+        return "unexpected property"
+    if v == "type":
+        return f"expected type {err.validator_value}"
+    if v == "const":
+        return f"expected const {json.dumps(err.validator_value)}"
+    if v == "enum":
+        vals = err.validator_value if isinstance(err.validator_value, list) else [err.validator_value]
+        return f"expected one of {json.dumps(vals[:12])}"
+    if v in ("minLength", "maxLength", "minimum", "maximum", "pattern", "minItems", "maxItems"):
+        return f"{v}: {err.validator_value}"
+    return str(v)
+
+
+def _format_schema_errors(errors: list[Any], limit: int = 16) -> list[dict[str, str]]:
+    ordered = sorted(errors, key=lambda e: ("/".join(map(str, e.path)), str(e.validator), _schema_error_detail(e)))
+    return [
+        {"path": "/".join(map(str, e.path)), "rule": str(e.validator), "detail": _schema_error_detail(e)}
+        for e in ordered[:limit]
+    ]
+
+
 def _validate_args(schema: dict, args: Any, what: str) -> None:
     v = schemas.admitted_validator(schema, f"{what}: the stored schema is no longer admitted;", UNAVAILABLE)
     errors = sorted(v.iter_errors(args), key=lambda e: list(e.path))
@@ -83,7 +120,7 @@ def _validate_args(schema: dict, args: Any, what: str) -> None:
     if missing and len(missing) == len(errors):
         raise CustodiumError(ARGUMENTS_REQUIRED, f"{what}: required arguments are missing", missing=sorted(missing))
     raise CustodiumError(INVALID_ARGUMENTS, f"{what}: arguments do not match the declared schema",
-                         errors=[{"path": "/".join(map(str, e.path)), "rule": e.validator} for e in errors[:8]])
+                         errors=_format_schema_errors(errors))
 
 
 class Gateway:
@@ -257,6 +294,25 @@ class Gateway:
                                   "interface": ex.get("implements"), "direct_call": bool(ex.get("direct_call"))}
             if "input" in sections:
                 out["input_schema"] = ex["input_schema"]
+                if ex.get("direct_call"):
+                    out["execute_template"] = {
+                        "mode": "run",
+                        "capability_request": {
+                            "schema_version": "1",
+                            "request_id": "<unique-request-id>",
+                            "operation_id": op["operation_id"],
+                            "operation_version": op["version"],
+                            "contract_digest": op["contract_digest"],
+                            "context": {
+                                "project_id": pid,
+                                "environment": "production",
+                                "purpose": "<short reason for this call>",
+                            },
+                            "input": {},
+                            "mandate_ref": None,
+                            "trace_id": "<trace-id>",
+                        },
+                    }
             if "output" in sections:
                 out["output_schema"] = ex["output_schema"]
             if "effects" in sections:
@@ -344,7 +400,7 @@ class Gateway:
         errs = list(REQUEST_V1.iter_errors(cr))
         if errs:
             raise CustodiumError(INVALID_REQUEST, "capability_request does not match CapabilityRequest v1",
-                                 errors=[{"path": "/".join(map(str, e.path)), "rule": e.validator} for e in errs[:8]])
+                                 errors=_format_schema_errors(errs))
         pid = cr["context"]["project_id"]
         if pid not in self.policy.visible_projects(actor):
             raise CustodiumError(NOT_FOUND, "no visible object has this id")

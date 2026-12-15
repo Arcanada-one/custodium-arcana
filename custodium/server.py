@@ -26,8 +26,11 @@ from .ports import Actor, AuthPort
 
 INSTRUCTIONS = (
     "Custodium exposes registered project operations and reusable parameterized programs through three tools. "
-    "custodium.search finds candidates you are allowed to see; custodium.describe expands selected contract sections; "
-    "custodium.execute runs a program (or a direct-call operation) with typed arguments and handles status, resume and cancel. "
+    "custodium.search finds candidates you are allowed to see; custodium.describe expands selected contract sections "
+    "(including execute_template for direct-call operations); "
+    "custodium.execute runs a program (program_id + arguments) OR a direct-call operation (capability_request matching CapabilityRequest v1: "
+    "schema_version='1', request_id, operation_id [bare, without project prefix], operation_version, contract_digest, "
+    "context={project_id, environment, purpose}, input, mandate_ref [string or null], trace_id), and handles status, resume and cancel. "
     "A warm call needs one execute with the contract digest you already hold. Your identity comes from the connection, never from arguments."
 )
 
@@ -86,7 +89,14 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
         expected_contract_digest: Annotated[str | None, Field(description="The contract digest you hold; a changed contract returns STALE_CONTRACT.", max_length=80)] = None,
         idempotency_key: Annotated[str | None, Field(min_length=1, max_length=256)] = None,
         invocation_id: Annotated[str | None, Field(max_length=64)] = None,
-        capability_request: Annotated[dict[str, Any] | None, Field(description="A CapabilityRequest v1 for a direct-call operation.")] = None,
+        capability_request: Annotated[dict[str, Any] | None, Field(
+            description=(
+                "CapabilityRequest v1 for a direct-call operation (call custodium.describe first to get execute_template). "
+                "Required keys: schema_version ('1'), request_id, operation_id (bare op id without project_id prefix), "
+                "operation_version, contract_digest, context ({project_id, environment: 'production'|'test', purpose}), "
+                "input (object), mandate_ref (string or null), trace_id. Optional: idempotency_key."
+            )
+        )] = None,
     ) -> dict:
         a = who()
         req = {"mode": mode, "program_id": program_id, "revision": revision, "arguments": arguments,
@@ -99,7 +109,7 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
     mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
     mcp.add_tool(execute, name=TOOL_NAMES[2],
-                 description="Run a registered program with typed arguments, or check, resume or cancel an invocation.",
+                 description="Run a registered program (program_id + arguments) or a direct-call operation (capability_request; see custodium.describe execute_template), or check, resume or cancel an invocation.",
                  annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False, destructiveHint=True, openWorldHint=True))
     return mcp
 
