@@ -27,6 +27,13 @@ import sys
 from pathlib import Path
 
 from .catalog import Catalog
+from .doc_sanitize import (
+    DocSanitizationError,
+    sanitize_interface_body,
+    sanitize_program_manifest,
+    sanitize_project_card,
+)
+from .schemas import strict_loads
 
 MANIFEST = "SEED-MANIFEST.json"
 SCHEMA = "custodium.seed/1"
@@ -41,16 +48,23 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _strict_load_json(path: Path, label: str):
+    """Parse UTF-8 JSON strictly, refusing duplicate keys at any depth and non-finite constants (DEVIL N-6)."""
+    try:
+        return strict_loads(path.read_bytes())
+    except UnicodeDecodeError:
+        raise SeedRefused(f"{label} is not UTF-8") from None
+    except ValueError as exc:
+        raise SeedRefused(f"{label} is not strict JSON: {exc}") from None
+
+
 def verify(root: str | Path) -> list[dict]:
     """Check the seed tree against its manifest and return the admitted entries in registration order."""
     root = Path(root)
     mpath = root / MANIFEST
     if not mpath.is_file():
         raise SeedRefused(f"{MANIFEST} is missing")
-    try:
-        manifest = json.loads(mpath.read_text())
-    except ValueError:
-        raise SeedRefused(f"{MANIFEST} is not JSON") from None
+    manifest = _strict_load_json(mpath, MANIFEST)
     if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA or not isinstance(manifest.get("entries"), list):
         raise SeedRefused(f"{MANIFEST} is not a {SCHEMA} document")
     listed: dict[str, dict] = {}
@@ -84,14 +98,28 @@ def apply(catalog: Catalog, root: str | Path) -> dict:
     entry_paths = {x["path"] for x in entries}
     for e in entries:
         kind = e["path"].split("/")[0]
-        if kind == "projects":
-            card = json.loads((root / e["path"]).read_text())
+        if kind == "interfaces":
+            iface_body = _strict_load_json(root / e["path"], e["path"])
+            try:
+                sanitize_interface_body(iface_body)
+            except DocSanitizationError as exc:
+                raise SeedRefused(f"{e['path']}: {exc.message}") from None
+        elif kind == "projects":
+            card = _strict_load_json(root / e["path"], e["path"])
+            try:
+                sanitize_project_card(card)
+            except DocSanitizationError as exc:
+                raise SeedRefused(f"{e['path']}: {exc.message}") from None
             held = catalog.project(card.get("project_id", ""))
             if held is not None and held.get("state") != "active":
                 raise SeedRefused(f"project {card.get('project_id')!r} is {held.get('state')} in the catalog; "
                                   "the seed never brings it back")
         elif kind == "programs" and e["path"].endswith(".json"):
-            body = json.loads((root / e["path"]).read_text())
+            body = _strict_load_json(root / e["path"], e["path"])
+            try:
+                sanitize_program_manifest(body)
+            except DocSanitizationError as exc:
+                raise SeedRefused(f"{e['path']}: {exc.message}") from None
             src_name = body.get("source_file")
             if not isinstance(src_name, str) or not src_name:
                 raise SeedRefused(f"{e['path']}: missing source_file")
@@ -113,7 +141,7 @@ def apply(catalog: Catalog, root: str | Path) -> dict:
         kind = e["path"].split("/")[0]
         if kind == "programs" and not e["path"].endswith(".json"):
             continue  # a program source file; registered with its manifest
-        body = json.loads((root / e["path"]).read_text())
+        body = _strict_load_json(root / e["path"], e["path"])
         if kind == "interfaces":
             out = catalog.register_interface(body)
         elif kind == "projects":

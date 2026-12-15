@@ -4,6 +4,7 @@ WORKDIR /srv/app
 COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
 COPY deploy/oauth_pairs.json ./oauth_pairs.json
+COPY deploy/secrets-map.json ./secrets-map.json
 COPY deploy/seed ./seed
 COPY deploy/policy ./policy
 COPY --chmod=0755 deploy/entrypoint.sh ./entrypoint.sh

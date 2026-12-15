@@ -10,7 +10,31 @@ from custodium.ports import Actor, FilePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD = ROOT / "deploy" / "policy" / "prod-policy.json"
-GRANTED = ("arcanada/Arcana-SWE", "arcanada/Custodium-Brain", "knowledge-collective/DEVIL-Arcana")
+PAGES_GRANTED = (
+    "aether/aether-pax",
+    "arcanada/Arcana-SWE",
+    "arcanada/Custodium-Brain",
+    "collective-2/kristy-cloud",
+    "knowledge-collective/DEVIL-Arcana",
+    "knowledge-collective/pax-arcana",
+)
+MAILBOX_GRANTED = (
+    "aether/aether-pax",
+    "arcanada/Arcana-Brain",
+    "arcanada/Arcana-Design",
+    "arcanada/Arcana-SWE",
+    "arcanada/Custodium-Brain",
+    "collective-2/kristy-cloud",
+    "knowledge-collective/Agent-Brain",
+    "knowledge-collective/Agent-SWE",
+    "knowledge-collective/Bot-Brain",
+    "knowledge-collective/DEUS-Arcana",
+    "knowledge-collective/DEVIL-Arcana",
+    "knowledge-collective/KC-Brain",
+    "knowledge-collective/KC-SWE",
+    "knowledge-collective/Research-Arcana",
+    "knowledge-collective/pax-arcana",
+)
 
 
 def _write(tmp_path, policy, acked=("DEVIL-Arcana", "Custodium-Brain"), sha=None, **extra):
@@ -128,19 +152,25 @@ def test_main_refuses_with_rc_1(tmp_path, capsys):
     assert "REFUSED" in capsys.readouterr().err
 
 
-def test_committed_prod_policy_grants_only_pages_read_to_the_explicit_list():
+def test_committed_prod_policy_grants_only_admitted_projects_to_the_explicit_list():
     raw = PROD.read_text()
-    assert "*" not in raw and "collective-mailbox" not in raw
+    assert "*" not in raw
     policy = FilePolicy.load(PROD)
     assert policy.enforce_capabilities is True
-    assert sorted(policy.actors) == sorted(GRANTED)
-    for principal in GRANTED:
+    assert sorted(policy.actors) == sorted(MAILBOX_GRANTED)
+    for principal in MAILBOX_GRANTED:
         actor = _actor(principal)
-        assert policy.allows(actor, "pages-arcana", "read")
-        assert not policy.allows(actor, "pages-arcana", "write_reversible")
-        assert not policy.allows(actor, "collective-mailbox", "read")
-    outsider = _actor("arcanada/Arcana-Brain")
+        assert policy.allows(actor, "collective-mailbox", "read")
+        assert policy.allows(actor, "collective-mailbox", "write_reversible")
+        assert not policy.allows(actor, "collective-mailbox", "write_irreversible")
+        if principal in PAGES_GRANTED:
+            assert policy.allows(actor, "pages-arcana", "read")
+            assert not policy.allows(actor, "pages-arcana", "write_reversible")
+        else:
+            assert not policy.allows(actor, "pages-arcana", "read")
+    outsider = _actor("arcanada/Bot-SWE")
     assert not policy.allows(outsider, "pages-arcana", "read")
+    assert not policy.allows(outsider, "collective-mailbox", "read")
     assert policy.visible_projects(outsider) == set()
 
 

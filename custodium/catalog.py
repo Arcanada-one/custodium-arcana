@@ -22,6 +22,12 @@ import jsonschema
 
 from .digest import digest, digest_bytes
 from .schemas import admit as admit_schema
+from .doc_sanitize import (
+    doc_digest as sanitized_doc_digest,
+    sanitize_interface_body,
+    sanitize_program_manifest,
+    sanitize_project_card,
+)
 from .errors import (
     AUTHZ_DENIED, INCOMPATIBLE_OPERATION, INVALID_REQUEST, INVOCATION_CLAIMED, NOT_FOUND, STALE_CONTRACT,
     UNAVAILABLE, CustodiumError,
@@ -316,6 +322,7 @@ class Catalog:
 
     # ---------------------------------------------------------------- interfaces
     def register_interface(self, body: dict) -> dict:
+        sanitize_interface_body(body)
         iid = _check_id(body.get("interface_id"), "interface_id")
         _check_schema(body.get("input_schema"), "input_schema")
         if not isinstance(body.get("output_schema"), dict):
@@ -342,6 +349,7 @@ class Catalog:
 
     # ---------------------------------------------------------------- projects
     def register_project(self, card: dict) -> dict:
+        sanitize_project_card(card)
         """Publish a project card and its operations. Idempotent for unchanged content."""
         pid = _check_id(card.get("project_id"), "project_id")
         ns = _check_id(card.get("namespace"), "namespace")
@@ -371,19 +379,27 @@ class Catalog:
             adapter = ex.get("adapter")
             if not isinstance(adapter, dict) or not isinstance(adapter.get("kind"), str):
                 raise CustodiumError(INVALID_REQUEST, f"{oid}: exec.adapter.kind is required")
-            if adapter["kind"] == "http":
-                from .adapters import check_base_url  # local: adapters -> ports -> catalog at import time
-                from .adapters import check_path_template
+            if adapter["kind"] in ("http", "http_write"):
+                from .adapters import (  # local: adapters -> ports -> catalog at import time
+                    check_base_url,
+                    check_fixed_query,
+                    check_http_write_config,
+                    check_max_response_bytes,
+                    check_path_template,
+                )
                 cfg_ = adapter.get("config") if isinstance(adapter.get("config"), dict) else {}
                 check_base_url(cfg_.get("base_url"), f"{oid}: exec.adapter.config")
                 check_path_template(cfg_.get("path", ""), f"{oid}: exec.adapter.config")
-                from .adapters import check_fixed_query
                 check_fixed_query(cfg_, f"{oid}: exec.adapter.config")
+                check_max_response_bytes(cfg_, f"{oid}: exec.adapter.config")
+                if adapter["kind"] == "http_write":
+                    check_http_write_config(cfg_, f"{oid}: exec.adapter.config")
             auth = (adapter.get("config") or {}).get("auth") if isinstance(adapter.get("config"), dict) else None
             if isinstance(auth, dict):
                 from .adapters import check_personal_auth  # local: adapters -> ports -> catalog at import time
                 check_personal_auth(auth, oid)
-            prepared.append((oid, version, doc, ex, digest(doc), digest(ex)))
+            ddig = sanitized_doc_digest(doc, require_title_purpose=True, context=f"{oid}.doc")
+            prepared.append((oid, version, doc, ex, ddig, digest(ex)))
 
         card_body = {k: v for k, v in card.items() if k != "operations"}
         card_digest = digest(card)
@@ -531,6 +547,7 @@ class Catalog:
 
     # ---------------------------------------------------------------- programs
     def register_program(self, manifest: dict, source: str) -> dict:
+        sanitize_program_manifest(manifest)
         fam, rev, body, code_digest, contract = self._program_contract(manifest, source)
         with self._tx() as db:
             row = db.execute("SELECT contract_digest FROM programs WHERE program_id=? AND revision=?", (fam, rev)).fetchone()

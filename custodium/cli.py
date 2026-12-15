@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .adapters import FixtureAdapter, HttpReadAdapter
+from .adapters import HTTP_WRITE_ADAPTER_KIND, FixtureAdapter, HttpReadAdapter, HttpWriteAdapter
 from .adapters_http_projected import HTTP_PROJECTED_ADAPTER_KIND, HttpProjectedReadAdapter
 from .adapters_http_text import HTTP_TEXT_ADAPTER_KIND, HttpTextReadAdapter
 from .bootstrap import fixtures_dir, load_tree
@@ -300,6 +300,7 @@ def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gatew
     secrets = EnvSecrets(json.loads(Path(args.secrets_map).read_text()) if args.secrets_map else {})
     adapters: dict[str, object] = {
         "http": HttpReadAdapter(),
+        HTTP_WRITE_ADAPTER_KIND: HttpWriteAdapter(),
         HTTP_PROJECTED_ADAPTER_KIND: HttpProjectedReadAdapter(),
         HTTP_TEXT_ADAPTER_KIND: HttpTextReadAdapter(),
     }

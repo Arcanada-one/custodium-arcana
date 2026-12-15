@@ -3,8 +3,8 @@
   "entries": [
     {
       "path": "projects/collective-mailbox.json",
-      "sha256": "49bce0391a24e91663b97035d64fc0f16f93e60ee53b3ecf2c12fd4fd444fb2e",
-      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511)"
+      "sha256": "7b3c322b2324a5f080c0bb9dd9aa24bb32f59cd672c4be9555e2e1236579cf73",
+      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511); Mail M3 Stages A+B+C Wave 2"
     },
     {
       "path": "projects/pages-arcana.json",

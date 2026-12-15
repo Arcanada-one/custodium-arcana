@@ -7,7 +7,8 @@
 # default-deny FilePolicy committed as deploy/policy/prod-policy.json and baked into the image built from the
 # deployed commit; the entrypoint refuses to start unless POLICY-ADMISSION.json admits its exact sha256 with acks
 # from DEVIL-Arcana and Custodium-Brain (Condition A5). The catalog lives in a named volume.
-# No secrets map and no environment file: this release reads no upstream credential.
+# Upstream mailbox credentials live in a root:999 0640 host file mounted read-only at /config/mailbox-secrets.env
+# and mapped by /srv/app/secrets-map.json; docker inspect never holds raw tokens.
 services:
   custodium:
     container_name: custodium-arcana
@@ -15,6 +16,8 @@ services:
       context: .
       args:
         BUILD_SHA: "${BUILD_SHA:-unknown}"
+    environment:
+      CUSTODIUM_SECRETS_ENV_FILE: /config/mailbox-secrets.env
     command:
       - serve
       - --catalog
@@ -25,6 +28,8 @@ services:
       - /config/tokens.json
       - --oauth-pairs
       - /srv/app/oauth_pairs.json
+      - --secrets-map
+      - /srv/app/secrets-map.json
       - --host
       - 0.0.0.0
       - --port
@@ -36,6 +41,12 @@ services:
       - type: bind
         source: /etc/custodium-prod/tokens.json
         target: /config/tokens.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/custodium-prod/mailbox-secrets.env
+        target: /config/mailbox-secrets.env
         read_only: true
         bind:
           create_host_path: false

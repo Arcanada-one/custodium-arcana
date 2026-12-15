@@ -31,6 +31,11 @@ from .ports import Actor, CallContext
 
 
 MAX_IDENTITY = 256
+HTTP_WRITE_ADAPTER_KIND = "http_write"
+DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024
+MAX_CONFIGURED_RESPONSE_BYTES = 4 * 1024 * 1024
+HTTP_WRITE_METHODS = frozenset({"GET", "POST"})
+FORBIDDEN_SENDER_BODY_FIELDS = frozenset({"from_agent", "agent", "sender", "author", "created_by", "actor"})
 
 PATH_TEMPLATE = re.compile(r"(/([A-Za-z0-9_~!$&'()*+,;=:@.-]|\{[A-Za-z_][A-Za-z0-9_]*\})*)*")
 
@@ -111,6 +116,46 @@ def check_fixed_query(cfg: dict, where: str, code: str = INVALID_REQUEST) -> dic
     return dict(fixed)
 
 
+def check_max_response_bytes(cfg: dict, where: str, code: str = INVALID_REQUEST) -> int:
+    """Validate optional pre-parse response byte cap (default 512 KiB, hard max 4 MiB)."""
+    if "max_response_bytes" not in cfg:
+        return DEFAULT_MAX_RESPONSE_BYTES
+    val = cfg["max_response_bytes"]
+    if type(val) is not int or not (1 <= val <= MAX_CONFIGURED_RESPONSE_BYTES):
+        raise CustodiumError(
+            code,
+            f"{where}: max_response_bytes must be an integer from 1 to {MAX_CONFIGURED_RESPONSE_BYTES}",
+        )
+    return val
+
+
+def check_http_write_config(cfg: dict, where: str, code: str = INVALID_REQUEST) -> None:
+    """Validate http_write adapter configuration at registration and dispatch time."""
+    method = cfg.get("method", "POST")
+    if not isinstance(method, str) or method.upper() not in HTTP_WRITE_METHODS:
+        raise CustodiumError(code, f"{where}: method must be one of {sorted(HTTP_WRITE_METHODS)}")
+    check_max_response_bytes(cfg, where, code)
+    fwd = cfg.get("forward_idempotency_key", True)
+    if not isinstance(fwd, bool):
+        raise CustodiumError(code, f"{where}: forward_idempotency_key must be a boolean")
+    if "body_fields" in cfg:
+        bf = cfg["body_fields"]
+        if (
+            not isinstance(bf, list)
+            or any(not isinstance(k, str) or not k.strip() or k.strip() != k for k in bf)
+            or len(set(bf)) != len(bf)
+        ):
+            raise CustodiumError(code, f"{where}: body_fields must be a list of unique non-empty field names")
+        auth = cfg.get("auth")
+        if isinstance(auth, dict) and auth.get("callers") is not None:
+            bad = sorted(k for k in bf if k.casefold() in FORBIDDEN_SENDER_BODY_FIELDS)
+            if bad:
+                raise CustodiumError(
+                    code,
+                    f"{where}: personal-binding http_write body_fields must not expose caller-supplied sender keys: {bad}",
+                )
+
+
 def check_personal_auth(auth: dict, where: str) -> None:
     """Registration-time shape check of an auth block that binds credentials per caller (auth.callers)."""
     callers = auth.get("callers")
@@ -120,8 +165,17 @@ def check_personal_auth(auth: dict, where: str) -> None:
         raise CustodiumError(INVALID_REQUEST, f"{where}: auth may not carry both callers and a shared secret_ref")
     if not isinstance(callers, dict) or not callers:
         raise CustodiumError(INVALID_REQUEST, f"{where}: auth.callers must map principals to bindings")
-    if not isinstance(auth.get("identity_field", "name"), str):
-        raise CustodiumError(INVALID_REQUEST, f"{where}: auth.identity_field must be a string")
+    if not isinstance(auth.get("identity_field", "name"), str) or not auth.get("identity_field", "name"):
+        raise CustodiumError(INVALID_REQUEST, f"{where}: auth.identity_field must be a non-empty string")
+    if "identity_check_path" in auth:
+        icp = auth["identity_check_path"]
+        if not isinstance(icp, str) or not icp:
+            raise CustodiumError(INVALID_REQUEST, f"{where}: auth.identity_check_path must be a non-empty path")
+        check_path_template(icp, f"{where}: auth.identity_check_path")
+    if "response_identity_field" in auth:
+        rif = auth["response_identity_field"]
+        if not isinstance(rif, str) or not rif:
+            raise CustodiumError(INVALID_REQUEST, f"{where}: auth.response_identity_field must be a non-empty string")
     for principal, e in callers.items():
         ok = (isinstance(principal, str) and principal.count("/") == 1 and all(principal.split("/"))
               and isinstance(e, dict) and set(e) <= {"secret_ref", "identity", "epoch"}
@@ -168,8 +222,17 @@ def caller_binding(operation: dict, actor: Actor) -> dict | None:
     fp = hashlib.sha256(json.dumps([operation.get("project_id"), operation.get("operation_id"),
                                     str(cfg.get("base_url", "")).rstrip("/"), actor.principal, entry["identity"],
                                     entry.get("epoch", 0)]).encode()).hexdigest()
-    return {"secret_ref": entry["secret_ref"], "identity": entry["identity"], "fingerprint": fp,
-            "identity_field": auth.get("identity_field", "name")}
+    out: dict[str, Any] = {
+        "secret_ref": entry["secret_ref"],
+        "identity": entry["identity"],
+        "fingerprint": fp,
+        "identity_field": auth.get("identity_field", "name"),
+    }
+    if auth.get("identity_check_path"):
+        out["identity_check_path"] = auth["identity_check_path"]
+    if auth.get("response_identity_field"):
+        out["response_identity_field"] = auth["response_identity_field"]
+    return out
 
 
 class FixtureAdapter:
@@ -228,14 +291,176 @@ class FixtureAdapter:
         return (rec is not None, rec)
 
 
+def _extract_dotted_field(body: Any, dotted: str) -> Any:
+    """Extract a top-level or dotted field (e.g. ``task.assignee``) from a JSON object."""
+    cur = body
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _verify_identity(body: Any, *, field: str, expected: str) -> None:
+    seen = _extract_dotted_field(body, field)
+    if not isinstance(seen, str) or len(seen) > MAX_IDENTITY or seen != expected:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "the target answered as a different identity than the one bound to this caller; the answer was discarded",
+        )
+
+
+def _stream_bounded_json(
+    client: httpx.Client,
+    method: str,
+    target: httpx.URL,
+    *,
+    params: dict[str, str] | None,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None,
+    timeout_s: float,
+    max_response_bytes: int,
+    uncertain_on_post_failure: bool = False,
+) -> Any:
+    """Dispatch an HTTP request with follow_redirects=False, pre-parse response byte cap, and redacted errors."""
+    req_kwargs: dict[str, Any] = {
+        "params": params or None,
+        "headers": headers,
+        "timeout": timeout_s,
+        "follow_redirects": False,
+    }
+    if json_body is not None:
+        req_kwargs["json"] = json_body
+
+    try:
+        with client.stream(method, target, **req_kwargs) as resp:
+            status = resp.status_code
+            # Only 2xx is a result; never read or echo error/redirect response bodies (redacted error bodies).
+            if not 200 <= status < 300:
+                if uncertain_on_post_failure and status >= 500:
+                    raise OutcomeUnknown(f"upstream returned HTTP {status}; write outcome is unknown")
+                raise CustodiumError(UPSTREAM_ERROR, f"upstream returned HTTP {status}", status=status)
+            cl_raw = resp.headers.get("content-length")
+            if cl_raw is not None:
+                try:
+                    cl_val = int(cl_raw.strip())
+                except ValueError:
+                    cl_val = -1
+                if cl_val > max_response_bytes:
+                    if uncertain_on_post_failure:
+                        raise OutcomeUnknown(f"upstream response exceeded {max_response_bytes}-byte cap")
+                    raise CustodiumError(
+                        UPSTREAM_ERROR,
+                        f"upstream response exceeded {max_response_bytes}-byte cap",
+                        max_response_bytes=max_response_bytes,
+                    )
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_response_bytes:
+                    if uncertain_on_post_failure:
+                        raise OutcomeUnknown(f"upstream response exceeded {max_response_bytes}-byte cap")
+                    raise CustodiumError(
+                        UPSTREAM_ERROR,
+                        f"upstream response exceeded {max_response_bytes}-byte cap",
+                        max_response_bytes=max_response_bytes,
+                    )
+    except (CustodiumError, OutcomeUnknown):
+        raise
+    except httpx.HTTPError as exc:
+        if uncertain_on_post_failure:
+            raise OutcomeUnknown(f"upstream request failed after dispatch: {type(exc).__name__}") from None
+        raise CustodiumError(UPSTREAM_ERROR, f"upstream request failed: {type(exc).__name__}") from None
+
+    try:
+        return json.loads(bytes(buf).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        if uncertain_on_post_failure:
+            raise OutcomeUnknown("upstream returned non-JSON after write dispatch") from None
+        raise CustodiumError(UPSTREAM_ERROR, "upstream returned non-JSON") from None
+
+
+def _resolve_path_and_query(cfg: dict, args: dict) -> tuple[str, httpx.URL, dict[str, str]]:
+    base = check_base_url(cfg.get("base_url"), "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
+    path = check_path_template(cfg.get("path", ""), "registered operation", UPSTREAM_ERROR)
+    for name in list(args):
+        token = "{" + name + "}"
+        if token in path:
+            value = quote(str(args[name]), safe="")
+            if value in (".", "..", ""):
+                raise CustodiumError(UPSTREAM_ERROR, f"argument {name} cannot fill a path segment")
+            path = path.replace(token, value)
+    if "{" in path:
+        raise CustodiumError(UPSTREAM_ERROR, "a path parameter has no argument")
+    target = contained_target(base, path, UPSTREAM_ERROR)  # before any secret is resolved
+    fixed = check_fixed_query(cfg, "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
+    params: dict[str, str] = {}
+    for qname, arg in (cfg.get("query") or {}).items():
+        if arg in args and args[arg] is not None:
+            v = args[arg]
+            params[qname] = (
+                json.dumps(v) if isinstance(v, (dict, list)) else (str(v).lower() if isinstance(v, bool) else str(v))
+            )
+    params.update(fixed)  # last, and disjoint from the argument slots by registration
+    return base, target, params
+
+
+def _build_auth_headers(
+    operation: dict,
+    cfg: dict,
+    ctx: CallContext,
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    headers = {"Accept": "application/json", "User-Agent": "custodium/0.1"}
+    auth = cfg.get("auth")
+    personal = caller_binding(operation, ctx.actor) if auth else None
+    if auth:
+        try:
+            secret = ctx.secrets.resolve(personal["secret_ref"] if personal else auth["secret_ref"])
+        except KeyError:
+            raise CustodiumError(UNAVAILABLE, "the binding's secret reference could not be resolved") from None
+        scheme = auth.get("scheme")
+        headers[auth.get("header", "Authorization")] = f"{scheme} {secret}" if scheme else secret
+    return headers, personal
+
+
+def _preflight_personal_identity(
+    client: httpx.Client,
+    base: str,
+    headers: dict[str, str],
+    personal: dict[str, Any] | None,
+    *,
+    timeout_s: float,
+    max_response_bytes: int,
+) -> None:
+    """When ``auth.identity_check_path`` is set (e.g. ``/api/whoami``), verify bound identity BEFORE dispatch."""
+    if personal is None or not personal.get("identity_check_path"):
+        return
+    check_path = check_path_template(personal["identity_check_path"], "auth.identity_check_path", UPSTREAM_ERROR)
+    check_target = contained_target(base, check_path, UPSTREAM_ERROR)
+    check_body = _stream_bounded_json(
+        client,
+        "GET",
+        check_target,
+        params=None,
+        headers=headers,
+        json_body=None,
+        timeout_s=timeout_s,
+        max_response_bytes=min(max_response_bytes, 65536),
+        uncertain_on_post_failure=False,
+    )
+    _verify_identity(check_body, field=personal["identity_field"], expected=personal["identity"])
+
+
 class HttpReadAdapter:
     """GET from the base URL fixed at registration. Arguments fill only declared path and query slots.
 
     exec.adapter: {"kind": "http", "config": {"base_url": "https://host", "path": "/v1/items/{id}",
     "query": {"q": "query", "limit": "limit"}, "result": "items" (optional top-level key),
     "fixed_query": {"peek": "true"} (optional; sent on every request, never taken from arguments),
+    "max_response_bytes": 524288 (optional pre-parse response byte cap),
     "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "..."} (optional, shared), or
-    "auth": {"header": ..., "identity_field": "name", "callers": {"<namespace>/<actor>": {"secret_ref": "...",
+    "auth": {"header": ..., "identity_field": "name", "identity_check_path": "/api/whoami" (optional),
+             "callers": {"<namespace>/<actor>": {"secret_ref": "...",
              "identity": "<expected target identity>", "epoch": 1}}} (personal; see caller_binding),
     "timeout_s": 10}}
     """
@@ -248,55 +473,109 @@ class HttpReadAdapter:
         if ex["risk_class"] != "read":
             raise CustodiumError(UPSTREAM_ERROR, "the HTTP adapter performs reads only")
         cfg = ex["adapter"]["config"]
-        base = check_base_url(cfg.get("base_url"), "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
-        path = check_path_template(cfg.get("path", ""), "registered operation", UPSTREAM_ERROR)
-        for name in list(args):
-            token = "{" + name + "}"
-            if token in path:
-                value = quote(str(args[name]), safe="")
-                if value in (".", "..", ""):
-                    raise CustodiumError(UPSTREAM_ERROR, f"argument {name} cannot fill a path segment")
-                path = path.replace(token, value)
-        if "{" in path:
-            raise CustodiumError(UPSTREAM_ERROR, "a path parameter has no argument")
-        target = contained_target(base, path, UPSTREAM_ERROR)  # before any secret is resolved
-        fixed = check_fixed_query(cfg, "registered operation", UPSTREAM_ERROR)  # before any secret is resolved
-        params = {}
-        for qname, arg in (cfg.get("query") or {}).items():
-            if arg in args and args[arg] is not None:
-                v = args[arg]
-                params[qname] = json.dumps(v) if isinstance(v, (dict, list)) else (str(v).lower() if isinstance(v, bool) else str(v))
-        params.update(fixed)  # last, and disjoint from the argument slots by registration
-        headers = {"Accept": "application/json", "User-Agent": "custodium/0.1"}
-        auth = cfg.get("auth")
-        personal = caller_binding(operation, ctx.actor) if auth else None
-        if auth:
-            try:
-                secret = ctx.secrets.resolve(personal["secret_ref"] if personal else auth["secret_ref"])
-            except KeyError:
-                raise CustodiumError(UNAVAILABLE, "the binding's secret reference could not be resolved") from None
-            scheme = auth.get("scheme")
-            headers[auth.get("header", "Authorization")] = f"{scheme} {secret}" if scheme else secret
-        try:
-            # never follow a redirect, whatever client was injected: the registered URL is the only target the
-            # binding's credential is meant for
-            resp = self._client.get(target, params=params, headers=headers, timeout=cfg.get("timeout_s", 10),
-                                    follow_redirects=False)
-        except httpx.HTTPError as exc:
-            raise CustodiumError(UPSTREAM_ERROR, f"upstream request failed: {type(exc).__name__}") from None
-        # only a 2xx answer is a result; a 1xx/3xx answer carrying JSON is not one (its body is never read)
-        if not 200 <= resp.status_code < 300:
-            raise CustodiumError(UPSTREAM_ERROR, f"upstream returned HTTP {resp.status_code}", status=resp.status_code)
-        try:
-            body = resp.json()
-        except ValueError:
-            raise CustodiumError(UPSTREAM_ERROR, "upstream returned non-JSON") from None
+        max_bytes = check_max_response_bytes(cfg, "registered operation", UPSTREAM_ERROR)
+        base, target, params = _resolve_path_and_query(cfg, args)
+        headers, personal = _build_auth_headers(operation, cfg, ctx)
+        timeout_s = cfg.get("timeout_s", 10)
+        _preflight_personal_identity(
+            self._client,
+            base,
+            headers,
+            personal,
+            timeout_s=timeout_s,
+            max_response_bytes=max_bytes,
+        )
+        body = _stream_bounded_json(
+            self._client,
+            "GET",
+            target,
+            params=params,
+            headers=headers,
+            json_body=None,
+            timeout_s=timeout_s,
+            max_response_bytes=max_bytes,
+            uncertain_on_post_failure=False,
+        )
         if personal is not None:
-            # the target must answer as the identity bound to this caller before anything is kept or released
-            seen = body.get(personal["identity_field"]) if isinstance(body, dict) else None
-            if not isinstance(seen, str) or len(seen) > MAX_IDENTITY or seen != personal["identity"]:
-                raise CustodiumError(UPSTREAM_ERROR, "the target answered as a different identity than the one bound "
-                                     "to this caller; the answer was discarded")
+            resp_id_field = personal.get("response_identity_field") or (
+                None if personal.get("identity_check_path") else personal["identity_field"]
+            )
+            if resp_id_field:
+                _verify_identity(body, field=resp_id_field, expected=personal["identity"])
+        key = cfg.get("result")
+        if key is not None:
+            if not isinstance(body, dict) or key not in body:
+                raise CustodiumError(UPSTREAM_ERROR, f"upstream response has no {key!r} member")
+            body = body[key]
+        return body
+
+    def reconcile(self, operation: dict, args: dict, ctx: CallContext) -> tuple[bool, Any]:
+        return (False, None)
+
+
+class HttpWriteAdapter:
+    """Scoped reversible-write HTTP adapter (``kind: "http_write"``) with pre-dispatch identity verification,
+    closed JSON body field allowlist (zero caller-supplied sender fields), ``X-Idempotency-Key`` forwarding,
+    pre-parse response byte cap, and redacted error bodies.
+    """
+
+    def __init__(self, client: httpx.Client | None = None) -> None:
+        self._client = client or httpx.Client(follow_redirects=False)
+
+    def invoke(self, operation: dict, args: dict, ctx: CallContext) -> Any:
+        ex = operation["exec"]
+        if ex["risk_class"] != "write_reversible":
+            raise CustodiumError(UPSTREAM_ERROR, "the HTTP write adapter handles write_reversible operations only")
+        cfg = ex["adapter"]["config"]
+        check_http_write_config(cfg, "registered operation", UPSTREAM_ERROR)
+        max_bytes = check_max_response_bytes(cfg, "registered operation", UPSTREAM_ERROR)
+        method = str(cfg.get("method", "POST")).upper()
+        base, target, params = _resolve_path_and_query(cfg, args)
+        headers, personal = _build_auth_headers(operation, cfg, ctx)
+        timeout_s = cfg.get("timeout_s", 10)
+
+        # Always verify bound identity BEFORE any side-effecting write when identity_check_path is configured.
+        _preflight_personal_identity(
+            self._client,
+            base,
+            headers,
+            personal,
+            timeout_s=timeout_s,
+            max_response_bytes=max_bytes,
+        )
+
+        json_body: dict[str, Any] | None = None
+        if method == "POST":
+            allowed_fields = cfg.get("body_fields", [])
+            json_body = {}
+            for field_name in allowed_fields:
+                if personal is not None and field_name.casefold() in FORBIDDEN_SENDER_BODY_FIELDS:
+                    raise CustodiumError(
+                        UPSTREAM_ERROR,
+                        f"caller-supplied sender field {field_name!r} is forbidden on personal writes",
+                    )
+                if field_name in args and args[field_name] is not None:
+                    json_body[field_name] = args[field_name]
+            if cfg.get("forward_idempotency_key", True) and ctx.call_key:
+                headers["X-Idempotency-Key"] = ctx.call_key
+
+        body = _stream_bounded_json(
+            self._client,
+            method,
+            target,
+            params=params,
+            headers=headers,
+            json_body=json_body,
+            timeout_s=timeout_s,
+            max_response_bytes=max_bytes,
+            uncertain_on_post_failure=(method == "POST"),
+        )
+        if personal is not None:
+            resp_id_field = personal.get("response_identity_field") or (
+                None if personal.get("identity_check_path") else personal["identity_field"]
+            )
+            if resp_id_field:
+                _verify_identity(body, field=resp_id_field, expected=personal["identity"])
         key = cfg.get("result")
         if key is not None:
             if not isinstance(body, dict) or key not in body:

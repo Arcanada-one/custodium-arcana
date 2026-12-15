@@ -42,6 +42,16 @@ if [ "${1:-}" = "serve" ]; then
     if [ -n "$catalog" ]; then
         python3 -m custodium.seed_admission --catalog "$catalog" "${CUSTODIUM_SEED_DIR:-/srv/app/seed}"
     fi
+    if [ -n "${CUSTODIUM_SECRETS_ENV_FILE:-}" ]; then
+        if [ ! -r "$CUSTODIUM_SECRETS_ENV_FILE" ]; then
+            echo "secrets env file not readable: $CUSTODIUM_SECRETS_ENV_FILE" >&2
+            exit 1
+        fi
+        set -a
+        # shellcheck disable=SC1090
+        . "$CUSTODIUM_SECRETS_ENV_FILE"
+        set +a
+    fi
 fi
 
 exec custodium "$@"
