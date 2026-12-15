@@ -1,6 +1,6 @@
 {
-  "sha256": "d18a21d8ff59a33e2bac4a6f4b942342d3617321e64b672de6da478cec7f96fd",
-  "announced_in": "Arcana-SWE A5 r2 diff: service mail 13084 (DEVIL-Arcana) and 13085 (Custodium-Brain); acks 13099 (DEVIL-Arcana) and 13087 (Custodium-Brain)",
+  "sha256": "a8bf9508cf184b972a293ab9cdf478877e5656c7349e4c10c2e86374d27f006e",
+  "announced_in": "Custodium-Brain A5 r3 diff: service mail 13275 (Custodium-Brain) and co-ACK 13301 (DEVIL-Arcana)",
   "acked_by": [
     "DEVIL-Arcana",
     "Custodium-Brain"

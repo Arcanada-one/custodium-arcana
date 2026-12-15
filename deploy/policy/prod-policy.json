@@ -1,8 +1,11 @@
 {
   "enforce_capabilities": true,
   "actors": {
+    "aether/aether-pax": {"projects": {"pages-arcana": ["read"]}},
     "arcanada/Arcana-SWE": {"projects": {"pages-arcana": ["read"]}},
     "arcanada/Custodium-Brain": {"projects": {"pages-arcana": ["read"]}},
-    "knowledge-collective/DEVIL-Arcana": {"projects": {"pages-arcana": ["read"]}}
+    "collective-2/kristy-cloud": {"projects": {"pages-arcana": ["read"]}},
+    "knowledge-collective/DEVIL-Arcana": {"projects": {"pages-arcana": ["read"]}},
+    "knowledge-collective/pax-arcana": {"projects": {"pages-arcana": ["read"]}}
   }
 }

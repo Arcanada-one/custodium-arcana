@@ -29,6 +29,14 @@
       "actor_id": "aether-pax",
       "enabled": true,
       "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
+    },
+    {
+      "client": "claude-pax-arcana",
+      "sub": "019f5d38-c603-7e3d-8e9d-b0fd87ce52fb",
+      "namespace": "knowledge-collective",
+      "actor_id": "pax-arcana",
+      "enabled": true,
+      "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
     }
   ]
 }
