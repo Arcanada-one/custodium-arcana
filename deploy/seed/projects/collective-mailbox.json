@@ -8,7 +8,7 @@
   "operations": [
     {
       "operation_id": "mail.mailbox.whoami",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Who am I in the Collective Mailbox",
         "purpose": "Return the caller's own mailbox agent profile",
