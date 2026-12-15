@@ -1,0 +1,87 @@
+{
+  "schema_version": "custodium.project/1",
+  "namespace": "arcanada",
+  "project_id": "pages-arcana",
+  "title": "Pages Arcana",
+  "purpose": "Static HTML/CSS artifact publishing service on https://arcanada.page (Stage P1 zero-secret read; Stage P2 adds authenticated CRUD + pages.artifact.publish/1 after B1/T2 closes).",
+  "owner_route": "arcanada/Custodium-Brain",
+  "operations": [
+    {
+      "operation_id": "pages.components",
+      "version": "1",
+      "doc": {
+        "title": "List Pages Arcana allowed UI components",
+        "purpose": "Return the public catalog of built-in CSS/HTML components supported by Pages Arcana (arcanada.page) and whether user JavaScript is allowed.",
+        "description": "Reads GET https://arcanada.page/api/v1/components without credentials. Read-only, zero secrets, safe to expose before B1/T2 closes.",
+        "tags": [
+          "pages",
+          "pages-arcana",
+          "components",
+          "arcanada.page",
+          "html",
+          "read"
+        ],
+        "use_cases": [
+          "list available Pages Arcana components before building an HTML dashboard",
+          "verify live Pages Arcana capability execution through Custodium MCP"
+        ],
+        "owner_route": "arcanada/Custodium-Brain"
+      },
+      "exec": {
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        },
+        "output_schema": {
+          "type": "object",
+          "required": [
+            "components",
+            "userJavaScriptAllowed"
+          ],
+          "properties": {
+            "components": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "tag",
+                  "description"
+                ],
+                "properties": {
+                  "tag": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "attributes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "userJavaScriptAllowed": {
+              "type": "boolean"
+            }
+          }
+        },
+        "risk_class": "read",
+        "idempotency": "read_only",
+        "data_class": "public",
+        "direct_call": true,
+        "adapter": {
+          "kind": "http",
+          "config": {
+            "base_url": "https://arcanada.page",
+            "path": "/api/v1/components",
+            "timeout_s": 10
+          }
+        }
+      }
+    }
+  ]
+}

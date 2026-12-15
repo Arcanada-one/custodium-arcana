@@ -9,6 +9,9 @@ specifications
 docs
 deploy/*
 !deploy/oauth_pairs.json
+!deploy/entrypoint.sh
+!deploy/seed
+!deploy/seed/**
 **/__pycache__
 .env
 .env.*

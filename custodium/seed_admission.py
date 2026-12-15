@@ -7,6 +7,8 @@ Until catalog Phase 1 the seed is admission, not convenience (DEVIL-Arcana item-
   is registered, and the catalog keeps what it already holds.
 - A project that the catalog holds in any state other than active (tombstoned, archived) is never registered
   again from the seed. Bringing it back is a separate, reviewed step, not a container restart.
+- A program revision that the catalog holds in any state other than approved (archived, invalidated) is never
+  registered again from the seed. Restoration requires an explicit lifecycle event, not a container restart.
 - Registration is idempotent for unchanged content (``Catalog.register_project``), so a restart with the same
   seed changes nothing.
 
@@ -79,7 +81,7 @@ def apply(catalog: Catalog, root: str | Path) -> dict:
     """Verify, then register. Refusal registers nothing."""
     root = Path(root)
     entries = verify(root)
-    cards = []
+    entry_paths = {x["path"] for x in entries}
     for e in entries:
         kind = e["path"].split("/")[0]
         if kind == "projects":
@@ -88,21 +90,36 @@ def apply(catalog: Catalog, root: str | Path) -> dict:
             if held is not None and held.get("state") != "active":
                 raise SeedRefused(f"project {card.get('project_id')!r} is {held.get('state')} in the catalog; "
                                   "the seed never brings it back")
-            cards.append((e, card))
+        elif kind == "programs" and e["path"].endswith(".json"):
+            body = json.loads((root / e["path"]).read_text())
+            src_name = body.get("source_file")
+            if not isinstance(src_name, str) or not src_name:
+                raise SeedRefused(f"{e['path']}: missing source_file")
+            src = root / "programs" / src_name
+            try:
+                src_rel = str(src.resolve().relative_to(root.resolve()))
+            except ValueError:
+                raise SeedRefused(f"{e['path']}: its source file leaves the seed root") from None
+            if src_rel not in entry_paths:
+                raise SeedRefused(f"{e['path']}: its source file is not in the manifest")
+            prog_id = body.get("program_id", "")
+            rev = str(body.get("revision", ""))
+            held = catalog.program_lifecycle(prog_id, rev)
+            if held is not None and held.get("state") != "approved":
+                raise SeedRefused(f"program {prog_id!r} revision {rev!r} is {held.get('state')} in the catalog; "
+                                  "the seed never brings it back")
     report = []
     for e in entries:
         kind = e["path"].split("/")[0]
+        if kind == "programs" and not e["path"].endswith(".json"):
+            continue  # a program source file; registered with its manifest
         body = json.loads((root / e["path"]).read_text())
         if kind == "interfaces":
             out = catalog.register_interface(body)
         elif kind == "projects":
             out = catalog.register_project(body)
         else:
-            if not e["path"].endswith(".json"):
-                continue  # a program source file; registered with its manifest
             src = root / "programs" / body["source_file"]
-            if str(src.relative_to(root)) not in {x["path"] for x in entries}:
-                raise SeedRefused(f"{e['path']}: its source file is not in the manifest")
             out = catalog.register_program(body, src.read_text())
         report.append({"path": e["path"], "changed": bool(out.get("changed", True)) if isinstance(out, dict) else True})
     return {"status": "applied", "entries": report}

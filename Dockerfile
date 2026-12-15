@@ -4,6 +4,8 @@ WORKDIR /srv/app
 COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
 COPY deploy/oauth_pairs.json ./oauth_pairs.json
+COPY deploy/seed ./seed
+COPY --chmod=0755 deploy/entrypoint.sh ./entrypoint.sh
 RUN pip install --no-cache-dir . && rm -rf /root/.cache
 # The catalog volume is initialised from this directory, so the service account owns it on first use.
 RUN mkdir -p /data && chown custodium:custodium /data
@@ -12,5 +14,5 @@ USER custodium
 ARG BUILD_SHA=unknown
 ENV CUSTODIUM_REVISION=$BUILD_SHA
 EXPOSE 8790
-ENTRYPOINT ["custodium"]
+ENTRYPOINT ["/srv/app/entrypoint.sh"]
 CMD ["--help"]

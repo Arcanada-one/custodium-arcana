@@ -4,7 +4,12 @@
     {
       "path": "projects/collective-mailbox.json",
       "sha256": "49bce0391a24e91663b97035d64fc0f16f93e60ee53b3ecf2c12fd4fd444fb2e",
-      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 (collective-mailbox a593fa808b); code review of this file pending"
+      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511)"
+    },
+    {
+      "path": "projects/pages-arcana.json",
+      "sha256": "018dc8368fd8ede1817d6ed9e0f523aec8b73efc006789db1eb295f7bb6ef84f",
+      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 23:10Z (collective-mailbox babd2bbd54)"
     }
   ]
 }
