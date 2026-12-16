@@ -76,9 +76,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -301,9 +301,9 @@
               "scheme": "Bearer",
               "identity_field": "agent",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -509,9 +509,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -716,9 +716,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -879,9 +879,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -1048,9 +1048,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -1267,9 +1267,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -1494,9 +1494,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -1734,9 +1734,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -1960,9 +1960,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -2174,9 +2174,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {
@@ -2445,9 +2445,9 @@
               "scheme": "Bearer",
               "identity_field": "name",
               "callers": {
-                "aether/aether-pax": {
-                  "secret_ref": "mailbox.aether-pax",
-                  "identity": "aether-pax",
+                "example-space/example-pax": {
+                  "secret_ref": "mailbox.example-pax",
+                  "identity": "example-pax",
                   "epoch": 1
                 },
                 "arcanada/Arcana-Brain": {

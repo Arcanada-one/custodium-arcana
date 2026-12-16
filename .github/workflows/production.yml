@@ -33,17 +33,19 @@ jobs:
         run: scripts/ci/runner-broker-preflight.sh
         env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/arcanada-compose-broker }
 
-      # Condition A5: refuse before any privileged step unless the committed production policy matches its admitted
-      # sha256 with acks from DEVIL-Arcana and Custodium-Brain. The log shows the sha256 and the grant diff against
-      # the previous commit's policy (default-deny when it had none); no token is read. The container entrypoint
-      # repeats the same check on the image the broker builds, so a policy can only start from the deployed commit.
-      - name: Policy admission (A5)
+      # Public-surface confidentiality guard (CUST-SEC-PUB): fail closed before any privileged step
+      # if any tracked file contains a SHA-256-blocked confidential identifier.
+      - name: Public confidentiality guard
+        run: python3 -I -B scripts/ci/public_confidentiality_guard.py
+
+      # Condition A5: verify the public example policy admission schema here; the live production
+      # policy lives in the private host overlay (/etc/custodium-prod/overlay/policy) and is verified
+      # fail-closed by deploy/entrypoint.sh before custodium serve binds port 8790.
+      - name: Policy admission example check (A5)
         run: |
           set -euo pipefail
-          prev="${RUNNER_TEMP}/prev-policy.json"
-          git show HEAD^:deploy/policy/prod-policy.json > "$prev" 2>/dev/null || echo '{"actors": {}}' > "$prev"
-          python3 -I -B custodium/policy_admission.py deploy/policy/prod-policy.json \
-            deploy/policy/POLICY-ADMISSION.json --diff-against "$prev"
+          python3 -I -B custodium/policy_admission.py deploy/examples/policy/prod-policy.json \
+            deploy/examples/policy/POLICY-ADMISSION.json
 
       - name: Sync broker checkout to this main commit
         run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana sync "$GITHUB_SHA"

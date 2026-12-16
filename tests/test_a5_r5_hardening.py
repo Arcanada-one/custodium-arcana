@@ -16,8 +16,8 @@ from custodium import policy_admission as pa
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = ROOT / "deploy" / "entrypoint.sh"
-SEED = ROOT / "deploy" / "seed"
-PROD_POLICY = ROOT / "deploy" / "policy" / "prod-policy.json"
+SEED = ROOT / "deploy" / "examples" / "seed"
+PROD_POLICY = ROOT / "deploy" / "examples" / "policy" / "prod-policy.json"
 
 
 def test_entrypoint_env_never_executes_shell_metacharacters(tmp_path):
@@ -119,7 +119,7 @@ def test_a5_r5_policy_and_seed_fix_bot_brain_namespace_add_gateway_swe_and_doc_w
     assert sha == hashlib.sha256(pol_raw).hexdigest()
 
     card = json.loads((SEED / "projects" / "collective-mailbox.json").read_text(encoding="utf-8"))
-    smap = json.loads((ROOT / "deploy" / "secrets-map.json").read_text(encoding="utf-8"))
+    smap = json.loads((ROOT / "deploy" / "examples" / "secrets-map.json").read_text(encoding="utf-8"))
     assert smap["mailbox.gateway-swe"] == "MBX_GATEWAY_SWE"
     for op in card["operations"]:
         callers = op["exec"]["adapter"]["config"]["auth"]["callers"]

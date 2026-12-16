@@ -23,10 +23,10 @@
       "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
     },
     {
-      "client": "claude-aether-pax",
+      "client": "claude-example-pax",
       "sub": "019f5d38-c603-7e3d-8e9d-b0fd87ce52fb",
-      "namespace": "aether",
-      "actor_id": "aether-pax",
+      "namespace": "example-space",
+      "actor_id": "example-pax",
       "enabled": true,
       "admitted_by": "f9983804-20a3-4c5b-ad5e-a6fce0ee1790"
     },

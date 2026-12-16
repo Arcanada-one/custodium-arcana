@@ -4,11 +4,11 @@
 # Not the fixture instance: no --fixtures, no synthetic projects. Authentication is TokenFileAuth over a file
 # that holds only sha256 digests of bearer tokens, a root-owned host file mounted read-only; the deploy refuses to
 # start when it is missing rather than letting Docker create an empty directory in its place. Authorization is a
-# default-deny FilePolicy committed as deploy/policy/prod-policy.json and baked into the image built from the
-# deployed commit; the entrypoint refuses to start unless POLICY-ADMISSION.json admits its exact sha256 with acks
+# default-deny FilePolicy mounted read-only from the private host overlay (/etc/custodium-prod/overlay/policy);
+# the entrypoint refuses to start unless POLICY-ADMISSION.json admits its exact sha256 with acks
 # from DEVIL-Arcana and Custodium-Brain (Condition A5). The catalog lives in a named volume.
 # Upstream mailbox credentials live in a root:999 0640 host file mounted read-only at /config/mailbox-secrets.env
-# and mapped by /srv/app/secrets-map.json; docker inspect never holds raw tokens.
+# and mapped by /config/overlay/secrets-map.json; docker inspect never holds raw tokens.
 services:
   custodium:
     container_name: custodium-arcana
@@ -18,18 +18,20 @@ services:
         BUILD_SHA: "${BUILD_SHA:-unknown}"
     environment:
       CUSTODIUM_SECRETS_ENV_FILE: /config/mailbox-secrets.env
+      CUSTODIUM_POLICY_DIR: /config/overlay/policy
+      CUSTODIUM_SEED_DIR: /config/overlay/seed
     command:
       - serve
       - --catalog
       - /data/catalog.db
       - --policy
-      - /srv/app/policy/prod-policy.json
+      - /config/overlay/policy/prod-policy.json
       - --tokens
       - /config/tokens.json
       - --oauth-pairs
-      - /srv/app/oauth_pairs.json
+      - /config/overlay/oauth_pairs.json
       - --secrets-map
-      - /srv/app/secrets-map.json
+      - /config/overlay/secrets-map.json
       - --host
       - 0.0.0.0
       - --port
@@ -38,6 +40,12 @@ services:
       - "127.0.0.1:8796:8790"
     volumes:
       - custodium_data:/data
+      - type: bind
+        source: /etc/custodium-prod/overlay
+        target: /config/overlay
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: /etc/custodium-prod/tokens.json
         target: /config/tokens.json

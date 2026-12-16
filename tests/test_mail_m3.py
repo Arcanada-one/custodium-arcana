@@ -22,10 +22,10 @@ from custodium.gateway import Gateway
 from custodium.ports import Actor, CallContext, FilePolicy
 
 REPO = Path(__file__).resolve().parents[1]
-SEED = REPO / "deploy" / "seed"
+SEED = REPO / "deploy" / "examples" / "seed"
 
 PAX = Actor("pax-arcana", "knowledge-collective")
-AETHER_PAX = Actor("aether-pax", "aether")
+EXAMPLE_PAX = Actor("example-pax", "example-space")
 KRISTY = Actor("kristy-cloud", "collective-2")
 SWE = Actor("Arcana-SWE", "arcanada")
 STRANGER = Actor("Bot-SWE", "arcanada")
@@ -50,7 +50,7 @@ EXPECTED_ALL_OPS = EXPECTED_STAGE_A + EXPECTED_STAGE_B + EXPECTED_STAGE_C
 
 EXPECTED_CALLERS = {
     "knowledge-collective/pax-arcana",
-    "aether/aether-pax",
+    "example-space/example-pax",
     "collective-2/kristy-cloud",
     "arcanada/Arcana-SWE",
     "arcanada/Custodium-Brain",
@@ -82,7 +82,7 @@ class _MockMailboxState:
     def __init__(self) -> None:
         self.tokens = {
             "tok-pax": "pax-arcana",
-            "tok-aether": "aether-pax",
+            "tok-example": "example-pax",
             "tok-kristy": "kristy-cloud",
             "tok-swe": "arcana-swe",
         }
@@ -412,12 +412,12 @@ def test_mail_m3_all_stages_a_b_c_end_to_end(tmp_path, mock_mailbox):
 
     policy = FilePolicy({
         "knowledge-collective/pax-arcana": {"projects": {"collective-mailbox": ["read", "write_reversible"]}},
-        "aether/aether-pax": {"projects": {"collective-mailbox": ["read", "write_reversible"]}},
+        "example-space/example-pax": {"projects": {"collective-mailbox": ["read", "write_reversible"]}},
         "collective-2/kristy-cloud": {"projects": {"collective-mailbox": ["read"]}},
     })
     secrets = _Secrets({
         "mailbox.pax-arcana": "tok-pax",
-        "mailbox.aether-pax": "tok-aether",
+        "mailbox.example-pax": "tok-example",
         "mailbox.kristy-cloud": "tok-kristy",
     })
     gw = Gateway(cat, policy, secrets, {"http": HttpReadAdapter(), HTTP_WRITE_ADAPTER_KIND: HttpWriteAdapter()})
@@ -452,12 +452,12 @@ def test_mail_m3_all_stages_a_b_c_end_to_end(tmp_path, mock_mailbox):
     # Stage C: send_message (zero from_agent in body, X-Idempotency-Key forwarded)
     sent = _exec_op(
         gw, cat, PAX, "mail.mailbox.send_message",
-        {"body": "Hello from Custodium Single-MCP", "channel": "general", "to_agent": "aether-pax"},
+        {"body": "Hello from Custodium Single-MCP", "channel": "general", "to_agent": "example-pax"},
         "k-send",
     )
     assert sent["state"] == "succeeded"
     assert sent["result"]["from_agent"] == "pax-arcana"
-    assert sent["result"]["to_agent"] == "aether-pax"
+    assert sent["result"]["to_agent"] == "example-pax"
     send_req = next(r for r in st.requests if r["method"] == "POST" and r["path"] == "/api/messages")
     assert "from_agent" not in send_req["body"] and "agent" not in send_req["body"]
     assert send_req["idempotency_key"] is not None and len(send_req["idempotency_key"]) > 0
@@ -471,20 +471,20 @@ def test_mail_m3_all_stages_a_b_c_end_to_end(tmp_path, mock_mailbox):
     assert created["state"] == "succeeded" and created["result"]["from_agent"] == "pax-arcana"
     tid = created["result"]["id"]
 
-    tasks = _exec_op(gw, cat, AETHER_PAX, "mail.mailbox.list_tasks", {"status": "open", "channel": "general"}, "k-list-tasks")
+    tasks = _exec_op(gw, cat, EXAMPLE_PAX, "mail.mailbox.list_tasks", {"status": "open", "channel": "general"}, "k-list-tasks")
     assert tasks["state"] == "succeeded" and any(t["id"] == tid for t in tasks["result"])
 
-    claimed = _exec_op(gw, cat, AETHER_PAX, "mail.mailbox.claim_task", {"task_id": tid}, "k-claim")
-    assert claimed["state"] == "succeeded" and claimed["result"]["task"]["assignee"] == "aether-pax"
+    claimed = _exec_op(gw, cat, EXAMPLE_PAX, "mail.mailbox.claim_task", {"task_id": tid}, "k-claim")
+    assert claimed["state"] == "succeeded" and claimed["result"]["task"]["assignee"] == "example-pax"
 
     completed = _exec_op(
-        gw, cat, AETHER_PAX, "mail.mailbox.complete_task",
+        gw, cat, EXAMPLE_PAX, "mail.mailbox.complete_task",
         {"task_id": tid, "result": "All Stage C controls verified"},
         "k-complete",
     )
     assert completed["state"] == "succeeded"
     assert completed["result"]["task"]["status"] == "done"
-    assert completed["result"]["done_message"]["from_agent"] == "aether-pax"
+    assert completed["result"]["done_message"]["from_agent"] == "example-pax"
 
 
 # ------------------------------------------------------------------ 2. Security negative controls

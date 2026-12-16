@@ -32,7 +32,7 @@ from custodium.ports import Actor, CompositeAuthPort, TokenFileAuth, is_compact_
 from custodium.server import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-REPO_OAUTH_PAIRS = REPO_ROOT / "deploy" / "oauth_pairs.json"
+REPO_OAUTH_PAIRS = REPO_ROOT / "deploy" / "examples" / "oauth_pairs.json"
 NGINX_CONF = REPO_ROOT / "deploy" / "nginx" / "custodium.arcanada.ai.conf"
 
 EXPECTED_PRM_JSON = {
@@ -143,15 +143,22 @@ def test_repo_oauth_pairs_file_matches_spec_and_verified_pairs():
     assert cfg.protected_resource_metadata() == EXPECTED_PRM_JSON
     assert cfg.www_authenticate() == EXPECTED_WWW_AUTH
 
+    assert len(cfg.pairs) == 3
+
     p_gpt = cfg.pairs[("chatgpt-collective-mcp", VERIFIED_SUB)]
     assert p_gpt.principal == "collective-2/kristy-cloud"
     assert p_gpt.enabled is True
     assert p_gpt.admitted_by == WORK_ITEM
 
-    p_claude = cfg.pairs[("claude-aether-pax", VERIFIED_SUB)]
-    assert p_claude.principal == "aether/aether-pax"
+    p_claude = cfg.pairs[("claude-example-pax", VERIFIED_SUB)]
+    assert p_claude.principal == "example-space/example-pax"
     assert p_claude.enabled is True
     assert p_claude.admitted_by == WORK_ITEM
+
+    p_pax = cfg.pairs[("claude-pax-arcana", VERIFIED_SUB)]
+    assert p_pax.principal == "knowledge-collective/pax-arcana"
+    assert p_pax.enabled is True
+    assert p_pax.admitted_by == WORK_ITEM
 
 
 def test_oauth_pairs_loader_rejects_malformed_configs(tmp_path):
@@ -228,15 +235,20 @@ def test_composite_auth_strict_token_shape_dispatch(tmp_path, rsa_keys):
     assert actor_gpt is not None and actor_gpt.principal == "collective-2/kristy-cloud"
     assert len(token_spy.calls) == 2 and len(oauth_spy.calls) == 1
 
-    tok_claude = _sign_jwt(priv, client_id="claude-aether-pax")
+    tok_claude = _sign_jwt(priv, client_id="claude-example-pax")
     actor_claude = comp.authenticate(tok_claude)
-    assert actor_claude is not None and actor_claude.principal == "aether/aether-pax"
+    assert actor_claude is not None and actor_claude.principal == "example-space/example-pax"
     assert len(token_spy.calls) == 2 and len(oauth_spy.calls) == 2
+
+    tok_pax = _sign_jwt(priv, client_id="claude-pax-arcana")
+    actor_pax = comp.authenticate(tok_pax)
+    assert actor_pax is not None and actor_pax.principal == "knowledge-collective/pax-arcana"
+    assert len(token_spy.calls) == 2 and len(oauth_spy.calls) == 3
 
     # 4. Unknown token shapes -> fail-closed None, ZERO calls to either backend
     for bad in ("", "   ", "mbx_legacy_token", "two.parts", "a.b.c.d", "a..c", "not a jwt.at.all"):
         assert comp.authenticate(bad) is None
-    assert len(token_spy.calls) == 2 and len(oauth_spy.calls) == 2
+    assert len(token_spy.calls) == 2 and len(oauth_spy.calls) == 3
 
 
 def test_oauth_jwt_validation_fail_closed_cases(rsa_keys, ed_keys):
@@ -245,16 +257,24 @@ def test_oauth_jwt_validation_fail_closed_cases(rsa_keys, ed_keys):
     base_cfg = load_oauth_pairs_file(REPO_OAUTH_PAIRS)
     oauth = AuthArcanaAuthPort(oauth_jwt=base_cfg, jwks_client=_StaticJwksClient(pub))
 
-    # azp fallback works
-    tok_azp = _sign_jwt(priv, client_id=None, azp="claude-aether-pax")
+    # azp fallback works (including claude-pax-arcana)
+    tok_azp = _sign_jwt(priv, client_id=None, azp="claude-example-pax")
     actor = oauth.authenticate(tok_azp)
-    assert actor is not None and actor.principal == "aether/aether-pax"
+    assert actor is not None and actor.principal == "example-space/example-pax"
 
-    # EdDSA signature works
+    tok_azp_pax = _sign_jwt(priv, client_id=None, azp="claude-pax-arcana")
+    actor_pax = oauth.authenticate(tok_azp_pax)
+    assert actor_pax is not None and actor_pax.principal == "knowledge-collective/pax-arcana"
+
+    # EdDSA signature works (chatgpt-collective-mcp and claude-pax-arcana)
     oauth_ed = AuthArcanaAuthPort(oauth_jwt=base_cfg, jwks_client=_StaticJwksClient(ed_pub))
     tok_ed = _sign_jwt(ed_priv, alg="EdDSA", client_id="chatgpt-collective-mcp")
     actor_ed = oauth_ed.authenticate(tok_ed)
     assert actor_ed is not None and actor_ed.principal == "collective-2/kristy-cloud"
+
+    tok_ed_pax = _sign_jwt(ed_priv, alg="EdDSA", client_id="claude-pax-arcana")
+    actor_ed_pax = oauth_ed.authenticate(tok_ed_pax)
+    assert actor_ed_pax is not None and actor_ed_pax.principal == "knowledge-collective/pax-arcana"
 
     # Wrong signature
     assert oauth.authenticate(_sign_jwt(other_priv)) is None
@@ -268,17 +288,31 @@ def test_oauth_jwt_validation_fail_closed_cases(rsa_keys, ed_keys):
     assert oauth.authenticate(_sign_jwt(priv, scope="mailbox:mcp offline_access")) is None
     assert oauth.authenticate(_sign_jwt(priv, scope="")) is None
     assert oauth.authenticate(_sign_jwt(priv, scope=None)) is None
-    # Mismatched sub
+    # Mismatched sub (including on claude-pax-arcana)
     assert oauth.authenticate(_sign_jwt(priv, sub="00000000-0000-0000-0000-000000000000")) is None
+    assert (
+        oauth.authenticate(
+            _sign_jwt(priv, client_id="claude-pax-arcana", sub="00000000-0000-0000-0000-000000000000")
+        )
+        is None
+    )
     # Unknown client_id
     assert oauth.authenticate(_sign_jwt(priv, client_id="unknown-client")) is None
 
-    # Disabled pair -> fail closed
+    # Disabled pairs -> fail closed (claude-example-pax and claude-pax-arcana)
     disabled_pair = OAuthPair(
-        client="claude-aether-pax",
+        client="claude-example-pax",
         sub=VERIFIED_SUB,
-        namespace="aether",
-        actor_id="aether-pax",
+        namespace="example-space",
+        actor_id="example-pax",
+        admitted_by=WORK_ITEM,
+        enabled=False,
+    )
+    disabled_pax_pair = OAuthPair(
+        client="claude-pax-arcana",
+        sub=VERIFIED_SUB,
+        namespace="knowledge-collective",
+        actor_id="pax-arcana",
         admitted_by=WORK_ITEM,
         enabled=False,
     )
@@ -287,14 +321,20 @@ def test_oauth_jwt_validation_fail_closed_cases(rsa_keys, ed_keys):
         audience=base_cfg.audience,
         jwks_url=base_cfg.jwks_url,
         required_scope=base_cfg.required_scope,
-        pairs={("claude-aether-pax", VERIFIED_SUB): disabled_pair},
+        pairs={
+            ("claude-example-pax", VERIFIED_SUB): disabled_pair,
+            ("claude-pax-arcana", VERIFIED_SUB): disabled_pax_pair,
+        },
     )
     oauth_disabled = AuthArcanaAuthPort(oauth_jwt=disabled_cfg, jwks_client=_StaticJwksClient(pub))
-    assert oauth_disabled.authenticate(_sign_jwt(priv, client_id="claude-aether-pax")) is None
+    assert oauth_disabled.authenticate(_sign_jwt(priv, client_id="claude-example-pax")) is None
+    assert oauth_disabled.authenticate(_sign_jwt(priv, client_id="claude-pax-arcana")) is None
 
-    # Revoked principal -> fail closed
-    oauth.revoke("aether/aether-pax")
-    assert oauth.authenticate(_sign_jwt(priv, client_id="claude-aether-pax")) is None
+    # Revoked principals -> fail closed
+    oauth.revoke("example-space/example-pax")
+    assert oauth.authenticate(_sign_jwt(priv, client_id="claude-example-pax")) is None
+    oauth.revoke("knowledge-collective/pax-arcana")
+    assert oauth.authenticate(_sign_jwt(priv, client_id="claude-pax-arcana")) is None
 
 
 # ------------------------------------------------------------------ HTTP / PRM / MCP end-to-end
@@ -361,8 +401,9 @@ def test_prm_endpoints_www_authenticate_and_mcp_over_composite_auth(gateway, tmp
         bad_scope = _sign_jwt(priv, scope="mailbox:mcp")
         assert httpx.post(base + "/mcp", json={}, headers={"Authorization": f"Bearer {bad_scope}"}).status_code == 401
 
-        # 5. Valid OAuth PKCE JWT authenticates and lists exactly 3 MCP tools
-        good_jwt = _sign_jwt(priv, client_id="claude-aether-pax")
+        # 5. Valid OAuth PKCE JWTs (claude-example-pax & claude-pax-arcana) authenticate and list exactly 3 MCP tools
+        good_jwt = _sign_jwt(priv, client_id="claude-example-pax")
+        good_pax_jwt = _sign_jwt(priv, client_id="claude-pax-arcana")
 
         async def list_tools_with(tok: str) -> list[str]:
             async with streamablehttp_client(base + "/mcp", headers={"Authorization": f"Bearer {tok}"}) as (r, w, _):
@@ -371,6 +412,7 @@ def test_prm_endpoints_www_authenticate_and_mcp_over_composite_auth(gateway, tmp
                     return sorted(tool.name for tool in (await s.list_tools()).tools)
 
         assert asyncio.run(list_tools_with(good_jwt)) == sorted(TOOL_NAMES)
+        assert asyncio.run(list_tools_with(good_pax_jwt)) == sorted(TOOL_NAMES)
         assert asyncio.run(list_tools_with(valid_cst)) == sorted(TOOL_NAMES)
     finally:
         server.should_exit = True

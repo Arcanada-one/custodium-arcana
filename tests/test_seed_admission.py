@@ -28,7 +28,7 @@ from custodium.gateway import Gateway
 from custodium.ports import Actor, CallContext, FilePolicy
 
 REPO = Path(__file__).resolve().parents[1]
-SEED = REPO / "deploy" / "seed"
+SEED = REPO / "deploy" / "examples" / "seed"
 ENTRYPOINT = REPO / "deploy" / "entrypoint.sh"
 SWE = Actor("Arcana-SWE", "arcanada")
 BRAIN = Actor("Custodium-Brain", "arcanada")

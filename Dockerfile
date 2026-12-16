@@ -3,10 +3,8 @@ RUN useradd --system --uid 10001 --home /srv custodium
 WORKDIR /srv/app
 COPY pyproject.toml README.md LICENSE ./
 COPY custodium ./custodium
-COPY deploy/oauth_pairs.json ./oauth_pairs.json
-COPY deploy/secrets-map.json ./secrets-map.json
-COPY deploy/seed ./seed
-COPY deploy/policy ./policy
+# Tenant-specific overlays (oauth_pairs.json, secrets-map.json, seed/, policy/)
+# are mounted read-only at runtime from the private host overlay (/config/overlay).
 COPY --chmod=0755 deploy/entrypoint.sh ./entrypoint.sh
 RUN pip install --no-cache-dir . && rm -rf /root/.cache
 # The catalog volume is initialised from this directory, so the service account owns it on first use.

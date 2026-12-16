@@ -8,13 +8,7 @@ tests
 specifications
 docs
 deploy/*
-!deploy/oauth_pairs.json
-!deploy/secrets-map.json
 !deploy/entrypoint.sh
-!deploy/seed
-!deploy/seed/**
-!deploy/policy
-!deploy/policy/**
 **/__pycache__
 .env
 .env.*

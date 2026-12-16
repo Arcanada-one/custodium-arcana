@@ -1,7 +1,7 @@
 {
   "enforce_capabilities": true,
   "actors": {
-    "aether/aether-pax": {"projects": {"collective-mailbox": ["read", "write_reversible"], "pages-arcana": ["read"]}},
+    "example-space/example-pax": {"projects": {"collective-mailbox": ["read", "write_reversible"], "pages-arcana": ["read"]}},
     "arcanada/Arcana-Brain": {"projects": {"collective-mailbox": ["read", "write_reversible"]}},
     "arcanada/Arcana-Design": {"projects": {"collective-mailbox": ["read", "write_reversible"]}},
     "arcanada/Arcana-SWE": {"projects": {"collective-mailbox": ["read", "write_reversible"], "pages-arcana": ["read"]}},

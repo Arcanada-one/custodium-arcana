@@ -9,9 +9,9 @@ from custodium import policy_admission as pa
 from custodium.ports import Actor, FilePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
-PROD = ROOT / "deploy" / "policy" / "prod-policy.json"
+PROD = ROOT / "deploy" / "examples" / "policy" / "prod-policy.json"
 PAGES_GRANTED = (
-    "aether/aether-pax",
+    "example-space/example-pax",
     "arcanada/Arcana-SWE",
     "arcanada/Custodium-Brain",
     "collective-2/kristy-cloud",
@@ -19,7 +19,7 @@ PAGES_GRANTED = (
     "knowledge-collective/pax-arcana",
 )
 MAILBOX_GRANTED = (
-    "aether/aether-pax",
+    "example-space/example-pax",
     "arcanada/Arcana-Brain",
     "arcanada/Arcana-Design",
     "arcanada/Arcana-SWE",

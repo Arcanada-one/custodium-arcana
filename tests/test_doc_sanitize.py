@@ -30,7 +30,7 @@ from custodium.doc_sanitize import (
 from custodium.errors import INVALID_REQUEST
 
 REPO = Path(__file__).resolve().parents[1]
-SEED = REPO / "deploy" / "seed"
+SEED = REPO / "deploy" / "examples" / "seed"
 
 
 def _valid_doc(**overrides) -> dict:
