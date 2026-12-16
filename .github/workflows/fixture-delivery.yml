@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   deliver:
-    runs-on: [self-hosted, Linux, X64, dev]
+    runs-on: [self-hosted, Linux, X64, custodium-fixture-delivery]
     timeout-minutes: 20
     env:
       ACTION: ${{ github.event_name == 'push' && 'deliver' || inputs.action }}
