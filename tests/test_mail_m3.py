@@ -38,6 +38,13 @@ EXPECTED_STAGE_B = (
     "mail.mailbox.list_agents",
     "mail.mailbox.list_channels",
     "mail.mailbox.list_tasks",
+    "mail.mailbox.get_message",
+    "mail.mailbox.search",
+    "mail.mailbox.unread_count",
+    "mail.mailbox.list_threads",
+    "mail.mailbox.get_message_state",
+    "mail.mailbox.list_sent",
+    "mail.mailbox.peek_direct",
 )
 EXPECTED_STAGE_C = (
     "mail.mailbox.read_new",
@@ -45,6 +52,12 @@ EXPECTED_STAGE_C = (
     "mail.mailbox.create_task",
     "mail.mailbox.claim_task",
     "mail.mailbox.complete_task",
+    "mail.mailbox.create_channel",
+    "mail.mailbox.release_task",
+    "mail.mailbox.cancel_task",
+    "mail.mailbox.update_profile",
+    "mail.mailbox.wait_for_messages",
+    "mail.mailbox.set_message_state",
 )
 EXPECTED_ALL_OPS = EXPECTED_STAGE_A + EXPECTED_STAGE_B + EXPECTED_STAGE_C
 
