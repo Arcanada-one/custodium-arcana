@@ -1,15 +1,15 @@
 {
   "schema": "custodium.admitted-overlay/1",
-  "announced_in": "13564",
+  "announced_in": "13901",
   "acked_by": [
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
   "files": {
-    "oauth_pairs.json": "b89ed95c3a683a8209aafc41251a34f46ee865d2fc0a5fbd8dafc1e0f6a4a002",
-    "policy/POLICY-ADMISSION.json": "ab52de182e5309f959e97eec58da2da9aff6da0d3d93e9d30cdf3053bb4537cf",
-    "policy/prod-policy.json": "d7d5e7d687ed4d5c25ae2d03796ceee570218865024867fae156283300f26b95",
-    "secrets-map.json": "c2d2d611f92510da3d7b887775f0804a24ce9c03bf06ae30e0606db3b344990f",
-    "seed/SEED-MANIFEST.json": "add83c6e58e4217ad58a20d5b1a3c2d3e7b0353bb03e12659595443526aa39b8"
+    "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
+    "policy/POLICY-ADMISSION.json": "98defe91d4406929bff9c1e2fd38d538137e11d96e7855b22c58dfbd7b83d962",
+    "policy/prod-policy.json": "8f27d7021d8eef6682181bd5b2eaddfd50cc100238213803a88ecc0d93cdd7aa",
+    "secrets-map.json": "6077553c7b45f3b918857d1b8d66f249547e5aa94357c7168c0e022d46d16664",
+    "seed/SEED-MANIFEST.json": "696e47f2ff569c7781427ee623aabe2b63590a628fa3053225855598754be964"
   }
 }

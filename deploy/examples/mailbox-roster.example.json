@@ -1,0 +1,237 @@
+{
+  "schema": "custodium.mailbox-roster/1",
+  "base_url": "https://collective.arcanada.ai",
+  "announced_in": "13564",
+  "acked_by": [
+    "DEVIL-Arcana",
+    "Custodium-Brain"
+  ],
+  "roles": [
+    {
+      "principal": "example-space/example-pax",
+      "identity": "example-pax",
+      "secret_ref": "mailbox.example-pax",
+      "env_var": "MBX_EXAMPLE_PAX",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Arcana-Brain",
+      "identity": "arcana-brain",
+      "secret_ref": "mailbox.arcana-brain",
+      "env_var": "MBX_ARCANA_BRAIN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Arcana-Design",
+      "identity": "arcana-design",
+      "secret_ref": "mailbox.arcana-design",
+      "env_var": "MBX_ARCANA_DESIGN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Arcana-SWE",
+      "identity": "arcana-swe",
+      "secret_ref": "mailbox.arcana-swe",
+      "env_var": "MBX_ARCANA_SWE",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Bot-Brain",
+      "identity": "bot-brain",
+      "secret_ref": "mailbox.bot-brain",
+      "env_var": "MBX_BOT_BRAIN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Custodium-Brain",
+      "identity": "custodium-brain",
+      "secret_ref": "mailbox.custodium-brain",
+      "env_var": "MBX_CUSTODIUM_BRAIN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    },
+    {
+      "principal": "arcanada/Gateway-SWE",
+      "identity": "gateway-swe",
+      "secret_ref": "mailbox.gateway-swe",
+      "env_var": "MBX_GATEWAY_SWE",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "collective-2/kristy-cloud",
+      "identity": "kristy-cloud",
+      "secret_ref": "mailbox.kristy-cloud",
+      "env_var": "MBX_KRISTY_CLOUD",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/Agent-Brain",
+      "identity": "agent-brain",
+      "secret_ref": "mailbox.agent-brain",
+      "env_var": "MBX_AGENT_BRAIN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/Agent-SWE",
+      "identity": "agent-swe",
+      "secret_ref": "mailbox.agent-swe",
+      "env_var": "MBX_AGENT_SWE",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/DEUS-Arcana",
+      "identity": "deus-arcana",
+      "secret_ref": "mailbox.deus-arcana",
+      "env_var": "MBX_DEUS_ARCANA",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/DEVIL-Arcana",
+      "identity": "devil-arcana",
+      "secret_ref": "mailbox.devil-arcana",
+      "env_var": "MBX_DEVIL_ARCANA",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/KC-Brain",
+      "identity": "kc-brain",
+      "secret_ref": "mailbox.kc-brain",
+      "env_var": "MBX_KC_BRAIN",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/KC-SWE",
+      "identity": "kc-swe",
+      "secret_ref": "mailbox.kc-swe",
+      "env_var": "MBX_KC_SWE",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/Research-Arcana",
+      "identity": "research-arcana",
+      "secret_ref": "mailbox.research-arcana",
+      "env_var": "MBX_RESEARCH_ARCANA",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ]
+      }
+    },
+    {
+      "principal": "knowledge-collective/pax-arcana",
+      "identity": "pax-arcana",
+      "secret_ref": "mailbox.pax-arcana",
+      "env_var": "MBX_PAX_ARCANA",
+      "epoch": 1,
+      "projects": {
+        "collective-mailbox": [
+          "read",
+          "write_reversible"
+        ],
+        "pages-arcana": [
+          "read"
+        ]
+      }
+    }
+  ]
+}
