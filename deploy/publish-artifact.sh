@@ -7,8 +7,9 @@
 # The store is created owner-only (0700) with a read-only ACL for the reader account (the CI runner user), so the
 # runner can read published artifacts and nothing else of this account. Each commit gets <store>/<commit>/ with:
 #   the wheel, fixture-delivery.sh, fixture-smoke.py, manifest.json (commit, tree, sha256 of every file).
-# Refuses when the working tree is not clean, HEAD is not attached to main, or any packaged file differs from the
-# commit's own blob. A commit that is already published is verified, never rewritten.
+# The wheel is built from `git archive` of the commit, never from the working tree, so uncommitted work in the shared
+# canonical directory neither blocks a publication nor leaks into it. Refuses when HEAD is not attached to main or any
+# packaged file differs from the commit's own blob. A commit that is already published is verified, never rewritten.
 set -euo pipefail
 umask 077
 
@@ -19,7 +20,6 @@ cd "$REPO"
 log() { printf '%s\n' "$*" >&2; }
 
 [ "$(git symbolic-ref -q --short HEAD || true)" = main ] || { log "HEAD is not attached to main"; exit 2; }
-[ -z "$(git status --porcelain --untracked-files=normal)" ] || { log "working tree is not clean"; exit 2; }
 REV=$(git rev-parse HEAD)
 TREE=$(git rev-parse "HEAD^{tree}")
 
@@ -46,9 +46,12 @@ fi
 
 STAGE=$(mktemp -d "$STORE/.stage-$REV.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
+SRC=$(mktemp -d)
+trap 'rm -rf "$STAGE" "$SRC"' EXIT
+git archive --format=tar "$REV" | tar -x -C "$SRC"
 python3 -m venv "$STAGE/.build"
-"$STAGE/.build/bin/pip" wheel -q --disable-pip-version-check --no-deps -w "$STAGE" . >&2
-rm -rf "$STAGE/.build"
+"$STAGE/.build/bin/pip" wheel -q --disable-pip-version-check --no-deps -w "$STAGE" "$SRC" >&2
+rm -rf "$STAGE/.build" "$SRC"
 WHEEL=$(cd "$STAGE" && ls -- *.whl)
 
 # the wheel's package files must be exactly the commit's blobs: same set, same bytes (an in-tree build can pick up
@@ -82,9 +85,9 @@ json.dump({"schema": "custodium-fixture-artifact/1", "commit": rev, "tree": tree
           open(os.path.join(stage, "manifest.json"), "w"), indent=1, sort_keys=True)
 PY
 
-# the integrator's HEAD and tree must not have moved while building
-[ "$(git rev-parse HEAD)" = "$REV" ] && [ -z "$(git status --porcelain --untracked-files=normal)" ] \
-  || { log "working tree moved during the build"; exit 3; }
+# the integrator's HEAD must not have moved while building (the tree's uncommitted state is irrelevant: the build
+# read only the commit)
+[ "$(git rev-parse HEAD)" = "$REV" ] || { log "HEAD moved during the build"; exit 3; }
 
 chmod 0440 "$STAGE"/*
 chmod 0550 "$STAGE"

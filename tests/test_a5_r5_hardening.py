@@ -66,8 +66,9 @@ def test_entrypoint_sh_execs_strict_loader_without_shell_eval(tmp_path):
     )
     fake_custodium.chmod(stat.S_IRWXU)
 
-    pdir = tmp_path / "policy"
-    pdir.mkdir()
+    ov = tmp_path / "overlay"
+    pdir = ov / "policy"
+    pdir.mkdir(parents=True)
     (pdir / "prod-policy.json").write_text('{"enforce_capabilities": true, "actors": {}}')
     sha = hashlib.sha256((pdir / "prod-policy.json").read_bytes()).hexdigest()
     (pdir / "POLICY-ADMISSION.json").write_text(json.dumps({
@@ -75,6 +76,43 @@ def test_entrypoint_sh_execs_strict_loader_without_shell_eval(tmp_path):
         "announced_in": "test",
         "acked_by": ["DEVIL-Arcana", "Custodium-Brain"],
     }))
+    (ov / "oauth_pairs.json").write_text('{"pairs": []}')
+    smap = ov / "secrets-map.json"
+    smap.write_text(json.dumps({"mailbox.canary": "MBX_CANARY"}))
+    (ov / "seed").mkdir()
+    (ov / "seed" / "SEED-MANIFEST.json").write_text((SEED / "SEED-MANIFEST.json").read_text(encoding="utf-8"))
+    for p in ov.rglob("*"):
+        p.chmod(0o750 if p.is_dir() else 0o640)
+    ov.chmod(0o750)
+    admitted = tmp_path / "ADMITTED-OVERLAY.json"
+    admitted.write_text(json.dumps({
+        "schema": "custodium.admitted-overlay/1",
+        "announced_in": "test",
+        "acked_by": ["DEVIL-Arcana", "Custodium-Brain"],
+        "files": {
+            rel: hashlib.sha256((ov / rel).read_bytes()).hexdigest()
+            for rel in (
+                "policy/prod-policy.json",
+                "policy/POLICY-ADMISSION.json",
+                "oauth_pairs.json",
+                "secrets-map.json",
+                "seed/SEED-MANIFEST.json",
+            )
+        },
+    }))
+
+    # Test-only sitecustomize shim so non-root pytest user simulates root-owned mounted overlay
+    shim_dir = tmp_path / "py_shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os, types\n"
+        "_orig = os.lstat\n"
+        "def _lstat(p):\n"
+        "    st = _orig(p)\n"
+        "    return types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)\n"
+        "os.lstat = _lstat\n",
+        encoding="utf-8",
+    )
 
     sec = tmp_path / "mailbox.env"
     sec.write_text(f"MBX_CANARY=$(touch {pwn})\n", encoding="utf-8")
@@ -82,14 +120,28 @@ def test_entrypoint_sh_execs_strict_loader_without_shell_eval(tmp_path):
     env = {
         **os.environ,
         "PATH": f"{bin_dir}:{py_dir}:{os.environ.get('PATH', '')}",
-        "PYTHONPATH": str(ROOT),
+        "PYTHONPATH": f"{shim_dir}:{ROOT}",
         "CUSTODIUM_SEED_DIR": str(SEED),
         "CUSTODIUM_POLICY_DIR": str(pdir),
+        "CUSTODIUM_OVERLAY_DIR": str(ov),
+        "CUSTODIUM_ADMITTED_OVERLAY": str(admitted),
         "CUSTODIUM_SECRETS_ENV_FILE": str(sec),
     }
     db = tmp_path / "cat.db"
-    res = subprocess.run(
+    # R2: without --secrets-map, serve must fail closed
+    res_no_map = subprocess.run(
         [str(ENTRYPOINT), "serve", "--catalog", str(db), "--policy", str(pdir / "prod-policy.json")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_no_map.returncode == 1
+    assert "--secrets-map is required" in res_no_map.stderr
+
+    # With --secrets-map, serve succeeds and never evaluates shell metacharacters
+    res = subprocess.run(
+        [str(ENTRYPOINT), "serve", "--catalog", str(db), "--policy", str(pdir / "prod-policy.json"), "--secrets-map", str(smap)],
         env=env,
         capture_output=True,
         text=True,

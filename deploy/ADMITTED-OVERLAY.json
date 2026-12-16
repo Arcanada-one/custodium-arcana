@@ -1,0 +1,15 @@
+{
+  "schema": "custodium.admitted-overlay/1",
+  "announced_in": "13564",
+  "acked_by": [
+    "DEVIL-Arcana",
+    "Custodium-Brain"
+  ],
+  "files": {
+    "oauth_pairs.json": "b89ed95c3a683a8209aafc41251a34f46ee865d2fc0a5fbd8dafc1e0f6a4a002",
+    "policy/POLICY-ADMISSION.json": "ab52de182e5309f959e97eec58da2da9aff6da0d3d93e9d30cdf3053bb4537cf",
+    "policy/prod-policy.json": "d7d5e7d687ed4d5c25ae2d03796ceee570218865024867fae156283300f26b95",
+    "secrets-map.json": "c2d2d611f92510da3d7b887775f0804a24ce9c03bf06ae30e0606db3b344990f",
+    "seed/SEED-MANIFEST.json": "add83c6e58e4217ad58a20d5b1a3c2d3e7b0353bb03e12659595443526aa39b8"
+  }
+}

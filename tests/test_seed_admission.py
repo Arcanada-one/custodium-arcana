@@ -475,6 +475,55 @@ def admitted_policy_dir(tmp_path, acked=("DEVIL-Arcana", "Custodium-Brain")):
     return d
 
 
+def _admitted_overlay_env(tmp_path: Path, pdir: Path) -> dict[str, str]:
+    """Create a matching ADMITTED-OVERLAY.json and non-root test shim for entrypoint.sh tests."""
+    ov = tmp_path / f"ov-{pdir.name}"
+    ov.mkdir(exist_ok=True)
+    ov_pol = ov / "policy"
+    ov_pol.mkdir(exist_ok=True)
+    for name in ("prod-policy.json", "POLICY-ADMISSION.json"):
+        (ov_pol / name).write_bytes((pdir / name).read_bytes())
+    (ov / "oauth_pairs.json").write_text('{"pairs": []}')
+    (ov / "secrets-map.json").write_text("{}")
+    (ov / "seed").mkdir(exist_ok=True)
+    (ov / "seed" / "SEED-MANIFEST.json").write_bytes((SEED / "SEED-MANIFEST.json").read_bytes())
+    for p in ov.rglob("*"):
+        p.chmod(0o750 if p.is_dir() else 0o640)
+    ov.chmod(0o750)
+    admitted = tmp_path / f"admitted-{pdir.name}.json"
+    admitted.write_text(json.dumps({
+        "schema": "custodium.admitted-overlay/1",
+        "announced_in": "test",
+        "acked_by": ["DEVIL-Arcana", "Custodium-Brain"],
+        "files": {
+            rel: hashlib.sha256((ov / rel).read_bytes()).hexdigest()
+            for rel in (
+                "policy/prod-policy.json",
+                "policy/POLICY-ADMISSION.json",
+                "oauth_pairs.json",
+                "secrets-map.json",
+                "seed/SEED-MANIFEST.json",
+            )
+        },
+    }))
+    shim_dir = tmp_path / "py_shim"
+    shim_dir.mkdir(exist_ok=True)
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os, types\n"
+        "_orig = os.lstat\n"
+        "def _lstat(p):\n"
+        "    st = _orig(p)\n"
+        "    return types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)\n"
+        "os.lstat = _lstat\n",
+        encoding="utf-8",
+    )
+    return {
+        "PYTHONPATH": f"{shim_dir}:{REPO}",
+        "CUSTODIUM_OVERLAY_DIR": str(ov),
+        "CUSTODIUM_ADMITTED_OVERLAY": str(admitted),
+    }
+
+
 def test_entrypoint_refuses_to_serve_an_unadmitted_policy(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -483,11 +532,13 @@ def test_entrypoint_refuses_to_serve_an_unadmitted_policy(tmp_path):
     fake_custodium.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{marker}'\n")
     fake_custodium.chmod(stat.S_IRWXU)
     py_dir = str(Path(sys.executable).parent)
+    unacked_dir = admitted_policy_dir(tmp_path, acked=("Custodium-Brain",))
     env = {
         **os.environ,
+        **_admitted_overlay_env(tmp_path, unacked_dir),
         "PATH": f"{bin_dir}:{py_dir}:{os.environ.get('PATH', '')}",
         "CUSTODIUM_SEED_DIR": str(SEED),
-        "CUSTODIUM_POLICY_DIR": str(admitted_policy_dir(tmp_path, acked=("Custodium-Brain",))),
+        "CUSTODIUM_POLICY_DIR": str(unacked_dir),
     }
     db = tmp_path / "c.db"
     unacked = env["CUSTODIUM_POLICY_DIR"] + "/prod-policy.json"
@@ -504,8 +555,8 @@ def test_entrypoint_refuses_to_serve_an_unadmitted_policy(tmp_path):
     other.write_text('{"actors": {"a/b": {"projects": {"x": ["privileged"]}}}}')
     for extra in (["--policy", str(other)], [f"--policy={other}"], []):
         res = subprocess.run([str(ENTRYPOINT), "serve", "--catalog", str(db), *extra],
-                             env={**env, "CUSTODIUM_POLICY_DIR": str(good)}, capture_output=True, text=True,
-                             check=False)
+                             env={**env, **_admitted_overlay_env(tmp_path, good), "CUSTODIUM_POLICY_DIR": str(good)},
+                             capture_output=True, text=True, check=False)
         assert res.returncode == 1, extra
         assert "--policy must be" in res.stderr
         assert not marker.exists()
@@ -524,6 +575,7 @@ def test_entrypoint_seeds_catalog_and_fails_closed_on_bad_seed(tmp_path):
     pol = str(pdir / "prod-policy.json")
     env = {
         **os.environ,
+        **_admitted_overlay_env(tmp_path, pdir),
         "PATH": f"{bin_dir}:{py_dir}:{os.environ.get('PATH', '')}",
         "CUSTODIUM_SEED_DIR": str(SEED),
         "CUSTODIUM_POLICY_DIR": str(pdir),

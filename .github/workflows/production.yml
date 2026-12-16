@@ -38,14 +38,14 @@ jobs:
       - name: Public confidentiality guard
         run: python3 -I -B scripts/ci/public_confidentiality_guard.py
 
-      # Condition A5: verify the public example policy admission schema here; the live production
-      # policy lives in the private host overlay (/etc/custodium-prod/overlay/policy) and is verified
-      # fail-closed by deploy/entrypoint.sh before custodium serve binds port 8790.
-      - name: Policy admission example check (A5)
+      # Condition A5 + R1 (DEVIL #13865): verify the committed digest-only ADMITTED-OVERLAY.json
+      # manifest here (zero confidential literals); the live production overlay under
+      # /etc/custodium-prod/overlay is verified fail-closed against this baked manifest by
+      # deploy/entrypoint.sh before custodium serve binds port 8790.
+      - name: Overlay admission manifest check (A5 + R1)
         run: |
           set -euo pipefail
-          python3 -I -B custodium/policy_admission.py deploy/examples/policy/prod-policy.json \
-            deploy/examples/policy/POLICY-ADMISSION.json
+          python3 -I -B custodium/overlay_admission.py --check-manifest deploy/ADMITTED-OVERLAY.json
 
       - name: Sync broker checkout to this main commit
         run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana sync "$GITHUB_SHA"
