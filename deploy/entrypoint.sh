@@ -47,10 +47,7 @@ if [ "${1:-}" = "serve" ]; then
             echo "secrets env file not readable: $CUSTODIUM_SECRETS_ENV_FILE" >&2
             exit 1
         fi
-        set -a
-        # shellcheck disable=SC1090
-        . "$CUSTODIUM_SECRETS_ENV_FILE"
-        set +a
+        exec python3 -m custodium.entrypoint_env "$CUSTODIUM_SECRETS_ENV_FILE" -- custodium "$@"
     fi
 fi
 

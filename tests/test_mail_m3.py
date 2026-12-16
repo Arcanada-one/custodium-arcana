@@ -63,7 +63,8 @@ EXPECTED_CALLERS = {
     "knowledge-collective/Research-Arcana",
     "knowledge-collective/KC-Brain",
     "knowledge-collective/KC-SWE",
-    "knowledge-collective/Bot-Brain",
+    "arcanada/Bot-Brain",
+    "arcanada/Gateway-SWE",
 }
 
 
