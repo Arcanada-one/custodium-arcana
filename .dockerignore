@@ -9,6 +9,7 @@ specifications
 docs
 deploy/*
 !deploy/entrypoint.sh
+!deploy/ADMITTED-OVERLAY.json
 **/__pycache__
 .env
 .env.*
