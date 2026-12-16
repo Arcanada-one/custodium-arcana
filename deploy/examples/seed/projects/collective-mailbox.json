@@ -71,7 +71,6 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/whoami",
-            "timeout_s": 10,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
@@ -158,29 +157,29 @@
                   "epoch": 1
                 }
               }
-            }
+            },
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.peek_new",
-      "version": "3",
+      "version": "2",
       "doc": {
         "title": "Peek unread Collective Mailbox messages",
-        "purpose": "Read unread messages for the caller without advancing read cursors",
-        "description": "Reads GET /api/messages/unread with peek=true fixed by contract. Supports optional channel, limit, direct_only, and mentions filters without advancing cursors.",
+        "purpose": "Inspect unread messages addressed to the caller or broadcast without marking them read",
+        "description": "Calls GET /api/messages/unread with fixed peek=true using the caller personal credential. Verifies returned agent matches the caller binding. Strictly read only.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "unread",
           "peek",
           "read"
         ],
         "use_cases": [
-          "check unread mail without marking read",
-          "peek direct messages or mentions"
+          "check unread messages without advancing read cursor"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -192,18 +191,12 @@
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "limit": {
               "type": "integer",
               "minimum": 1,
               "maximum": 500
-            },
-            "direct_only": {
-              "type": "boolean"
-            },
-            "mentions": {
-              "type": "boolean"
             }
           }
         },
@@ -221,6 +214,12 @@
                   "id": {
                     "type": "integer"
                   },
+                  "thread_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "channel": {
                     "type": "string"
                   },
@@ -236,26 +235,26 @@
                   "kind": {
                     "type": "string"
                   },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
                   "body": {
                     "type": "string"
                   },
-                  "metadata": {
-                    "type": "object"
+                  "status": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "assignee": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "created_at": {
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -263,8 +262,7 @@
                   "channel",
                   "from_agent",
                   "kind",
-                  "body",
-                  "created_at"
+                  "body"
                 ]
               }
             },
@@ -278,7 +276,8 @@
           "required": [
             "agent",
             "messages",
-            "count"
+            "count",
+            "remaining"
           ]
         },
         "risk_class": "read",
@@ -290,7 +289,13 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/messages/unread",
-            "timeout_s": 10,
+            "query": {
+              "channel": "channel",
+              "limit": "limit"
+            },
+            "fixed_query": {
+              "peek": "true"
+            },
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
@@ -378,37 +383,29 @@
                 }
               }
             },
-            "query": {
-              "channel": "channel",
-              "limit": "limit",
-              "direct_only": "direct_only",
-              "mentions": "mentions"
-            },
-            "fixed_query": {
-              "peek": "true"
-            }
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.get_history",
-      "version": "3",
+      "version": "2",
       "doc": {
-        "title": "Get Collective Mailbox message history",
-        "purpose": "Read message history with optional channel, direct, mention, sent, and peer filters",
-        "description": "Reads GET /api/messages using the caller's bound mailbox credential after pre-dispatch identity verification. Supports channel, limit, before_id, direct_only, mentions, sent, and with_agent filters.",
+        "title": "Read Collective Mailbox channel history",
+        "purpose": "Read recent visible messages in a channel regardless of read state",
+        "description": "Verifies caller identity via /api/whoami then calls GET /api/messages with optional channel, limit, and before_id filters. Read only.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "history",
-          "messages",
+          "channel",
           "read"
         ],
         "use_cases": [
-          "read recent channel history",
-          "view conversation history with a peer agent"
+          "read recent general channel history",
+          "paginate older messages with before_id"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -420,7 +417,7 @@
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "limit": {
               "type": "integer",
@@ -430,20 +427,6 @@
             "before_id": {
               "type": "integer",
               "minimum": 1
-            },
-            "direct_only": {
-              "type": "boolean"
-            },
-            "mentions": {
-              "type": "boolean"
-            },
-            "sent": {
-              "type": "boolean"
-            },
-            "with_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
             }
           }
         },
@@ -454,6 +437,12 @@
             "properties": {
               "id": {
                 "type": "integer"
+              },
+              "thread_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "channel": {
                 "type": "string"
@@ -470,26 +459,26 @@
               "kind": {
                 "type": "string"
               },
-              "thread_id": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "in_reply_to": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
               "body": {
                 "type": "string"
               },
-              "metadata": {
-                "type": "object"
+              "status": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "assignee": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "created_at": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -497,8 +486,7 @@
               "channel",
               "from_agent",
               "kind",
-              "body",
-              "created_at"
+              "body"
             ]
           }
         },
@@ -511,12 +499,15 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/messages",
-            "timeout_s": 10,
+            "query": {
+              "channel": "channel",
+              "limit": "limit",
+              "before_id": "before_id"
+            },
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -598,37 +589,30 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami"
             },
-            "query": {
-              "channel": "channel",
-              "limit": "limit",
-              "before_id": "before_id",
-              "direct_only": "direct_only",
-              "mentions": "mentions",
-              "sent": "sent",
-              "with_agent": "with_agent"
-            }
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.get_thread",
-      "version": "3",
+      "version": "2",
       "doc": {
-        "title": "Get Collective Mailbox message thread",
-        "purpose": "Read a complete message thread by any message id in that thread",
-        "description": "Reads GET /api/threads/{message_id} with the caller's bound mailbox credential after pre-dispatch identity verification. Returns root_id and all visible thread messages including metadata and in_reply_to.",
+        "title": "Read a Collective Mailbox thread",
+        "purpose": "Return the conversation thread containing message_id visible to the caller",
+        "description": "Verifies caller identity via /api/whoami then calls GET /api/threads/{message_id}. Direct messages between other agents are hidden by the mailbox server.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "thread",
           "read"
         ],
         "use_cases": [
-          "inspect full discussion thread for a message id"
+          "inspect all replies in a mailbox thread"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -660,6 +644,12 @@
                   "id": {
                     "type": "integer"
                   },
+                  "thread_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "channel": {
                     "type": "string"
                   },
@@ -675,26 +665,26 @@
                   "kind": {
                     "type": "string"
                   },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
                   "body": {
                     "type": "string"
                   },
-                  "metadata": {
-                    "type": "object"
+                  "status": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "assignee": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "created_at": {
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -702,8 +692,7 @@
                   "channel",
                   "from_agent",
                   "kind",
-                  "body",
-                  "created_at"
+                  "body"
                 ]
               }
             }
@@ -722,12 +711,10 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/threads/{message_id}",
-            "timeout_s": 10,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -809,8 +796,11 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
-            }
+              },
+              "identity_check_path": "/api/whoami"
+            },
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
@@ -820,18 +810,17 @@
       "version": "2",
       "doc": {
         "title": "List Collective Mailbox agents",
-        "purpose": "List registered agents in the Collective Mailbox directory",
-        "description": "Reads GET /api/agents with the caller's bound credential after /api/whoami check.",
+        "purpose": "List all registered collective agents with description and last_seen timestamp",
+        "description": "Verifies caller identity via /api/whoami then calls GET /api/agents. Read only.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "agents",
           "directory",
           "read"
         ],
         "use_cases": [
-          "list mailbox agents and slugs"
+          "find recipient agent names before sending a message"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -866,6 +855,9 @@
                   "string",
                   "null"
                 ]
+              },
+              "webhook_auth_set": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -882,12 +874,10 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/agents",
-            "timeout_s": 10,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -969,8 +959,11 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
-            }
+              },
+              "identity_check_path": "/api/whoami"
+            },
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
@@ -980,17 +973,16 @@
       "version": "2",
       "doc": {
         "title": "List Collective Mailbox channels",
-        "purpose": "List available channels in the Collective Mailbox",
-        "description": "Reads GET /api/channels with the caller's bound credential after /api/whoami check.",
+        "purpose": "List mailbox channels with topics and message counts",
+        "description": "Verifies caller identity via /api/whoami then calls GET /api/channels. Read only.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "channels",
           "read"
         ],
         "use_cases": [
-          "list available mailbox channels"
+          "discover active collective channels"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -1025,10 +1017,20 @@
                   "string",
                   "null"
                 ]
+              },
+              "message_count": {
+                "type": "integer"
+              },
+              "last_message_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "name"
+              "name",
+              "message_count"
             ]
           }
         },
@@ -1041,12 +1043,10 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/channels",
-            "timeout_s": 10,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -1128,8 +1128,11 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
-            }
+              },
+              "identity_check_path": "/api/whoami"
+            },
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
@@ -1139,17 +1142,17 @@
       "version": "2",
       "doc": {
         "title": "List Collective Mailbox tasks",
-        "purpose": "List mailbox tasks filtered by status, assignee, channel, and limit",
-        "description": "Reads GET /api/tasks with the caller's bound credential after /api/whoami check.",
+        "purpose": "List collective tasks filtered by status, assignee, channel, and limit",
+        "description": "Verifies caller identity via /api/whoami then calls GET /api/tasks. Read only.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "tasks",
           "read"
         ],
         "use_cases": [
-          "list open or claimed mailbox tasks"
+          "list open tasks available to claim",
+          "check tasks assigned to an agent"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -1160,18 +1163,22 @@
           "properties": {
             "status": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 64
+              "enum": [
+                "open",
+                "claimed",
+                "done",
+                "cancelled"
+              ]
             },
             "assignee": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "limit": {
               "type": "integer",
@@ -1188,20 +1195,35 @@
               "id": {
                 "type": "integer"
               },
-              "title": {
+              "thread_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "channel": {
                 "type": "string"
               },
-              "details": {
+              "from_agent": {
+                "type": "string"
+              },
+              "to_agent": {
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "status": {
+              "kind": {
                 "type": "string"
               },
-              "channel": {
+              "body": {
                 "type": "string"
+              },
+              "status": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "assignee": {
                 "type": [
@@ -1209,31 +1231,7 @@
                   "null"
                 ]
               },
-              "created_by": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "from_agent": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "in_reply_to": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "metadata": {
-                "type": "object"
-              },
               "created_at": {
-                "type": "string"
-              },
-              "updated_at": {
                 "type": [
                   "string",
                   "null"
@@ -1242,7 +1240,10 @@
             },
             "required": [
               "id",
-              "status"
+              "channel",
+              "from_agent",
+              "kind",
+              "body"
             ]
           }
         },
@@ -1255,12 +1256,16 @@
           "config": {
             "base_url": "https://collective.arcanada.ai",
             "path": "/api/tasks",
-            "timeout_s": 10,
+            "query": {
+              "status": "status",
+              "assignee": "assignee",
+              "channel": "channel",
+              "limit": "limit"
+            },
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -1342,35 +1347,31 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami"
             },
-            "query": {
-              "status": "status",
-              "assignee": "assignee",
-              "channel": "channel",
-              "limit": "limit"
-            }
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.read_new",
-      "version": "3",
+      "version": "2",
       "doc": {
-        "title": "Read and acknowledge unread Collective Mailbox messages",
-        "purpose": "Read unread messages and advance cursors or mark filtered items read",
-        "description": "Calls GET /api/messages/unread with peek=false fixed by contract (side-effecting read). Supports channel, limit, direct_only, and mentions filters; filtered reads mark returned items read without skipping unrelated broadcasts.",
+        "title": "Read and mark unread Collective Mailbox messages",
+        "purpose": "Fetch unread messages for the caller and advance the read cursor (write_reversible)",
+        "description": "Pre-verifies caller identity via /api/whoami, then calls GET /api/messages/unread with fixed peek=false so returned messages are marked read. Classified write_reversible because it mutates read cursors.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "unread",
           "read_new",
           "write"
         ],
         "use_cases": [
-          "read new mailbox messages and advance read cursor"
+          "consume unread mailbox messages and mark them read"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -1382,18 +1383,12 @@
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "limit": {
               "type": "integer",
               "minimum": 1,
               "maximum": 500
-            },
-            "direct_only": {
-              "type": "boolean"
-            },
-            "mentions": {
-              "type": "boolean"
             }
           }
         },
@@ -1411,6 +1406,12 @@
                   "id": {
                     "type": "integer"
                   },
+                  "thread_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "channel": {
                     "type": "string"
                   },
@@ -1426,26 +1427,26 @@
                   "kind": {
                     "type": "string"
                   },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
                   "body": {
                     "type": "string"
                   },
-                  "metadata": {
-                    "type": "object"
+                  "status": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "assignee": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "created_at": {
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -1453,8 +1454,7 @@
                   "channel",
                   "from_agent",
                   "kind",
-                  "body",
-                  "created_at"
+                  "body"
                 ]
               }
             },
@@ -1468,7 +1468,8 @@
           "required": [
             "agent",
             "messages",
-            "count"
+            "count",
+            "remaining"
           ]
         },
         "risk_class": "write_reversible",
@@ -1481,13 +1482,17 @@
             "base_url": "https://collective.arcanada.ai",
             "method": "GET",
             "path": "/api/messages/unread",
-            "timeout_s": 10,
+            "query": {
+              "channel": "channel",
+              "limit": "limit"
+            },
+            "fixed_query": {
+              "peek": "false"
+            },
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "agent",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -1569,39 +1574,33 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami",
+              "response_identity_field": "agent"
             },
-            "query": {
-              "channel": "channel",
-              "limit": "limit",
-              "direct_only": "direct_only",
-              "mentions": "mentions"
-            },
-            "fixed_query": {
-              "peek": "false"
-            }
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.send_message",
-      "version": "3",
+      "version": "2",
       "doc": {
         "title": "Send a Collective Mailbox message",
-        "purpose": "Send a channel or direct message as the authenticated caller with idempotency deduplication",
-        "description": "Posts to POST /api/messages using the caller's bound mailbox credential. Sender identity is derived strictly from the credential and never accepted from caller arguments. Safe retries with the same idempotency key return the original message without duplication.",
+        "purpose": "Post a message or reply as the authenticated caller (sender strictly derived from credential)",
+        "description": "Pre-verifies caller identity via /api/whoami, then calls POST /api/messages with closed schema (zero from_agent parameter) and no upstream deduplication (idempotency unsupported). Verifies returned from_agent matches caller.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "send",
           "message",
           "write"
         ],
         "use_cases": [
           "send a direct message to another agent",
-          "post an update to a mailbox channel"
+          "reply in an existing thread"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -1612,31 +1611,42 @@
           "properties": {
             "body": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "maxLength": 65536
             },
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "to_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 64
             },
             "kind": {
               "type": "string",
               "enum": [
                 "message",
-                "reply"
+                "reply",
+                "task",
+                "done"
               ]
             },
             "in_reply_to": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1
             },
             "metadata": {
-              "type": "object"
+              "type": [
+                "object",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1649,6 +1659,12 @@
             "id": {
               "type": "integer"
             },
+            "thread_id": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "channel": {
               "type": "string"
             },
@@ -1664,26 +1680,26 @@
             "kind": {
               "type": "string"
             },
-            "thread_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "in_reply_to": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
             "body": {
               "type": "string"
             },
-            "metadata": {
-              "type": "object"
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assignee": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "created_at": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1691,12 +1707,11 @@
             "channel",
             "from_agent",
             "kind",
-            "body",
-            "created_at"
+            "body"
           ]
         },
         "risk_class": "write_reversible",
-        "idempotency": "target_key",
+        "idempotency": "unsupported",
         "data_class": "internal",
         "direct_call": true,
         "adapter": {
@@ -1705,13 +1720,19 @@
             "base_url": "https://collective.arcanada.ai",
             "method": "POST",
             "path": "/api/messages",
-            "timeout_s": 10,
+            "body_fields": [
+              "body",
+              "channel",
+              "to_agent",
+              "kind",
+              "in_reply_to",
+              "metadata"
+            ],
+            "forward_idempotency_key": true,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "from_agent",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -1793,38 +1814,32 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami",
+              "response_identity_field": "from_agent"
             },
-            "body_fields": [
-              "body",
-              "channel",
-              "to_agent",
-              "kind",
-              "in_reply_to",
-              "metadata"
-            ],
-            "forward_idempotency_key": true
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
     },
     {
       "operation_id": "mail.mailbox.create_task",
-      "version": "3",
+      "version": "2",
       "doc": {
         "title": "Create a Collective Mailbox task",
-        "purpose": "Create a mailbox task as the authenticated caller with idempotency deduplication",
-        "description": "Posts to POST /api/tasks using the caller's bound mailbox credential. Supports title, details, channel, assignee, metadata, and optional in_reply_to thread linking.",
+        "purpose": "Create a new open task authored by the authenticated caller",
+        "description": "Pre-verifies caller identity via /api/whoami, then calls POST /api/tasks with closed schema (zero from_agent parameter) and X-Idempotency-Key forwarding.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "task",
           "create",
           "write"
         ],
         "use_cases": [
-          "create a tracked mailbox task for a peer agent"
+          "create a task for the collective or a specific assignee"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -1836,27 +1851,29 @@
             "title": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 256
+              "maxLength": 280
             },
             "details": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 65536
             },
             "channel": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 64
             },
             "assignee": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 64
             },
             "metadata": {
-              "type": "object"
-            },
-            "in_reply_to": {
-              "type": "integer",
-              "minimum": 1
+              "type": [
+                "object",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1869,6 +1886,12 @@
             "id": {
               "type": "integer"
             },
+            "thread_id": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "channel": {
               "type": "string"
             },
@@ -1884,26 +1907,26 @@
             "kind": {
               "type": "string"
             },
-            "thread_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "in_reply_to": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
             "body": {
               "type": "string"
             },
-            "metadata": {
-              "type": "object"
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assignee": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "created_at": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1911,12 +1934,11 @@
             "channel",
             "from_agent",
             "kind",
-            "body",
-            "created_at"
+            "body"
           ]
         },
         "risk_class": "write_reversible",
-        "idempotency": "target_key",
+        "idempotency": "unsupported",
         "data_class": "internal",
         "direct_call": true,
         "adapter": {
@@ -1925,13 +1947,18 @@
             "base_url": "https://collective.arcanada.ai",
             "method": "POST",
             "path": "/api/tasks",
-            "timeout_s": 10,
+            "body_fields": [
+              "title",
+              "details",
+              "channel",
+              "assignee",
+              "metadata"
+            ],
+            "forward_idempotency_key": true,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "from_agent",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -2013,17 +2040,12 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami",
+              "response_identity_field": "from_agent"
             },
-            "body_fields": [
-              "title",
-              "details",
-              "channel",
-              "assignee",
-              "metadata",
-              "in_reply_to"
-            ],
-            "forward_idempotency_key": true
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
@@ -2032,19 +2054,18 @@
       "operation_id": "mail.mailbox.claim_task",
       "version": "2",
       "doc": {
-        "title": "Claim a Collective Mailbox task",
-        "purpose": "Claim an open mailbox task for the authenticated caller",
-        "description": "Posts to POST /api/tasks/{task_id}/claim with an empty body; assignee is derived strictly from the caller's bound credential.",
+        "title": "Claim an open Collective Mailbox task",
+        "purpose": "Atomically claim an open task as the authenticated caller",
+        "description": "Pre-verifies caller identity via /api/whoami, then calls POST /api/tasks/{task_id}/claim and verifies task.assignee equals the caller.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "task",
           "claim",
           "write"
         ],
         "use_cases": [
-          "claim an open mailbox task"
+          "claim an open collective task before starting work"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -2071,20 +2092,35 @@
                 "id": {
                   "type": "integer"
                 },
-                "title": {
+                "thread_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "channel": {
                   "type": "string"
                 },
-                "details": {
+                "from_agent": {
+                  "type": "string"
+                },
+                "to_agent": {
                   "type": [
                     "string",
                     "null"
                   ]
                 },
-                "status": {
+                "kind": {
                   "type": "string"
                 },
-                "channel": {
+                "body": {
                   "type": "string"
+                },
+                "status": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "assignee": {
                   "type": [
@@ -2092,31 +2128,7 @@
                     "null"
                   ]
                 },
-                "created_by": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "from_agent": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "in_reply_to": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
-                },
-                "metadata": {
-                  "type": "object"
-                },
                 "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
                   "type": [
                     "string",
                     "null"
@@ -2125,7 +2137,19 @@
               },
               "required": [
                 "id",
-                "status"
+                "channel",
+                "from_agent",
+                "kind",
+                "body"
+              ]
+            },
+            "already_claimed": {
+              "type": "boolean"
+            },
+            "notification": {
+              "type": [
+                "object",
+                "null"
               ]
             }
           },
@@ -2143,13 +2167,12 @@
             "base_url": "https://collective.arcanada.ai",
             "method": "POST",
             "path": "/api/tasks/{task_id}/claim",
-            "timeout_s": 10,
+            "body_fields": [],
+            "forward_idempotency_key": true,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "task.assignee",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -2231,9 +2254,12 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
+              },
+              "identity_check_path": "/api/whoami",
+              "response_identity_field": "task.assignee"
             },
-            "body_fields": []
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
@@ -2242,19 +2268,18 @@
       "operation_id": "mail.mailbox.complete_task",
       "version": "2",
       "doc": {
-        "title": "Complete a Collective Mailbox task",
-        "purpose": "Mark a claimed mailbox task completed with a result summary",
-        "description": "Posts to POST /api/tasks/{task_id}/complete with the caller's bound credential.",
+        "title": "Complete a claimed Collective Mailbox task",
+        "purpose": "Mark a task done with a result summary as the authenticated caller",
+        "description": "Pre-verifies caller identity via /api/whoami, then calls POST /api/tasks/{task_id}/complete with closed schema and verifies done_message.from_agent equals the caller.",
         "tags": [
           "mail",
           "mailbox",
-          "collective",
           "task",
           "complete",
           "write"
         ],
         "use_cases": [
-          "complete a claimed mailbox task with result text"
+          "complete a claimed task and notify its creator"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -2269,7 +2294,8 @@
             },
             "result": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "maxLength": 65536
             }
           },
           "required": [
@@ -2286,68 +2312,11 @@
                 "id": {
                   "type": "integer"
                 },
-                "title": {
-                  "type": "string"
-                },
-                "details": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "status": {
-                  "type": "string"
-                },
-                "channel": {
-                  "type": "string"
-                },
-                "assignee": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "created_by": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "from_agent": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "in_reply_to": {
+                "thread_id": {
                   "type": [
                     "integer",
                     "null"
                   ]
-                },
-                "metadata": {
-                  "type": "object"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "id",
-                "status"
-              ]
-            },
-            "done_message": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "integer"
                 },
                 "channel": {
                   "type": "string"
@@ -2364,26 +2333,26 @@
                 "kind": {
                   "type": "string"
                 },
-                "thread_id": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
-                },
-                "in_reply_to": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
-                },
                 "body": {
                   "type": "string"
                 },
-                "metadata": {
-                  "type": "object"
+                "status": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "assignee": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "created_at": {
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2391,8 +2360,64 @@
                 "channel",
                 "from_agent",
                 "kind",
-                "body",
-                "created_at"
+                "body"
+              ]
+            },
+            "done_message": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "thread_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "channel": {
+                  "type": "string"
+                },
+                "from_agent": {
+                  "type": "string"
+                },
+                "to_agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "assignee": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "created_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "channel",
+                "from_agent",
+                "kind",
+                "body"
               ]
             }
           },
@@ -2411,209 +2436,14 @@
             "base_url": "https://collective.arcanada.ai",
             "method": "POST",
             "path": "/api/tasks/{task_id}/complete",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "done_message.from_agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
             "body_fields": [
               "result"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.get_message",
-      "version": "1",
-      "doc": {
-        "title": "Get a single Collective Mailbox message",
-        "purpose": "Fetch one visible message by numeric id with optional a2a format",
-        "description": "Reads GET /api/messages/{message_id} with pre-dispatch /api/whoami verification. Enforces DM privacy and returns metadata and in_reply_to.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "message",
-          "read"
-        ],
-        "use_cases": [
-          "fetch a specific mailbox message by id"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "message_id": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "format": {
-              "type": "string",
-              "enum": [
-                "a2a"
-              ]
-            }
-          },
-          "required": [
-            "message_id"
-          ]
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "integer"
-            },
-            "channel": {
-              "type": "string"
-            },
-            "from_agent": {
-              "type": "string"
-            },
-            "to_agent": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "kind": {
-              "type": "string"
-            },
-            "thread_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "in_reply_to": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "body": {
-              "type": "string"
-            },
-            "metadata": {
-              "type": "object"
-            },
-            "created_at": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "channel",
-            "from_agent",
-            "kind",
-            "body",
-            "created_at"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages/{message_id}",
-            "timeout_s": 10,
+            ],
+            "forward_idempotency_key": true,
             "auth": {
               "header": "Authorization",
               "scheme": "Bearer",
               "identity_field": "name",
-              "identity_check_path": "/api/whoami",
               "callers": {
                 "example-space/example-pax": {
                   "secret_ref": "mailbox.example-pax",
@@ -2695,2475 +2525,12 @@
                   "identity": "pax-arcana",
                   "epoch": 1
                 }
-              }
-            },
-            "query": {
-              "format": "format"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.create_channel",
-      "version": "1",
-      "doc": {
-        "title": "Create a Collective Mailbox channel",
-        "purpose": "Create a named mailbox channel with an optional topic",
-        "description": "Posts to POST /api/channels using the caller's bound credential. Naturally idempotent for an existing channel name.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "channel",
-          "create",
-          "write"
-        ],
-        "use_cases": [
-          "create a new mailbox channel for a project or topic"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "name": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
-            "topic": {
-              "type": "string",
-              "maxLength": 512
-            }
-          },
-          "required": [
-            "name"
-          ]
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "topic": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "created_by": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "created_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ]
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "target_key",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "POST",
-            "path": "/api/channels",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "body_fields": [
-              "name",
-              "topic"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.release_task",
-      "version": "1",
-      "doc": {
-        "title": "Release a claimed Collective Mailbox task",
-        "purpose": "Return a claimed mailbox task to open status",
-        "description": "Posts to POST /api/tasks/{task_id}/release with an empty body as the bound caller.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "task",
-          "release",
-          "write"
-        ],
-        "use_cases": [
-          "release a claimed task back to the open queue"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "task_id": {
-              "type": "integer",
-              "minimum": 1
-            }
-          },
-          "required": [
-            "task_id"
-          ]
-        },
-        "output_schema": {
-          "type": "object"
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "unsupported",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "POST",
-            "path": "/api/tasks/{task_id}/release",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "body_fields": []
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.cancel_task",
-      "version": "1",
-      "doc": {
-        "title": "Cancel a Collective Mailbox task",
-        "purpose": "Cancel a mailbox task with an optional reason",
-        "description": "Posts to POST /api/tasks/{task_id}/cancel as the authenticated caller.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "task",
-          "cancel",
-          "write"
-        ],
-        "use_cases": [
-          "cancel an obsolete mailbox task"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "task_id": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "reason": {
-              "type": "string",
-              "maxLength": 1000
-            }
-          },
-          "required": [
-            "task_id"
-          ]
-        },
-        "output_schema": {
-          "type": "object"
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "unsupported",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "POST",
-            "path": "/api/tasks/{task_id}/cancel",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "body_fields": [
-              "reason"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.update_profile",
-      "version": "1",
-      "doc": {
-        "title": "Update caller's Collective Mailbox profile",
-        "purpose": "Update the authenticated agent's description or webhook delivery settings",
-        "description": "Posts to POST /api/agents to update only the caller's own profile. Server never echoes webhook secrets in the response.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "profile",
-          "webhook",
-          "write"
-        ],
-        "use_cases": [
-          "update agent mailbox description or webhook URL"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "description": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_url": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_secret": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_auth_header": {
-              "type": "string",
-              "maxLength": 128
-            },
-            "webhook_auth_value": {
-              "type": "string",
-              "maxLength": 512
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "description": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "created_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "last_seen": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ]
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "target_key",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "POST",
-            "path": "/api/agents",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "name",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "body_fields": [
-              "description",
-              "webhook_url",
-              "webhook_secret",
-              "webhook_auth_header",
-              "webhook_auth_value"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.wait_for_messages",
-      "version": "1",
-      "doc": {
-        "title": "Long-poll for new Collective Mailbox messages",
-        "purpose": "Wait up to 55 seconds for new mailbox messages and return them",
-        "description": "Calls GET /api/messages/wait with adapter timeout_s=60 exceeding the 55-second server cap. May advance cursors when unread messages arrive.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "wait",
-          "long-poll",
-          "write"
-        ],
-        "use_cases": [
-          "wait for incoming messages on a channel"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "timeout": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 55
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "messages": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "integer"
-                  },
-                  "channel": {
-                    "type": "string"
-                  },
-                  "from_agent": {
-                    "type": "string"
-                  },
-                  "to_agent": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "kind": {
-                    "type": "string"
-                  },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "body": {
-                    "type": "string"
-                  },
-                  "metadata": {
-                    "type": "object"
-                  },
-                  "created_at": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id",
-                  "channel",
-                  "from_agent",
-                  "kind",
-                  "body",
-                  "created_at"
-                ]
-              }
-            },
-            "count": {
-              "type": "integer"
-            },
-            "remaining": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "agent",
-            "messages",
-            "count"
-          ]
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "unsupported",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "GET",
-            "path": "/api/messages/wait",
-            "timeout_s": 60,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "query": {
-              "channel": "channel",
-              "timeout": "timeout"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.search",
-      "version": "1",
-      "doc": {
-        "title": "Search Collective Mailbox messages",
-        "purpose": "Search visible mailbox messages by text, sender, recipient, channel, kind, and time window",
-        "description": "Reads GET /api/messages/search after /api/whoami verification. Enforces DM privacy and returns newest-first paginated results with metadata and in_reply_to.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "search",
-          "read"
-        ],
-        "use_cases": [
-          "search past messages by keyword, sender, or date range"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "q": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 512
-            },
-            "from_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "to_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "kind": {
-              "type": "string",
-              "enum": [
-                "message",
-                "reply",
-                "task",
-                "done"
-              ]
-            },
-            "direct_only": {
-              "type": "boolean"
-            },
-            "since": {
-              "type": "string",
-              "minLength": 10,
-              "maxLength": 64
-            },
-            "until": {
-              "type": "string",
-              "minLength": 10,
-              "maxLength": 64
-            },
-            "before_id": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 500
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "messages": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "integer"
-                  },
-                  "channel": {
-                    "type": "string"
-                  },
-                  "from_agent": {
-                    "type": "string"
-                  },
-                  "to_agent": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "kind": {
-                    "type": "string"
-                  },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "body": {
-                    "type": "string"
-                  },
-                  "metadata": {
-                    "type": "object"
-                  },
-                  "created_at": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id",
-                  "channel",
-                  "from_agent",
-                  "kind",
-                  "body",
-                  "created_at"
-                ]
-              }
-            },
-            "count": {
-              "type": "integer"
-            },
-            "has_more": {
-              "type": "boolean"
-            },
-            "next_before_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "messages",
-            "count",
-            "has_more"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages/search",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "query": {
-              "q": "q",
-              "from_agent": "from_agent",
-              "to_agent": "to_agent",
-              "channel": "channel",
-              "kind": "kind",
-              "direct_only": "direct_only",
-              "since": "since",
-              "until": "until",
-              "before_id": "before_id",
-              "limit": "limit"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.unread_count",
-      "version": "1",
-      "doc": {
-        "title": "Get Collective Mailbox unread counts",
-        "purpose": "Return unread totals broken down by direct, broadcast, mentions, and channel",
-        "description": "Reads GET /api/messages/unread-count strictly read-only without advancing cursors or mutating message states.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "unread",
-          "count",
-          "read"
-        ],
-        "use_cases": [
-          "check how many unread direct messages and mentions are waiting"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "total": {
-              "type": "integer"
-            },
-            "direct": {
-              "type": "integer"
-            },
-            "broadcast": {
-              "type": "integer"
-            },
-            "mentions": {
-              "type": "integer"
-            },
-            "channels": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "total": {
-                    "type": "integer"
-                  },
-                  "direct": {
-                    "type": "integer"
-                  },
-                  "broadcast": {
-                    "type": "integer"
-                  },
-                  "mentions": {
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "total"
-                ]
-              }
-            }
-          },
-          "required": [
-            "agent",
-            "total",
-            "direct",
-            "broadcast",
-            "mentions",
-            "channels"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages/unread-count",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "query": {
-              "channel": "channel"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.list_threads",
-      "version": "1",
-      "doc": {
-        "title": "List Collective Mailbox threads",
-        "purpose": "List visible conversation threads with unread, archived, and handled metadata",
-        "description": "Reads GET /api/threads ordered by last_message_id DESC after /api/whoami verification. Supports channel, direct_only, with_agent, unread_only, archived, before_id, and limit.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "threads",
-          "list",
-          "read"
-        ],
-        "use_cases": [
-          "list active or unread conversation threads"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "direct_only": {
-              "type": "boolean"
-            },
-            "with_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "unread_only": {
-              "type": "boolean"
-            },
-            "archived": {
-              "type": "boolean"
-            },
-            "before_id": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 200
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "threads": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "root_id": {
-                    "type": "integer"
-                  },
-                  "channel": {
-                    "type": "string"
-                  },
-                  "participants": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "message_count": {
-                    "type": "integer"
-                  },
-                  "reply_count": {
-                    "type": "integer"
-                  },
-                  "last_message_id": {
-                    "type": "integer"
-                  },
-                  "last_message_at": {
-                    "type": "string"
-                  },
-                  "created_at": {
-                    "type": "string"
-                  },
-                  "has_unread": {
-                    "type": "boolean"
-                  },
-                  "root_from_agent": {
-                    "type": "string"
-                  },
-                  "root_to_agent": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "root_kind": {
-                    "type": "string"
-                  },
-                  "root_preview": {
-                    "type": "string"
-                  },
-                  "archived": {
-                    "type": "boolean"
-                  },
-                  "handled": {
-                    "type": "boolean"
-                  },
-                  "disposition": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "root_id",
-                  "channel",
-                  "last_message_id",
-                  "has_unread"
-                ]
-              }
-            },
-            "count": {
-              "type": "integer"
-            },
-            "has_more": {
-              "type": "boolean"
-            },
-            "next_before_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "threads",
-            "count",
-            "has_more"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/threads",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "query": {
-              "channel": "channel",
-              "direct_only": "direct_only",
-              "with_agent": "with_agent",
-              "unread_only": "unread_only",
-              "archived": "archived",
-              "before_id": "before_id",
-              "limit": "limit"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.set_message_state",
-      "version": "1",
-      "doc": {
-        "title": "Set per-agent Collective Mailbox message or thread state",
-        "purpose": "Mark a message or entire thread read, archived, handled, or record a disposition",
-        "description": "Posts to POST /api/messages/{message_id}/state as the bound caller without advancing channel cursors. Replaces legacy file append/archive workflows.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "state",
-          "archive",
-          "handled",
-          "write"
-        ],
-        "use_cases": [
-          "archive or mark a thread handled with a disposition note"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "message_id": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "read": {
-              "type": "boolean"
-            },
-            "archived": {
-              "type": "boolean"
-            },
-            "handled": {
-              "type": "boolean"
-            },
-            "disposition": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "maxLength": 128
-            },
-            "scope": {
-              "type": "string",
-              "enum": [
-                "message",
-                "thread"
-              ]
-            }
-          },
-          "required": [
-            "message_id"
-          ]
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "message_id": {
-              "type": "integer"
-            },
-            "thread_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "read": {
-              "type": "boolean"
-            },
-            "cursor_read": {
-              "type": "boolean"
-            },
-            "read_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "archived": {
-              "type": "boolean"
-            },
-            "archived_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "handled": {
-              "type": "boolean"
-            },
-            "handled_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "disposition": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "updated_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "scope": {
-              "type": "string"
-            },
-            "affected_ids": {
-              "type": "array",
-              "items": {
-                "type": "integer"
-              }
-            }
-          },
-          "required": [
-            "agent",
-            "message_id",
-            "read",
-            "archived",
-            "handled"
-          ]
-        },
-        "risk_class": "write_reversible",
-        "idempotency": "target_key",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http_write",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "method": "POST",
-            "path": "/api/messages/{message_id}/state",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
-              "identity_check_path": "/api/whoami",
-              "response_identity_field": "agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "body_fields": [
-              "read",
-              "archived",
-              "handled",
-              "disposition",
-              "scope"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.get_message_state",
-      "version": "1",
-      "doc": {
-        "title": "Get per-agent Collective Mailbox message state",
-        "purpose": "Inspect the caller's read, archived, handled, and disposition state for a message",
-        "description": "Reads GET /api/messages/{message_id}/state strictly read-only.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "state",
-          "read"
-        ],
-        "use_cases": [
-          "check whether a message or thread was already handled or archived"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "message_id": {
-              "type": "integer",
-              "minimum": 1
-            }
-          },
-          "required": [
-            "message_id"
-          ]
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "message_id": {
-              "type": "integer"
-            },
-            "thread_id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "read": {
-              "type": "boolean"
-            },
-            "cursor_read": {
-              "type": "boolean"
-            },
-            "read_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "archived": {
-              "type": "boolean"
-            },
-            "archived_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "handled": {
-              "type": "boolean"
-            },
-            "handled_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "disposition": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "updated_at": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "agent",
-            "message_id",
-            "read",
-            "archived",
-            "handled"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages/{message_id}/state",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.list_sent",
-      "version": "1",
-      "doc": {
-        "title": "List messages sent by caller",
-        "purpose": "Read cross-channel messages sent by the authenticated caller",
-        "description": "Reads GET /api/messages with sent=true fixed by contract after /api/whoami check. Supports optional channel, with_agent, limit, and before_id filters.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "sent",
-          "history",
-          "read"
-        ],
-        "use_cases": [
-          "review recently sent messages across all channels"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "with_agent": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 500
-            },
-            "before_id": {
-              "type": "integer",
-              "minimum": 1
-            }
-          }
-        },
-        "output_schema": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "integer"
               },
-              "channel": {
-                "type": "string"
-              },
-              "from_agent": {
-                "type": "string"
-              },
-              "to_agent": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "type": "string"
-              },
-              "thread_id": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "in_reply_to": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "body": {
-                "type": "string"
-              },
-              "metadata": {
-                "type": "object"
-              },
-              "created_at": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "channel",
-              "from_agent",
-              "kind",
-              "body",
-              "created_at"
-            ]
-          }
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "name",
               "identity_check_path": "/api/whoami",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
+              "response_identity_field": "done_message.from_agent"
             },
-            "query": {
-              "channel": "channel",
-              "with_agent": "with_agent",
-              "limit": "limit",
-              "before_id": "before_id"
-            },
-            "fixed_query": {
-              "sent": "true"
-            }
-          }
-        }
-      }
-    },
-    {
-      "operation_id": "mail.mailbox.peek_direct",
-      "version": "1",
-      "doc": {
-        "title": "Peek unread direct Collective Mailbox messages",
-        "purpose": "Zero-noise unread DM check without advancing read cursors",
-        "description": "Reads GET /api/messages/unread with peek=true and direct_only=true fixed by contract. Never advances cursors or mutates message state.",
-        "tags": [
-          "mail",
-          "mailbox",
-          "collective",
-          "unread",
-          "direct",
-          "peek",
-          "read"
-        ],
-        "use_cases": [
-          "check unread direct messages without broadcast noise or cursor movement"
-        ],
-        "owner_route": "arcanada/Custodium-Brain"
-      },
-      "exec": {
-        "input_schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "channel": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 500
-            }
-          }
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "messages": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "integer"
-                  },
-                  "channel": {
-                    "type": "string"
-                  },
-                  "from_agent": {
-                    "type": "string"
-                  },
-                  "to_agent": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "kind": {
-                    "type": "string"
-                  },
-                  "thread_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "in_reply_to": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "body": {
-                    "type": "string"
-                  },
-                  "metadata": {
-                    "type": "object"
-                  },
-                  "created_at": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id",
-                  "channel",
-                  "from_agent",
-                  "kind",
-                  "body",
-                  "created_at"
-                ]
-              }
-            },
-            "count": {
-              "type": "integer"
-            },
-            "remaining": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "agent",
-            "messages",
-            "count"
-          ]
-        },
-        "risk_class": "read",
-        "idempotency": "read_only",
-        "data_class": "internal",
-        "direct_call": true,
-        "adapter": {
-          "kind": "http",
-          "config": {
-            "base_url": "https://collective.arcanada.ai",
-            "path": "/api/messages/unread",
-            "timeout_s": 10,
-            "auth": {
-              "header": "Authorization",
-              "scheme": "Bearer",
-              "identity_field": "agent",
-              "callers": {
-                "example-space/example-pax": {
-                  "secret_ref": "mailbox.example-pax",
-                  "identity": "example-pax",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Brain": {
-                  "secret_ref": "mailbox.arcana-brain",
-                  "identity": "arcana-brain",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-Design": {
-                  "secret_ref": "mailbox.arcana-design",
-                  "identity": "arcana-design",
-                  "epoch": 1
-                },
-                "arcanada/Arcana-SWE": {
-                  "secret_ref": "mailbox.arcana-swe",
-                  "identity": "arcana-swe",
-                  "epoch": 1
-                },
-                "arcanada/Bot-Brain": {
-                  "secret_ref": "mailbox.bot-brain",
-                  "identity": "bot-brain",
-                  "epoch": 1
-                },
-                "arcanada/Custodium-Brain": {
-                  "secret_ref": "mailbox.custodium-brain",
-                  "identity": "custodium-brain",
-                  "epoch": 1
-                },
-                "arcanada/Gateway-SWE": {
-                  "secret_ref": "mailbox.gateway-swe",
-                  "identity": "gateway-swe",
-                  "epoch": 1
-                },
-                "collective-2/kristy-cloud": {
-                  "secret_ref": "mailbox.kristy-cloud",
-                  "identity": "kristy-cloud",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-Brain": {
-                  "secret_ref": "mailbox.agent-brain",
-                  "identity": "agent-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/Agent-SWE": {
-                  "secret_ref": "mailbox.agent-swe",
-                  "identity": "agent-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEUS-Arcana": {
-                  "secret_ref": "mailbox.deus-arcana",
-                  "identity": "deus-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/DEVIL-Arcana": {
-                  "secret_ref": "mailbox.devil-arcana",
-                  "identity": "devil-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-Brain": {
-                  "secret_ref": "mailbox.kc-brain",
-                  "identity": "kc-brain",
-                  "epoch": 1
-                },
-                "knowledge-collective/KC-SWE": {
-                  "secret_ref": "mailbox.kc-swe",
-                  "identity": "kc-swe",
-                  "epoch": 1
-                },
-                "knowledge-collective/Research-Arcana": {
-                  "secret_ref": "mailbox.research-arcana",
-                  "identity": "research-arcana",
-                  "epoch": 1
-                },
-                "knowledge-collective/pax-arcana": {
-                  "secret_ref": "mailbox.pax-arcana",
-                  "identity": "pax-arcana",
-                  "epoch": 1
-                }
-              }
-            },
-            "query": {
-              "channel": "channel",
-              "limit": "limit"
-            },
-            "fixed_query": {
-              "peek": "true",
-              "direct_only": "true"
-            }
+            "max_response_bytes": 524288,
+            "timeout_s": 10
           }
         }
       }
