@@ -1304,7 +1304,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
     return ops
 
 
-def _validate_roster(doc: Any) -> dict[str, Any]:
+def _validate_roster(doc: Any, *, required_project: str = "collective-mailbox") -> dict[str, Any]:
     if not isinstance(doc, dict) or doc.get("schema") != ROSTER_SCHEMA:
         raise ValueError(f"roster must be a JSON object with schema {ROSTER_SCHEMA!r}")
     roles = doc.get("roles")
@@ -1337,8 +1337,8 @@ def _validate_roster(doc: Any) -> dict[str, Any]:
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
             raise ValueError(f"role #{idx}: epoch must be an integer >= 1")
         projects = role.get("projects")
-        if not isinstance(projects, dict) or "collective-mailbox" not in projects:
-            raise ValueError(f"role #{idx}: projects must include 'collective-mailbox'")
+        if not isinstance(projects, dict) or required_project not in projects:
+            raise ValueError(f"role #{idx}: projects must include {required_project!r}")
         for proj_id, effects in projects.items():
             if not isinstance(proj_id, str) or not proj_id or "*" in proj_id:
                 raise ValueError(f"role #{idx}: invalid project {proj_id!r}")
@@ -1413,6 +1413,91 @@ def validate_seed_version_bumps(previous_card: dict[str, Any], new_card: dict[st
         )
 
 
+
+
+def _norm_base_url(url: str) -> str:
+    return url.strip().rstrip("/").lower()
+
+
+def validate_tenant_isolation(
+    primary_roster: dict[str, Any],
+    primary_base_url: str,
+    extra_rosters: list[dict[str, Any]],
+    *,
+    registered_projects: set[str] | None = None,
+) -> None:
+    """Fail-closed multi-tenant isolation invariants before writing any overlay bytes.
+
+    Guarantees:
+    1. Every extra mailbox roster declares distinct project_id, namespace, and base_url
+       (no two mailbox projects may share a backend URL or collide with any registered project).
+    2. Zero secret_ref or env_var reuse across distinct mailbox projects.
+    3. Every role entry inside an extra roster grants ONLY that extra roster's own project_id.
+    4. No tenant-namespace principal (<extra.namespace>/*) may appear in the primary roster
+       or receive grants on collective-mailbox or any foreign project.
+    """
+    seen_projects: set[str] = {"collective-mailbox"}
+    for r in primary_roster["roles"]:
+        seen_projects.update(r["projects"].keys())
+    if registered_projects:
+        seen_projects.update(registered_projects)
+    seen_namespaces = {"arcanada"}
+    seen_urls = {_norm_base_url(primary_base_url)}
+    primary_principals = {r["principal"] for r in primary_roster["roles"]}
+    seen_secret_refs = {r["secret_ref"] for r in primary_roster["roles"]}
+    seen_env_vars = {r["env_var"] for r in primary_roster["roles"]}
+
+    for er in extra_rosters:
+        pid = er.get("project_id")
+        ns = er.get("namespace")
+        burl = er.get("base_url")
+        if not isinstance(pid, str) or not pid.strip() or pid in seen_projects:
+            raise ValueError(f"extra roster requires unique project_id (got {pid!r})")
+        if not isinstance(ns, str) or not ns.strip() or ns in seen_namespaces:
+            raise ValueError(f"extra roster requires unique isolated namespace (got {ns!r})")
+        if not isinstance(burl, str) or not burl.strip():
+            raise ValueError(f"extra roster {pid!r} requires explicit base_url")
+        norm_url = _norm_base_url(burl)
+        if norm_url in seen_urls:
+            raise ValueError(
+                f"tenant isolation violation: project {pid!r} shares base_url {burl!r} with another mailbox project"
+            )
+        seen_projects.add(pid)
+        seen_namespaces.add(ns)
+        seen_urls.add(norm_url)
+
+        # Tenant-scoped principals must never exist in the primary shared mailbox roster
+        ns_prefix = ns + "/"
+        leaked = sorted(pr for pr in primary_principals if pr.startswith(ns_prefix))
+        if leaked:
+            raise ValueError(
+                f"tenant isolation violation: isolated namespace {ns!r} principals found in primary roster: {leaked}"
+            )
+
+        for role in er["roles"]:
+            if set(role["projects"].keys()) != {pid}:
+                raise ValueError(
+                    f"tenant isolation violation: extra roster {pid!r} role {role['principal']!r} "
+                    f"may grant ONLY {pid!r}, got {sorted(role['projects'].keys())}"
+                )
+            want_prefix = f"mailbox.{ns}."
+            if not role["secret_ref"].startswith(want_prefix):
+                raise ValueError(
+                    f"tenant isolation violation: extra roster {pid!r} secret_ref {role['secret_ref']!r} "
+                    f"must start with {want_prefix!r}"
+                )
+            if role["secret_ref"] in seen_secret_refs:
+                raise ValueError(
+                    f"tenant isolation violation: secret_ref {role['secret_ref']!r} reused across projects"
+                )
+            if role["env_var"] in seen_env_vars:
+                raise ValueError(
+                    f"tenant isolation violation: env_var {role['env_var']!r} reused across projects"
+                )
+            seen_secret_refs.add(role["secret_ref"])
+            seen_env_vars.add(role["env_var"])
+
+
 def generate_overlay(
     roster_path: Path,
     out_dir: Path,
@@ -1424,10 +1509,30 @@ def generate_overlay(
     seed_admitted_by: str | None = None,
     admitted_overlay_out: Path | None = None,
     previous_seed_path: Path | None = None,
+    extra_roster_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Generate deterministic overlay artifacts into *out_dir* and return digest summary."""
     roster = _validate_roster(json.loads(roster_path.read_text(encoding="utf-8")))
     base_url = str(roster.get("base_url") or DEFAULT_BASE_URL)
+    extra_rosters: list[dict[str, Any]] = []
+    for er_path in extra_roster_paths or []:
+        if not er_path.exists():
+            raise FileNotFoundError(f"extra roster file not found: {er_path}")
+        er_raw = json.loads(er_path.read_text(encoding="utf-8"))
+        er_pid = er_raw.get("project_id") if isinstance(er_raw, dict) else None
+        if not isinstance(er_pid, str) or not er_pid.strip():
+            raise ValueError(f"extra roster {er_path} requires non-empty project_id")
+        extra_rosters.append(_validate_roster(er_raw, required_project=er_pid))
+    if extra_rosters:
+        reg_projects: set[str] = {"collective-mailbox"}
+        if pages_seed_path and pages_seed_path.exists():
+            try:
+                p_doc = json.loads(pages_seed_path.read_text(encoding="utf-8"))
+                if isinstance(p_doc, dict) and isinstance(p_doc.get("project_id"), str) and p_doc["project_id"].strip():
+                    reg_projects.add(p_doc["project_id"])
+            except Exception:
+                pass
+        validate_tenant_isolation(roster, base_url, extra_rosters, registered_projects=reg_projects)
     ann = announced_in or str(roster.get("announced_in") or "13901")
     acked_by = list(roster.get("acked_by") or ["DEVIL-Arcana", "Custodium-Brain"])
     mailbox_admitted_by = (
@@ -1467,6 +1572,21 @@ def generate_overlay(
         actors_map[role["principal"]] = {
             "projects": {proj: list(effects) for proj, effects in sorted(role["projects"].items())}
         }
+    for er in extra_rosters:
+        for role in sorted(er["roles"], key=lambda r: r["principal"]):
+            pr = role["principal"]
+            if pr not in actors_map:
+                actors_map[pr] = {"projects": {}}
+            for proj, effects in sorted(role["projects"].items()):
+                actors_map[pr]["projects"][proj] = list(effects)
+            actors_map[pr]["projects"] = dict(sorted(actors_map[pr]["projects"].items()))
+    if extra_rosters:
+        actors_map = dict(
+            sorted(
+                actors_map.items(),
+                key=lambda kv: (0 if kv[0].startswith("example-space/") else 1, kv[0]),
+            )
+        )
     pol_lines = ["{", '  "enforce_capabilities": true,', '  "actors": {']
     actor_items = list(actors_map.items())
     for i, (principal, grant) in enumerate(actor_items):
@@ -1490,6 +1610,16 @@ def generate_overlay(
         key=lambda r: (0 if r["secret_ref"] == "mailbox.example-pax" else 1, r["secret_ref"]),
     )
     secrets_map = {r["secret_ref"]: r["env_var"] for r in smap_sorted}
+    if extra_rosters:
+        for er in extra_rosters:
+            for r in sorted(er["roles"], key=lambda x: x["secret_ref"]):
+                secrets_map[r["secret_ref"]] = r["env_var"]
+        secrets_map = dict(
+            sorted(
+                secrets_map.items(),
+                key=lambda kv: (0 if kv[0] == "mailbox.example-pax" else 1, kv[0]),
+            )
+        )
     smap_bytes = (json.dumps(secrets_map, indent=2) + "\n").encode("utf-8")
     (out_dir / "secrets-map.json").write_bytes(smap_bytes)
     smap_sha = _sha256_bytes(smap_bytes)
@@ -1544,6 +1674,41 @@ def generate_overlay(
                 "path": "projects/pages-arcana.json",
                 "sha256": _sha256_bytes(pages_dst.read_bytes()),
                 "admitted_by": DEFAULT_PAGES_ADMITTED_BY,
+            }
+        )
+
+    extra_project_shas: dict[str, str] = {}
+    for er in extra_rosters:
+        er_pid = er["project_id"]
+        er_ns = er["namespace"]
+        er_url = str(er["base_url"])
+        er_roles = sorted(er["roles"], key=lambda r: r["principal"])
+        er_callers = {
+            r["principal"]: {
+                "secret_ref": r["secret_ref"],
+                "identity": r["identity"],
+                "epoch": r.get("epoch", 1),
+            }
+            for r in er_roles
+        }
+        er_card = {
+            "schema_version": "custodium.project/1",
+            "namespace": er_ns,
+            "project_id": er_pid,
+            "title": str(er.get("title") or f"{er_pid} Mailbox"),
+            "purpose": str(er.get("purpose") or f"Isolated agent-mailbox project {er_pid}."),
+            "owner_route": "arcanada/Custodium-Brain",
+            "operations": build_mailbox_operations(er_callers, er_url),
+        }
+        er_bytes = (json.dumps(er_card, indent=2) + "\n").encode("utf-8")
+        (seed_proj_dir / f"{er_pid}.json").write_bytes(er_bytes)
+        er_sha = _sha256_bytes(er_bytes)
+        extra_project_shas[er_pid] = er_sha
+        manifest_entries.append(
+            {
+                "path": f"projects/{er_pid}.json",
+                "sha256": er_sha,
+                "admitted_by": mailbox_admitted_by,
             }
         )
 
@@ -1604,6 +1769,7 @@ def generate_overlay(
         "collective_mailbox_sha256": card_sha,
         "seed_manifest_sha256": seed_manifest_sha,
         "admitted_overlay_sha256": admitted_sha,
+        **({"extra_projects": extra_project_shas, "total_actors_count": len(actors_map)} if extra_rosters else {}),
     }
 
 
@@ -1642,6 +1808,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional previous collective-mailbox.json seed; fails closed if any changed op kept the same version",
     )
+    ap.add_argument(
+        "--extra-roster",
+        action="append",
+        type=Path,
+        default=None,
+        help="Optional repeatable path to an isolated tenant mailbox roster JSON (separate project_id, namespace, base_url, and secrets)",
+    )
     args = ap.parse_args(argv)
     if args.oauth_pairs is None and not args.allow_example_oauth_pairs:
         ap.error(
@@ -1658,6 +1831,7 @@ def main(argv: list[str] | None = None) -> int:
         seed_admitted_by=args.seed_admitted_by,
         admitted_overlay_out=args.admitted_overlay_out,
         previous_seed_path=args.previous_seed,
+        extra_roster_paths=args.extra_roster,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
