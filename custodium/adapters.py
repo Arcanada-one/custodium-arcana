@@ -34,7 +34,7 @@ MAX_IDENTITY = 256
 HTTP_WRITE_ADAPTER_KIND = "http_write"
 DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024
 MAX_CONFIGURED_RESPONSE_BYTES = 4 * 1024 * 1024
-HTTP_WRITE_METHODS = frozenset({"GET", "POST"})
+HTTP_WRITE_METHODS = frozenset({"GET", "POST", "PATCH", "PUT"})
 FORBIDDEN_SENDER_BODY_FIELDS = frozenset({"from_agent", "agent", "sender", "author", "created_by", "actor"})
 
 PATH_TEMPLATE = re.compile(r"(/([A-Za-z0-9_~!$&'()*+,;=:@.-]|\{[A-Za-z_][A-Za-z0-9_]*\})*)*")
@@ -153,6 +153,22 @@ def check_http_write_config(cfg: dict, where: str, code: str = INVALID_REQUEST) 
                 raise CustodiumError(
                     code,
                     f"{where}: personal-binding http_write body_fields must not expose caller-supplied sender keys: {bad}",
+                )
+    if "fixed_body" in cfg:
+        fb = cfg["fixed_body"]
+        if not isinstance(fb, dict) or any(not isinstance(k, str) or not k.strip() or k.strip() != k for k in fb):
+            raise CustodiumError(code, f"{where}: fixed_body must be an object with non-empty string keys")
+        bf_set = set(cfg.get("body_fields") or [])
+        overlap = sorted(bf_set & set(fb.keys()))
+        if overlap:
+            raise CustodiumError(code, f"{where}: fixed_body keys must be disjoint from body_fields: {overlap}")
+        auth = cfg.get("auth")
+        if isinstance(auth, dict) and auth.get("callers") is not None:
+            bad_fb = sorted(k for k in fb if k.casefold() in FORBIDDEN_SENDER_BODY_FIELDS)
+            if bad_fb:
+                raise CustodiumError(
+                    code,
+                    f"{where}: personal-binding http_write fixed_body must not set sender keys: {bad_fb}",
                 )
 
 
@@ -545,7 +561,7 @@ class HttpWriteAdapter:
         )
 
         json_body: dict[str, Any] | None = None
-        if method == "POST":
+        if method in {"POST", "PATCH", "PUT"}:
             allowed_fields = cfg.get("body_fields", [])
             json_body = {}
             for field_name in allowed_fields:
@@ -556,6 +572,8 @@ class HttpWriteAdapter:
                     )
                 if field_name in args and args[field_name] is not None:
                     json_body[field_name] = args[field_name]
+            for fk, fv in (cfg.get("fixed_body") or {}).items():
+                json_body[fk] = fv
             if cfg.get("forward_idempotency_key", True) and ctx.call_key:
                 headers["X-Idempotency-Key"] = ctx.call_key
 
@@ -568,7 +586,7 @@ class HttpWriteAdapter:
             json_body=json_body,
             timeout_s=timeout_s,
             max_response_bytes=max_bytes,
-            uncertain_on_post_failure=(method == "POST"),
+            uncertain_on_post_failure=(method in {"POST", "PATCH", "PUT"}),
         )
         if personal is not None:
             resp_id_field = personal.get("response_identity_field") or (
