@@ -400,3 +400,608 @@ def test_program_path_enforces_attenuated_ceiling_and_blocks_keyless_tier2_write
     })
     assert r_add["state"] == "succeeded"
     assert r_add["result"]["title"] == "keyed-write-ok"
+
+
+
+def test_n2_search_and_describe_use_effective_attenuated_policy(tmp_path: Path) -> None:
+    """DEVIL #15384 N2 + C-W1: search, describe, and admission respect eff_policy (ops & programs)."""
+    import copy
+    from custodium.adapters import FixtureAdapter, HttpReadAdapter
+    from custodium.bootstrap import fixtures_dir, load_tree
+    from custodium.ports import MemorySecrets
+    from conftest import POLICY
+
+    pol = copy.deepcopy(POLICY)
+    pol["demo/parent"] = {"projects": {}, "programs": []}
+    key = "rk_demo_alice_n2_test_1234567890"
+    cfg = tmp_path / "mr_n2.json"
+    cfg.write_text(json.dumps({
+        "parents": [{
+            "parent_principal": "demo/parent",
+            "child_roles": ["demo/alice"],
+            "parent_ceiling": {"demo-work": ["read"]},
+            "direct_root_grants": {},
+            "allow_tier2_claimed": True,
+        }],
+        "role_keys": [{
+            "key_id": "k-alice-n2",
+            "parent_principal": "demo/parent",
+            "child_principal": "demo/alice",
+            "sha256_digest": hash_role_key(key),
+        }],
+        "child_grants": {"demo/alice": {"demo-work": ["read", "write_reversible"]}},
+    }))
+    cat = Catalog(tmp_path / "n2_cat.db")
+    load_tree(cat, fixtures_dir())
+    gw = Gateway(
+        cat,
+        FilePolicy(pol),
+        MemorySecrets({"demo-http-key": "synthetic-secret-value"}),
+        {"fixture": FixtureAdapter.from_dir(fixtures_dir() / "datasets"), "http": HttpReadAdapter()},
+        role_switch_pep=load_multi_role_pep_from_file(cfg),
+    )
+    parent = Actor("parent", "demo")
+
+    # Search for operations on demo-work: read op allowed_for_caller=True, write op allowed_for_caller=False.
+    sr_ops = gw.search(parent, "tasks", kinds=["operation"], project_ids=["demo-work"], acting_role="demo/alice", role_key=key)
+    by_id = {item["id"]: item for item in sr_ops["items"]}
+    assert by_id["demo-work:tasks.list"]["allowed_for_caller"] is True
+    assert by_id["demo-work:tasks.create"]["allowed_for_caller"] is False
+
+    # Describe operation effects: write op MUST report allowed_for_caller=False under read-only ceiling.
+    desc_w = gw.describe(parent, "demo-work:tasks.create", acting_role="demo/alice", role_key=key)["object"]
+    assert desc_w["effects"]["allowed_for_caller"] is False
+    desc_r = gw.describe(parent, "demo-work:tasks.list", acting_role="demo/alice", role_key=key)["object"]
+    assert desc_r["effects"]["allowed_for_caller"] is True
+
+    # Search and describe programs: write program items.add has NO permitted projects under read-only ceiling,
+    # whereas read program items.titles remains permitted on demo-work.
+    sr_progs = gw.search(parent, "items", kinds=["program"], project_ids=["demo-work"], acting_role="demo/alice", role_key=key)
+    progs_by_id = {item["id"]: item for item in sr_progs["items"]}
+    assert progs_by_id["items.titles"]["allowed_for_caller"] is True
+    assert progs_by_id["items.titles"]["projects"] == ["demo-work"]
+    assert progs_by_id["items.add"]["allowed_for_caller"] is False
+    assert progs_by_id["items.add"]["projects"] == []
+
+    desc_p_add = gw.describe(parent, "items.add", acting_role="demo/alice", role_key=key)["object"]
+    assert desc_p_add["summary"]["projects"] == []
+    desc_p_titles = gw.describe(parent, "items.titles", acting_role="demo/alice", role_key=key)["object"]
+    assert desc_p_titles["summary"]["projects"] == ["demo-work"]
+
+    # Kill L177, L356, L454 (allows_program in search, describe, execute admission):
+    pol_no_titles = copy.deepcopy(pol)
+    pol_no_titles["demo/alice"]["programs"] = ["items.add"]
+    gw.policy = FilePolicy(pol_no_titles)
+    sr_filtered = gw.search(parent, "items", kinds=["program"], project_ids=["demo-work"], acting_role="demo/alice", role_key=key)
+    assert "items.titles" not in {item["id"] for item in sr_filtered["items"]}
+    with pytest.raises(CustodiumError) as e_desc_p:
+        gw.describe(parent, "items.titles", acting_role="demo/alice", role_key=key)
+    assert e_desc_p.value.code == NOT_FOUND
+    before_cnt = cat.db.execute("SELECT COUNT(*) FROM invocations").fetchone()[0]
+    with pytest.raises(CustodiumError) as e_exec_p:
+        gw.execute(parent, {
+            "program_id": "items.titles",
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_exec_p.value.code == NOT_FOUND
+    assert cat.db.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == before_cnt
+
+
+def test_cw1_and_n1_gateway_security_guards_and_lifecycle_attenuation(tmp_path: Path) -> None:
+    """DEVIL #15384 C-W1 + N1: kill all gateway.py wiring/security guards and verify lifecycle attenuation."""
+    import copy
+    from custodium.adapters import FixtureAdapter, HttpReadAdapter
+    from custodium.bootstrap import fixtures_dir, load_tree
+    from custodium.ports import MemorySecrets
+    from conftest import POLICY
+
+    pol = copy.deepcopy(POLICY)
+    pol["demo/parent"] = {"projects": {}, "programs": []}
+    key = "rk_demo_alice_cw1_secret_1234567890"
+
+    def _make_pep(ceiling: dict[str, list[str]], child_grants: dict[str, dict[str, list[str]]]):
+        p = tmp_path / f"mr_{abs(hash(json.dumps([ceiling, child_grants], sort_keys=True)))}.json"
+        p.write_text(json.dumps({
+            "parents": [{
+                "parent_principal": "demo/parent",
+                "child_roles": ["demo/alice"],
+                "parent_ceiling": ceiling,
+                "direct_root_grants": {},
+                "allow_tier2_claimed": True,
+            }],
+            "role_keys": [{
+                "key_id": "k-alice-cw1",
+                "parent_principal": "demo/parent",
+                "child_principal": "demo/alice",
+                "sha256_digest": hash_role_key(key),
+            }],
+            "child_grants": child_grants,
+        }))
+        return load_multi_role_pep_from_file(p)
+
+    cat = Catalog(tmp_path / "cw1_cat.db")
+    load_tree(cat, fixtures_dir())
+    # Register a personal-binding op where demo/alice has NO entry in auth.callers (kills L494)
+    # and a direct-call read op on demo-notes for L483/L492 direct checks.
+    cat.register_project({
+        "project_id": "personal-proj",
+        "namespace": "demo",
+        "operations": [{
+            "operation_id": "personal.read",
+            "version": "1",
+            "doc": {"title": "Personal Read", "purpose": "Read personal data", "description": "Personal binding test"},
+            "exec": {
+                "adapter": {
+                    "kind": "http",
+                    "config": {
+                        "base_url": "https://example.invalid",
+                        "path": "/me",
+                        "auth": {
+                            "header": "Authorization",
+                            "scheme": "Bearer",
+                            "identity_field": "name",
+                            "callers": {
+                                "demo/bob": {"secret_ref": "demo-http-key", "identity": "bob", "epoch": 1},
+                            },
+                        },
+                    },
+                },
+                "risk_class": "read",
+                "idempotency": "read_only",
+                "direct_call": False,
+                "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+                "output_schema": {"type": "object", "properties": {}},
+            },
+        }],
+    })
+    pol["demo/alice"]["projects"]["personal-proj"] = ["read"]
+    base_policy = FilePolicy(pol)
+    pep_full = _make_pep(
+        {"demo-work": ["read", "write_reversible"], "personal-proj": ["read"]},
+        {"demo/alice": {"demo-work": ["read", "write_reversible"], "personal-proj": ["read"]}},
+    )
+    fixture_adapter = FixtureAdapter.from_dir(fixtures_dir() / "datasets")
+    gw = Gateway(
+        cat,
+        base_policy,
+        MemorySecrets({"demo-http-key": "synthetic-secret-value"}),
+        {"fixture": fixture_adapter, "http": HttpReadAdapter()},
+        role_switch_pep=pep_full,
+    )
+    parent = Actor("parent", "demo")
+
+    # 0. Kill L393 (if inv is None in status/resume/cancel): nonexistent invocation_id -> NOT_FOUND.
+    with pytest.raises(CustodiumError) as e_inv_none:
+        gw.execute(parent, {
+            "mode": "status",
+            "invocation_id": "inv-does-not-exist",
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_inv_none.value.code == NOT_FOUND
+
+    # 1. Kill L483 (visible_projects in _direct) & L492 (_policy_allows in _direct) & L494 (has_caller_binding in _direct):
+    notes_op = cat.operation("demo-notes", "notes.list")
+    assert notes_op is not None
+    # demo-notes is NOT in parent_ceiling -> _direct MUST raise NOT_FOUND (not AUTHZ_DENIED).
+    with pytest.raises(CustodiumError) as e_vis:
+        gw.execute(parent, {
+            "capability_request": {
+                "schema_version": "1",
+                "request_id": "req-invisible-proj",
+                "operation_id": "notes.list",
+                "operation_version": notes_op["version"],
+                "contract_digest": notes_op["contract_digest"],
+                "context": {"project_id": "demo-notes", "environment": "production", "purpose": "test"},
+                "input": {},
+                "mandate_ref": None,
+                "trace_id": "trace-cw1",
+            },
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_vis.value.code == NOT_FOUND
+
+    # demo-work:tasks.create is visible under read-only ceiling, direct_call=False -> L492 MUST raise AUTHZ_DENIED before PROGRAM_REQUIRED.
+    gw.role_switch_pep = _make_pep(
+        {"demo-work": ["read"], "personal-proj": ["read"]},
+        {"demo/alice": {"demo-work": ["read", "write_reversible"], "personal-proj": ["read"]}},
+    )
+    w_op = cat.operation("demo-work", "tasks.create")
+    assert w_op is not None
+    with pytest.raises(CustodiumError) as e_pol:
+        gw.execute(parent, {
+            "capability_request": {
+                "schema_version": "1",
+                "request_id": "req-direct-write-denied",
+                "operation_id": "tasks.create",
+                "operation_version": w_op["version"],
+                "contract_digest": w_op["contract_digest"],
+                "context": {"project_id": "demo-work", "environment": "production", "purpose": "test"},
+                "input": {"title": "blocked"},
+                "mandate_ref": None,
+                "trace_id": "trace-cw1",
+            },
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_pol.value.code == AUTHZ_DENIED
+    gw.role_switch_pep = pep_full
+
+    # personal-proj:personal.read has missing personal binding -> L494 MUST raise AUTHZ_DENIED before PROGRAM_REQUIRED.
+    pdesc = gw.describe(parent, "personal-proj:personal.read", acting_role="demo/alice", role_key=key)["object"]
+    assert pdesc["effects"]["allowed_for_caller"] is False
+    with pytest.raises(CustodiumError) as e_bind:
+        gw.execute(parent, {
+            "capability_request": {
+                "schema_version": "1",
+                "request_id": "req-personal-nobind",
+                "operation_id": "personal.read",
+                "operation_version": pdesc["revision"],
+                "contract_digest": pdesc["contract_digest"],
+                "context": {"project_id": "personal-proj", "environment": "production", "purpose": "test"},
+                "input": {},
+                "mandate_ref": None,
+                "trace_id": "trace-cw1",
+            },
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_bind.value.code == AUTHZ_DENIED
+
+    # 2. Kill prog_risk derivation lines (L427, L431, L434, L440, L449):
+    #    a) Keyless Tier-2 read-only program items.titles MUST SUCCEED (kills L427, L431, L440, L449).
+    r_tier2_read = gw.execute(parent, {
+        "program_id": "items.titles",
+        "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+        "acting_role": "demo/alice",
+    })
+    assert r_tier2_read["state"] == "succeeded"
+
+    #    b) Synthetic program whose manifest carries a write call in manifest["calls"] while max_risk_class="read"
+    #       and requires=[] MUST be derived as write_reversible and blocked for keyless Tier-2 (kills L434).
+    orig_program = cat.program
+
+    def _program_with_calls(pid: str, rev: str | None = None):
+        if pid == "synthetic.calls.write":
+            return {
+                "program_id": "synthetic.calls.write",
+                "revision": "1",
+                "contract_digest": "d-syn",
+                "manifest": {
+                    "max_risk_class": "read",
+                    "calls": [{"project_id": "demo-work", "operation_id": "tasks.create"}],
+                    "requires": [],
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                },
+            }
+        return orig_program(pid, rev)
+
+    cat.program = _program_with_calls  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_calls_risk:
+            gw.execute(parent, {
+                "program_id": "synthetic.calls.write",
+                "arguments": {},
+                "acting_role": "demo/alice",
+            })
+        assert e_calls_risk.value.code == AUTHZ_DENIED
+    finally:
+        cat.program = orig_program  # type: ignore[method-assign]
+
+    #    c) Synthetic program whose manifest carries a write interface in manifest["requires"] while max_risk_class="read"
+    #       MUST be derived as write_reversible and blocked for keyless Tier-2 (kills L440 even if L431 alone ran).
+    items_add_obj = cat.program("items.add")
+    assert items_add_obj is not None
+    req_write_ifaces = list(items_add_obj["manifest"]["requires"])
+
+    def _program_with_write_req(pid: str, rev: str | None = None):
+        if pid == "synthetic.req.write":
+            return {
+                "program_id": "synthetic.req.write",
+                "revision": "1",
+                "contract_digest": "d-req",
+                "manifest": {
+                    "max_risk_class": "read",
+                    "requires": req_write_ifaces,
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                },
+            }
+        return orig_program(pid, rev)
+
+    cat.program = _program_with_write_req  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_req_risk:
+            gw.execute(parent, {
+                "program_id": "synthetic.req.write",
+                "arguments": {},
+                "acting_role": "demo/alice",
+            })
+        assert e_req_risk.value.code == AUTHZ_DENIED
+    finally:
+        cat.program = orig_program  # type: ignore[method-assign]
+
+    #    d) Synthetic program with max_risk_class="read" and empty requires/calls MUST derive prog_risk="read"
+    #       so keyless Tier-2 passes resolve_gateway_context and reaches L454 (NOT_FOUND, not AUTHZ_DENIED) (kills L431).
+    def _program_with_maxrc_read(pid: str, rev: str | None = None):
+        if pid == "synthetic.maxrc.read":
+            return {
+                "program_id": "synthetic.maxrc.read",
+                "revision": "1",
+                "contract_digest": "d-maxrc-r",
+                "manifest": {
+                    "max_risk_class": "read",
+                    "requires": [],
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                },
+            }
+        return orig_program(pid, rev)
+
+    cat.program = _program_with_maxrc_read  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_maxrc_risk:
+            gw.execute(parent, {
+                "program_id": "synthetic.maxrc.read",
+                "expected_contract_digest": "wrong-digest-proves-read-passed-pep",
+                "arguments": {},
+                "acting_role": "demo/alice",
+            })
+        assert e_maxrc_risk.value.code == "STALE_CONTRACT"
+    finally:
+        cat.program = orig_program  # type: ignore[method-assign]
+
+    # 3. Create a succeeded program invocation AND an outcome_unknown write invocation for lifecycle checks.
+    r_prog = gw.execute(parent, {
+        "program_id": "items.titles",
+        "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+        "acting_role": "demo/alice",
+        "role_key": key,
+    })
+    assert r_prog["state"] == "succeeded"
+    prog_inv_id = r_prog["invocation_id"]
+
+    with pytest.raises(CustodiumError) as e_unk:
+        gw.execute(parent, {
+            "program_id": "items.add",
+            "arguments": {"project_id": "demo-work", "title": "lifecycle-test"},
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_unk.value.code == "OUTCOME_UNKNOWN"
+    write_inv_id = e_unk.value.details["invocation_id"]
+
+    # 4. Kill L573 (_release_check effect revocation under eff_policy): lower parent_ceiling to read-only.
+    gw.role_switch_pep = _make_pep(
+        {"demo-work": ["read"]},
+        {"demo/alice": {"demo-work": ["read", "write_reversible"]}},
+    )
+    for lifecycle_mode in ("status", "cancel", "resume"):
+        with pytest.raises(CustodiumError) as e_lc:
+            gw.execute(parent, {
+                "mode": lifecycle_mode,
+                "invocation_id": write_inv_id,
+                "acting_role": "demo/alice",
+                "role_key": key,
+            })
+        assert e_lc.value.code == AUTHZ_DENIED, f"{lifecycle_mode} leaked under read-only ceiling"
+
+    # 5. Kill N1 (_release_check passes policy=pol into _binding_lost):
+    seen_policies: list[Any] = []
+    orig_binding_lost = gw._binding_lost
+
+    def _spy_binding_lost(*args, **kwargs):
+        seen_policies.append(kwargs.get("policy"))
+        return orig_binding_lost(*args, **kwargs)
+
+    gw._binding_lost = _spy_binding_lost  # type: ignore[method-assign]
+    try:
+        st = gw.execute(parent, {
+            "mode": "status",
+            "invocation_id": prog_inv_id,
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+        assert st["state"] == "succeeded"
+        assert seen_policies and all(isinstance(p, AttenuatedPolicy) for p in seen_policies)
+    finally:
+        gw._binding_lost = orig_binding_lost  # type: ignore[method-assign]
+
+    # 6. Restore full ceiling -> cancel on the outcome_unknown write invocation succeeds cleanly.
+    gw.role_switch_pep = pep_full
+    cancelled = gw.execute(parent, {
+        "mode": "cancel",
+        "invocation_id": write_inv_id,
+        "acting_role": "demo/alice",
+        "role_key": key,
+    })
+    assert cancelled["state"] == "cancelled"
+
+    # 7. Kill L550 (_release_check allows_program check): revoke items.titles program grant -> status returns NOT_FOUND.
+    pol_no_prog = copy.deepcopy(pol)
+    pol_no_prog["demo/alice"]["programs"] = ["items.add"]
+    gw.policy = FilePolicy(pol_no_prog)
+    with pytest.raises(CustodiumError) as e_l550:
+        gw.execute(parent, {
+            "mode": "status",
+            "invocation_id": prog_inv_id,
+            "acting_role": "demo/alice",
+            "role_key": key,
+        })
+    assert e_l550.value.code == NOT_FOUND
+    gw.policy = base_policy
+
+    # 8. Kill L682 (call_one _policy_allows inside _drive): assert adapter.invoke is NEVER called!
+    ro_policy = AttenuatedPolicy(base_policy, "demo/alice", {"demo-work": ("read",)})
+    w_desc = gw.describe(parent, "demo-work:tasks.create", acting_role="demo/alice", role_key=key)["object"]
+    direct_write_inv = {
+        "invocation_id": "inv-cw1-l677",
+        "actor": "demo/alice",
+        "parent_actor": "demo/parent",
+        "role_proof": "verified_key",
+        "idempotency_key": None,
+        "request_digest": "rdig-cw1-l677",
+        "request": {
+            "kind": "operation",
+            "project_id": "demo-work",
+            "operation_id": "tasks.create",
+            "revision": w_desc["revision"],
+            "contract_digest": w_desc["contract_digest"],
+            "arguments": {"title": "must-not-dispatch"},
+        },
+        "state": "running",
+        "steps": [],
+    }
+    cat.ledger_create(direct_write_inv)
+    adapter_calls: list[Any] = []
+    orig_invoke = fixture_adapter.invoke
+
+    def _spy_invoke(*args, **kwargs):
+        adapter_calls.append((args, kwargs))
+        return orig_invoke(*args, **kwargs)
+
+    l682_fences: list[Any] = []
+    orig_lu_682 = cat.ledger_update
+
+    def _spy_lu_682(*args, **kwargs):
+        if kwargs.get("state") == "running":
+            l682_fences.append(kwargs.get("steps"))
+        return orig_lu_682(*args, **kwargs)
+
+    fixture_adapter.invoke = _spy_invoke  # type: ignore[method-assign]
+    cat.ledger_update = _spy_lu_682  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_l677:
+            gw._drive(Actor("alice", "demo"), direct_write_inv, direct_write_inv["generation"], policy=ro_policy)
+        assert e_l677.value.code == AUTHZ_DENIED
+        assert l682_fences == [], "L682 bypassed: reached pre-dispatch ledger fence"
+        assert adapter_calls == [], "L682 bypassed: adapter.invoke ran despite read-only policy"
+    finally:
+        fixture_adapter.invoke = orig_invoke  # type: ignore[method-assign]
+        cat.ledger_update = orig_lu_682  # type: ignore[method-assign]
+
+    # 9. Kill L783 (allows_program at _drive entry), L654 (pre-planned-call), and L725 (post-fence) INDIVIDUALLY:
+    prog_obj = cat.program("items.titles")
+    assert prog_obj is not None
+
+    # 9a. Kill L783: assert runtime.run is NEVER entered!
+    inv_l783 = {
+        "invocation_id": "inv-cw1-l783",
+        "actor": "demo/alice",
+        "parent_actor": "demo/parent",
+        "role_proof": "verified_key",
+        "idempotency_key": None,
+        "request_digest": "rdig-cw1-l783",
+        "request": {
+            "kind": "program",
+            "program_id": "items.titles",
+            "revision": prog_obj["revision"],
+            "contract_digest": prog_obj["contract_digest"],
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+        },
+        "state": "running",
+        "steps": [],
+    }
+    cat.ledger_create(inv_l783)
+    prog_lookups = []
+    orig_cat_program = cat.program
+
+    def _spy_cat_program(*args, **kwargs):
+        prog_lookups.append(args)
+        return orig_cat_program(*args, **kwargs)
+
+    cat.program = _spy_cat_program  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_l783:
+            gw._drive(Actor("alice", "demo"), inv_l783, inv_l783["generation"], policy=FilePolicy(pol_no_prog))
+        assert e_l783.value.code == NOT_FOUND
+        assert prog_lookups == [], "L783 bypassed: catalog.program queried despite revoked program grant"
+    finally:
+        cat.program = orig_cat_program  # type: ignore[method-assign]
+
+    class _RevokeOnCallPolicy:
+        def __init__(self, inner: FilePolicy, revoke_on: int) -> None:
+            self._inner = inner
+            self._revoke_on = revoke_on
+            self._calls = 0
+
+        def visible_projects(self, actor: Actor) -> set[str]:
+            return self._inner.visible_projects(actor)
+
+        def allows(self, actor: Actor, project_id: str, risk_class: str, *, required_capabilities=()) -> bool:
+            return self._inner.allows(actor, project_id, risk_class, required_capabilities=required_capabilities)
+
+        def allows_program(self, actor: Actor, program_id: str) -> bool:
+            self._calls += 1
+            if self._calls >= self._revoke_on:
+                return False
+            return self._inner.allows_program(actor, program_id)
+
+    # 9b. Kill L654: revoke on 2nd allows_program call -> MUST stop BEFORE ledger_update (fence) is written!
+    inv_l654 = {
+        "invocation_id": "inv-cw1-l654",
+        "actor": "demo/alice",
+        "parent_actor": "demo/parent",
+        "role_proof": "verified_key",
+        "idempotency_key": None,
+        "request_digest": "rdig-cw1-l654",
+        "request": {
+            "kind": "program",
+            "program_id": "items.titles",
+            "revision": prog_obj["revision"],
+            "contract_digest": prog_obj["contract_digest"],
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+        },
+        "state": "running",
+        "steps": [],
+    }
+    cat.ledger_create(inv_l654)
+    fence_writes = []
+    orig_ledger_update = cat.ledger_update
+
+    def _spy_ledger_update(*args, **kwargs):
+        if kwargs.get("state") == "running":
+            fence_writes.append(kwargs.get("steps"))
+        return orig_ledger_update(*args, **kwargs)
+
+    cat.ledger_update = _spy_ledger_update  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_l654:
+            gw._drive(Actor("alice", "demo"), inv_l654, inv_l654["generation"], policy=_RevokeOnCallPolicy(base_policy, 2))
+        assert e_l654.value.code == NOT_FOUND
+        assert fence_writes == [], "L654 bypassed: reached pre-dispatch ledger fence"
+    finally:
+        cat.ledger_update = orig_ledger_update  # type: ignore[method-assign]
+
+    # 9c. Kill L725: revoke on 3rd allows_program call (after fence, before dispatch) -> MUST stop BEFORE adapter.invoke!
+    inv_l725 = {
+        "invocation_id": "inv-cw1-l725",
+        "actor": "demo/alice",
+        "parent_actor": "demo/parent",
+        "role_proof": "verified_key",
+        "idempotency_key": None,
+        "request_digest": "rdig-cw1-l725",
+        "request": {
+            "kind": "program",
+            "program_id": "items.titles",
+            "revision": prog_obj["revision"],
+            "contract_digest": prog_obj["contract_digest"],
+            "arguments": {"project_id": "demo-work", "state": "open", "limit": 1},
+        },
+        "state": "running",
+        "steps": [],
+    }
+    cat.ledger_create(inv_l725)
+    adapter_calls.clear()
+    fixture_adapter.invoke = _spy_invoke  # type: ignore[method-assign]
+    try:
+        with pytest.raises(CustodiumError) as e_l725:
+            gw._drive(Actor("alice", "demo"), inv_l725, inv_l725["generation"], policy=_RevokeOnCallPolicy(base_policy, 3))
+        assert e_l725.value.code == NOT_FOUND
+        assert adapter_calls == [], "L725 bypassed: adapter.invoke ran despite post-fence program revocation"
+    finally:
+        fixture_adapter.invoke = orig_invoke  # type: ignore[method-assign]

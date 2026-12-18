@@ -170,7 +170,7 @@ class Gateway:
                              "interface": op["exec"].get("implements"), "direct_call": bool(op["exec"].get("direct_call")),
                              # current permission for this effect and, for a personal operation, the caller's own
                              # binding, decided before any missing-program classification
-                             "allowed_for_caller": self._may_use(actor, op["project_id"], op),
+                             "allowed_for_caller": self._may_use(actor, op["project_id"], op, policy=eff_policy),
                              "_text": text})
         if "program" in kinds:
             for p in self.catalog.programs():
@@ -182,7 +182,7 @@ class Gateway:
                 # a ready program needs a concrete binding the caller may use now: every required operation of that
                 # project permitted for its effect. Compatible but not permitted projects are not readiness; execute
                 # still decides each actual call, so a conditional write path is not refused here.
-                projects = [pid for pid in compatible if self._binding_permitted(actor, pid, p)]
+                projects = [pid for pid in compatible if self._binding_permitted(actor, pid, p, policy=eff_policy)]
                 m = p["manifest"]
                 text = " ".join([p["program_id"], m.get("title", ""), m.get("purpose", ""), m.get("description", ""),
                                  " ".join(m.get("tags", [])), " ".join(m.get("use_cases", [])), " ".join(m["requires"])])
@@ -252,11 +252,13 @@ class Gateway:
                 out.append(pid)
         return out
 
-    def _binding_permitted(self, actor: Actor, pid: str, program: dict) -> bool:
+    def _binding_permitted(
+        self, actor: Actor, pid: str, program: dict, *, policy: PolicyPort | None = None
+    ) -> bool:
         """Every operation the program requires resolves on this project and is permitted for its effect now."""
         for iid in program["manifest"]["requires"]:
             op = self._resolve(pid, iid, program)
-            if op is None or not self._may_use(actor, pid, op):
+            if op is None or not self._may_use(actor, pid, op, policy=policy):
                 return False
         return True
 
@@ -279,11 +281,13 @@ class Gateway:
             )
         return pol.allows(actor, pid, risk)
 
-    def _may_use(self, actor: Actor, pid: str, op: dict) -> bool:
+    def _may_use(
+        self, actor: Actor, pid: str, op: dict, *, policy: PolicyPort | None = None
+    ) -> bool:
         """Effect permission, named capabilities, and for a personal operation, presence of the caller's own
         binding: separate prerequisites, all required. No credential is resolved here; dispatch and release check again."""
         return (
-            self._policy_allows(actor, pid, op["exec"]["risk_class"], _required_capabilities(op))
+            self._policy_allows(actor, pid, op["exec"]["risk_class"], _required_capabilities(op), policy=policy)
             and has_caller_binding(op, actor)
         )
 
@@ -344,7 +348,7 @@ class Gateway:
             if "effects" in sections:
                 out["effects"] = {"risk_class": ex["risk_class"], "idempotency": ex["idempotency"],
                                   "data_class": ex.get("data_class", "internal"),
-                                  "allowed_for_caller": self._may_use(actor, pid, op)}
+                                  "allowed_for_caller": self._may_use(actor, pid, op, policy=eff_policy)}
             if "errors" in sections:
                 out["errors"] = ex.get("errors", [])
             return {"profile": PROFILE, "object": out}
@@ -357,7 +361,7 @@ class Gateway:
             out["summary"] = {"title": m.get("title"), "purpose": m.get("purpose"), "description": m.get("description", ""),
                               "requires": m["requires"],
                               "projects": [pid for pid in self._program_projects(actor, p, visible)
-                                           if self._binding_permitted(actor, pid, p)]}
+                                           if self._binding_permitted(actor, pid, p, policy=eff_policy)]}
         if "input" in sections:
             out["input_schema"] = m["input_schema"]
         if "output" in sections:
@@ -584,6 +588,7 @@ class Gateway:
                 s,
                 op=step_op,
                 policy_allowed=(s["project_id"], s["risk_class"], _required_capabilities(step_op)) in checked_allows,
+                policy=pol,
             )
             if why is not None:
                 raise CustodiumError(AUTHZ_DENIED, why, project_id=s["project_id"])
