@@ -51,6 +51,12 @@ _DIGEST_TAG_RE = re.compile(r"\[sync-digest:([0-9a-f]{16})\]")
 
 
 class TaskTrackerClient(Protocol):
+    """Concrete Muneral HTTP ports MUST:
+    - C1: route `status` updates to `PATCH /api/v1/tasks/{task_id}/status` (with `expectedExecutionEpoch`),
+      never `PATCH /api/v1/tasks/{task_id}` (`UpdateTaskMetadataDto` forbids `status`/`title`/`description`).
+    - C2: paginate `list_comments(task_id)` to exhaustion across all pages (`page=1..N`, `limit=100`) so
+      digest deduplication and outbound echo filtering see every prior comment regardless of thread length.
+    """
     def list_tasks(self, project_id: str) -> list[dict[str, Any]]: ...
     def create_task(self, project_id: str, title: str, description: str, status: str, priority: str) -> dict[str, Any]: ...
     def update_task(self, task_id: str, *, title: str | None = None, description: str | None = None, status: str | None = None, priority: str | None = None) -> dict[str, Any]: ...
@@ -249,8 +255,9 @@ class JiraMuneralSyncBridge:
                     j_by_key[jkey] = created
                     m_to_j[tid] = jkey
                     j_to_m[jkey] = tid
-                    m_desc_linked = f"{clean_desc}\n\n[jira-sync:{jkey}] [sync-digest:{digest}]".strip()
-                    self.muneral.update_task(tid, description=m_desc_linked)
+                    if not self.use_comment_for_muneral_content_updates:
+                        m_desc_linked = f"{clean_desc}\n\n[jira-sync:{jkey}] [sync-digest:{digest}]".strip()
+                        self.muneral.update_task(tid, description=m_desc_linked)
                     res.created_in_jira.append({"muneral_id": tid, "jira_key": jkey, "title": title})
 
         for tid, jkey in sorted(m_to_j.items()):
@@ -269,14 +276,31 @@ class JiraMuneralSyncBridge:
             m_dig = _content_digest(m_title, m_desc, m_status, m_prio)
             j_dig = _content_digest(j_title, j_desc, j_status_m, j_prio)
 
+            m_comments = list(self.muneral.list_comments(tid))
+
             if m_dig == j_dig:
                 res.skipped_unchanged += 1
             else:
                 if direction == "jira_to_muneral" or (direction == "bidirectional" and self.conflict_policy == "jira_wins"):
-                    new_desc = f"{j_desc}\n\n[jira-sync:{jkey}] [sync-digest:{j_dig}]".strip()
-                    if not dry_run:
-                        self.muneral.update_task(tid, title=j_title, description=new_desc, status=j_status_m, priority=j_prio)
-                    res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey})
+                    if self.use_comment_for_muneral_content_updates:
+                        digest_marker = f"[sync-digest:{j_dig}]"
+                        already_noted = any(digest_marker in str(c.get("body") or "") for c in m_comments)
+                        meta_changed = (m_status, m_prio) != (j_status_m, j_prio)
+                        if already_noted and not meta_changed:
+                            res.skipped_unchanged += 1
+                        else:
+                            if not dry_run:
+                                self.muneral.update_task(tid, status=j_status_m, priority=j_prio)
+                                if not already_noted:
+                                    note = f"Jira content update ({jkey}): {j_title}\n\n{j_desc}\n[jira-sync:{jkey}] {digest_marker}"
+                                    self.muneral.add_comment(tid, note)
+                                    m_comments.append({"body": note})
+                            res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey})
+                    else:
+                        new_desc = f"{j_desc}\n\n[jira-sync:{jkey}] [sync-digest:{j_dig}]".strip()
+                        if not dry_run:
+                            self.muneral.update_task(tid, title=j_title, description=new_desc, status=j_status_m, priority=j_prio)
+                        res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey})
                 elif direction == "muneral_to_jira" or (direction == "bidirectional" and self.conflict_policy == "muneral_wins"):
                     bad = self.sanitizer.scan(m_title, m_desc)
                     if bad:
@@ -289,14 +313,26 @@ class JiraMuneralSyncBridge:
                 elif self.conflict_policy == "jira_wins_content_muneral_wins_status":
                     target_dig = _content_digest(j_title, j_desc, m_status, j_prio)
                     if (m_title, m_desc, m_prio) != (j_title, j_desc, j_prio):
-                        new_m_desc = f"{j_desc}\n\n[jira-sync:{jkey}] [sync-digest:{target_dig}]".strip()
-                        if not dry_run:
-                            if self.use_comment_for_muneral_content_updates:
-                                self.muneral.update_task(tid, priority=j_prio)
-                                self.muneral.add_comment(tid, f"Jira content update ({jkey}): {j_title}\n\n{j_desc}\n[jira-sync:{jkey}] [sync-digest:{target_dig}]")
+                        if self.use_comment_for_muneral_content_updates:
+                            note_dig = _content_digest(j_title, j_desc, "", "")
+                            digest_marker = f"[sync-digest:{note_dig}]"
+                            already_noted = any(digest_marker in str(c.get("body") or "") for c in m_comments)
+                            if already_noted and m_prio == j_prio:
+                                if j_status_m == m_status:
+                                    res.skipped_unchanged += 1
                             else:
+                                if not dry_run:
+                                    self.muneral.update_task(tid, priority=j_prio)
+                                    if not already_noted:
+                                        note = f"Jira content update ({jkey}): {j_title}\n\n{j_desc}\n[jira-sync:{jkey}] {digest_marker}"
+                                        self.muneral.add_comment(tid, note)
+                                        m_comments.append({"body": note})
+                                res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey, "fields": ["title", "description", "priority"]})
+                        else:
+                            new_m_desc = f"{j_desc}\n\n[jira-sync:{jkey}] [sync-digest:{target_dig}]".strip()
+                            if not dry_run:
                                 self.muneral.update_task(tid, title=j_title, description=new_m_desc, priority=j_prio)
-                        res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey, "fields": ["title", "description", "priority"]})
+                            res.updated_in_muneral.append({"muneral_id": tid, "jira_key": jkey, "fields": ["title", "description", "priority"]})
                     if j_status_m != m_status:
                         bad = self.sanitizer.scan(j_title, j_desc)
                         if bad:
@@ -309,7 +345,6 @@ class JiraMuneralSyncBridge:
                 else:
                     res.conflicts.append({"muneral_id": tid, "jira_key": jkey, "muneral_digest": m_dig, "jira_digest": j_dig})
 
-            m_comments = self.muneral.list_comments(tid)
             j_comments = self.jira.list_comments(jkey)
             m_cdigs = {_comment_digest(str(c.get("body") or "")) for c in m_comments}
             j_cdigs = {_comment_digest(str(c.get("body") or "")) for c in j_comments}
@@ -326,7 +361,10 @@ class JiraMuneralSyncBridge:
 
             if direction in {"muneral_to_jira", "bidirectional"}:
                 for mc in m_comments:
-                    cbody = _strip_sync_markers(str(mc.get("body") or ""))
+                    raw_body = str(mc.get("body") or "")
+                    if _JIRA_TAG_RE.search(raw_body):
+                        continue
+                    cbody = _strip_sync_markers(raw_body)
                     cd = _comment_digest(cbody)
                     if not cbody or cd in j_cdigs:
                         continue

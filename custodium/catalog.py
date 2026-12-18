@@ -243,6 +243,7 @@ class Catalog:
         self._quarantined: str | None = None
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._ensure_invocation_role_columns()
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(invocations)")}
         if "generation" not in cols:  # catalogs created by 0.1.0
             self.db.execute("ALTER TABLE invocations ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
@@ -858,6 +859,14 @@ class Catalog:
             self._lock.release()
 
     # ---------------------------------------------------------------- ledger
+
+    def _ensure_invocation_role_columns(self) -> None:
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(invocations)").fetchall()}
+        if "parent_actor" not in cols:
+            self.db.execute("ALTER TABLE invocations ADD COLUMN parent_actor TEXT")
+        if "role_proof" not in cols:
+            self.db.execute("ALTER TABLE invocations ADD COLUMN role_proof TEXT")
+
     def ledger_get(self, invocation_id: str) -> dict | None:
         row = self._q("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
         return _inv_row(row) if row else None
@@ -869,16 +878,22 @@ class Catalog:
     def ledger_create(self, inv: dict) -> None:
         with self._tx() as db:
             db.execute(
-                "INSERT INTO invocations (invocation_id, actor, idempotency_key, request_digest, request, state, steps,"
-                " result, error, created_at, updated_at, generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
-                (inv["invocation_id"], inv["actor"], inv.get("idempotency_key"), inv["request_digest"],
+                "INSERT INTO invocations (invocation_id, actor, parent_actor, role_proof, idempotency_key, request_digest, request, state, steps,"
+                " result, error, created_at, updated_at, generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                (inv["invocation_id"], inv["actor"], inv.get("parent_actor"), inv.get("role_proof"),
+                 inv.get("idempotency_key"), inv["request_digest"],
                  json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
             # The request digest stays in the ledger row only. It covers the arguments, and the fact shows every
             # other hashed field, so a reader could test a small candidate argument domain against it (C584).
+            obs_extra: dict[str, Any] = {}
+            if inv.get("parent_actor") is not None:
+                obs_extra["parent_actor"] = inv["parent_actor"]
+            if inv.get("role_proof") is not None:
+                obs_extra["role_proof"] = inv["role_proof"]
             self._observe(db, "ledger_create", inv["invocation_id"], 1, state=inv["state"],
-                          request=_request_binding(inv["request"]), logical_steps=_step_summary(inv["steps"]))
+                          request=_request_binding(inv["request"]), logical_steps=_step_summary(inv["steps"]), **obs_extra)
         inv["generation"] = 1
 
     def ledger_claim(self, invocation_id: str, generation: int, from_states: tuple[str, ...], state: str,
@@ -1149,8 +1164,12 @@ def _count(values) -> dict:
 
 
 def _inv_row(r: sqlite3.Row) -> dict:
+    keys = r.keys()
     return {
-        "invocation_id": r["invocation_id"], "actor": r["actor"], "idempotency_key": r["idempotency_key"],
+        "invocation_id": r["invocation_id"], "actor": r["actor"],
+        "parent_actor": r["parent_actor"] if "parent_actor" in keys else None,
+        "role_proof": r["role_proof"] if "role_proof" in keys else None,
+        "idempotency_key": r["idempotency_key"],
         "request_digest": r["request_digest"], "request": json.loads(r["request"]), "state": r["state"],
         "steps": json.loads(r["steps"]), "result": json.loads(r["result"]) if r["result"] else None,
         "error": json.loads(r["error"]) if r["error"] else None, "created_at": r["created_at"], "updated_at": r["updated_at"],

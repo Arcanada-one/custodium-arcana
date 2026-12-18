@@ -555,3 +555,67 @@ def test_tenant_operations_omit_workspaces_list_and_workspace_id_parameter() -> 
     for op in tenant_ops:
         assert "{workspace_id}" not in op["exec"]["adapter"]["config"]["path"]
         assert "workspace_id" not in op["exec"]["input_schema"].get("properties", {})
+
+
+def test_muneral_v046_exact_head_contract_fixes(tmp_path) -> None:
+    """Regressions for Muneral-Brain #15262 audit: toTaskId, comments pagination, expectedExecutionEpoch, metadata use_case."""
+    prim = _write_primary(tmp_path / "p.json")
+    out = tmp_path / "out"
+    generate_muneral_bundle(prim, out)
+    card = json.loads((out / "seed/projects/arcanada-muneral.json").read_text(encoding="utf-8"))
+    by_id = {op["operation_id"]: op for op in card["operations"]}
+
+    dep = by_id["muneral.task.dependency.add"]
+    assert dep["version"] == "2"
+    assert dep["exec"]["adapter"]["config"]["body_fields"] == ["toTaskId", "type"]
+    assert "toTaskId" in dep["exec"]["input_schema"]["properties"]
+    assert "dependsOnId" not in dep["exec"]["input_schema"]["properties"]
+    assert dep["exec"]["input_schema"]["required"] == ["task_id", "toTaskId", "type"]
+
+    cmts = by_id["muneral.task.comments.list"]
+    assert cmts["version"] == "2"
+    assert cmts["exec"]["adapter"]["config"]["query"] == {"page": "page", "limit": "limit"}
+    assert cmts["exec"]["input_schema"]["properties"]["page"] == {"type": "integer", "minimum": 1}
+    assert cmts["exec"]["input_schema"]["properties"]["limit"] == {"type": "integer", "minimum": 1, "maximum": 100}
+
+    st_op = by_id["muneral.task.update_status"]
+    assert st_op["version"] == "2"
+    assert st_op["exec"]["adapter"]["config"]["body_fields"] == ["status", "expectedExecutionEpoch"]
+    assert st_op["exec"]["input_schema"]["properties"]["expectedExecutionEpoch"] == {"type": "integer", "minimum": 1}
+    assert st_op["exec"]["input_schema"]["required"] == ["task_id", "status"]
+
+    upd = by_id["muneral.task.update_metadata"]
+    assert upd["version"] == "1"
+    assert "update muneral task metadata" in upd["doc"]["use_cases"]
+    assert "update muneral task description" not in upd["doc"]["use_cases"]
+
+    # DEVIL #15337 B1 regression: patched v2 card MUST register cleanly over a pre-existing v1 card in Catalog!
+    import copy
+    from custodium.catalog import Catalog
+
+    v1_card = copy.deepcopy(card)
+    for op in v1_card["operations"]:
+        if op["operation_id"] == "muneral.task.dependency.add":
+            op["version"] = "1"
+            op["exec"]["adapter"]["config"]["body_fields"] = ["dependsOnId", "type"]
+            op["exec"]["input_schema"]["properties"]["dependsOnId"] = op["exec"]["input_schema"]["properties"].pop("toTaskId")
+            op["exec"]["input_schema"]["required"] = ["task_id", "dependsOnId", "type"]
+        elif op["operation_id"] == "muneral.task.comments.list":
+            op["version"] = "1"
+            op["exec"]["adapter"]["config"].pop("query", None)
+            op["exec"]["input_schema"]["properties"].pop("page", None)
+            op["exec"]["input_schema"]["properties"].pop("limit", None)
+        elif op["operation_id"] == "muneral.task.update_status":
+            op["version"] = "1"
+            op["exec"]["adapter"]["config"]["body_fields"] = ["status"]
+            op["exec"]["input_schema"]["properties"].pop("expectedExecutionEpoch", None)
+        elif op["operation_id"] == "muneral.task.update_metadata":
+            op["doc"]["use_cases"] = ["update muneral task description", "update task priority"]
+
+    cat = Catalog(tmp_path / "upgrade_cat.db")
+    cat.register_project(v1_card)
+    reg = cat.register_project(card)
+    assert any(c.get("kind") for c in reg.get("changes", []))
+    assert cat.operation("arcanada-muneral", "muneral.task.dependency.add")["version"] == "2"
+    assert cat.operation("arcanada-muneral", "muneral.task.comments.list")["version"] == "2"
+    assert cat.operation("arcanada-muneral", "muneral.task.update_status")["version"] == "2"

@@ -315,7 +315,11 @@ def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gatew
 
         eff_cfg = json.loads(Path(args.effect_config).read_text(encoding="utf-8"))
         adapters[EFFECT_ADAPTER_KIND] = ScopedEffectAdapter(**eff_cfg)
-    return Gateway(catalog, policy, secrets, adapters)
+    role_switch_pep = None
+    if getattr(args, "multi_role_config", None):
+        from .role_switch_wiring import load_multi_role_pep_from_file
+        role_switch_pep = load_multi_role_pep_from_file(args.multi_role_config)
+    return Gateway(catalog, policy, secrets, adapters, role_switch_pep=role_switch_pep)
 
 
 def _build_serve_runtime(args) -> tuple[Any, Gateway, Any]:
@@ -406,6 +410,7 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
     srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")
     srv.add_argument("--effect-config", help="optional JSON config binding scoped_effect adapter")
+    srv.add_argument("--multi-role-config", help="optional JSON config enabling CUST-ROLES-01 Option D Phase 1 central PEP")
     srv.add_argument("--fixtures", action="store_true", help="bind the synthetic fixture adapter")
     srv.add_argument("--host", default="127.0.0.1")
     srv.add_argument("--port", type=int, default=8790)

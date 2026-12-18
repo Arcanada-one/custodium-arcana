@@ -103,6 +103,7 @@ def test_bidirectional_sync_is_loop_free_and_deduplicates_comments():
     r1 = bridge.sync(direction="bidirectional")
     assert len(r1.created_in_muneral) == 1
     assert len(r1.created_in_jira) == 1
+    assert "[jira-sync:" in mun.tasks[m_id]["description"]
     assert len(r1.comments_synced) == 2
     assert r1.blocked_outbound == []
 
@@ -301,3 +302,115 @@ def test_reverse_tag_pairing_precedence_and_j2m_create() -> None:
     assert len(res2.created_in_jira) == 1
     assert res2.created_in_jira[0]["muneral_id"] == m_other["id"]
     assert j_rev["key"] in jira.issues
+
+
+class StrictMuneralV046(InMemoryMuneral):
+    """Mirrors live Muneral API v0.4.6 UpdateTaskMetadataDto (forbids title/description with HTTP 400)."""
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+        priority: str | None = None,
+    ) -> dict[str, Any]:
+        if title is not None or description is not None:
+            raise ValueError("HTTP 400 forbidNonWhitelisted: title/description not allowed on PATCH /tasks/:id")
+        return super().update_task(task_id, status=status, priority=priority)
+
+
+def test_comment_mode_strict_muneral_v046_no_crash_and_no_infinite_comment_loop() -> None:
+    """Regressions for Muneral-Brain #15262 P0 catches (L253/L278 crash & L291-340 comment loop)."""
+    # 1. muneral_to_jira create MUST NOT call update_task(description=...) when comment mode is active, and pass 2 creates 0 duplicates
+    m_unlinked = "11111111-2222-4333-8444-555555555701"
+    m_linked = "11111111-2222-4333-8444-555555555702"
+    mun = StrictMuneralV046([
+        {"id": m_unlinked, "projectId": PINNED_MUN_PROJ, "title": "New Muneral task", "description": "Safe details", "status": "todo", "priority": "medium"},
+        {"id": m_linked, "projectId": PINNED_MUN_PROJ, "title": "Old title", "description": "Old body\n[jira-sync:FREL-70]", "status": "review", "priority": "medium"},
+    ])
+    jira = InMemoryJira([
+        {"key": "FREL-70", "project_key": PINNED_JIRA_KEY, "title": "Updated founder title", "description": "New body\n[muneral-sync:" + m_linked + "]", "status": "In Review", "priority": "High"},
+    ])
+    bridge = JiraMuneralSyncBridge(
+        TenantTaskScope(PINNED_MUN_PROJ, PINNED_JIRA_KEY),
+        mun,
+        jira,
+        conflict_policy="jira_wins_content_muneral_wins_status",
+        use_comment_for_muneral_content_updates=True,
+    )
+
+    # dry_run under comment mode makes zero mutations
+    rd = bridge.sync(direction="bidirectional", dry_run=True)
+    assert len(rd.created_in_jira) == 1
+    assert len(rd.updated_in_muneral) == 1
+    assert len(jira.issues) == 1
+    assert mun.list_comments(m_linked) == []
+
+    # Pass 1: creates FREL-2 without touching Muneral description; posts ONE content-update comment; echoes ZERO comments back to Jira
+    r1 = bridge.sync(direction="bidirectional", dry_run=False)
+    assert len(r1.created_in_jira) == 1
+    assert len(r1.updated_in_muneral) == 1
+    assert r1.comments_synced == []
+    assert len(mun.list_comments(m_linked)) == 1
+    assert jira.list_comments("FREL-70") == []
+    assert mun.tasks[m_linked]["priority"] == "high"
+
+    # Pass 2: ZERO duplicates, ZERO extra comments, ZERO Jira writes, skipped_unchanged == 2
+    r2 = bridge.sync(direction="bidirectional", dry_run=False)
+    assert r2.created_in_jira == []
+    assert r2.updated_in_muneral == []
+    assert r2.updated_in_jira == []
+    assert r2.comments_synced == []
+    assert r2.skipped_unchanged == 2
+    assert len(mun.list_comments(m_linked)) == 1
+    assert jira.list_comments("FREL-70") == []
+
+    # If only priority changes on Muneral while digest comment is already present, priority is reconciled without posting a duplicate comment
+    mun.tasks[m_linked]["priority"] = "low"
+    r2b = bridge.sync(direction="bidirectional", dry_run=False)
+    assert len(r2b.updated_in_muneral) == 1
+    assert mun.tasks[m_linked]["priority"] == "high"
+    assert len(mun.list_comments(m_linked)) == 1
+
+    # 2. jira_wins / jira_to_muneral under StrictMuneralV046 comment mode: no 400 crash, no comment echo, idempotent pass 2
+    m_jw = "11111111-2222-4333-8444-555555555703"
+    mun_jw = StrictMuneralV046([
+        {"id": m_jw, "projectId": PINNED_MUN_PROJ, "title": "Old jw", "description": "Old jw\n[jira-sync:FREL-71]", "status": "todo", "priority": "low"},
+    ])
+    jira_jw = InMemoryJira([
+        {"key": "FREL-71", "project_key": PINNED_JIRA_KEY, "title": "New jw", "description": "New jw\n[muneral-sync:" + m_jw + "]", "status": "In Progress", "priority": "High"},
+    ])
+    b_jw = JiraMuneralSyncBridge(
+        TenantTaskScope(PINNED_MUN_PROJ, PINNED_JIRA_KEY),
+        mun_jw,
+        jira_jw,
+        conflict_policy="jira_wins",
+        use_comment_for_muneral_content_updates=True,
+    )
+    r_jw_dry = b_jw.sync(direction="jira_to_muneral", dry_run=True)
+    assert len(r_jw_dry.updated_in_muneral) == 1
+    assert mun_jw.tasks[m_jw]["status"] == "todo"
+    assert mun_jw.list_comments(m_jw) == []
+
+    r_jw1 = b_jw.sync(direction="jira_to_muneral", dry_run=False)
+    assert len(r_jw1.updated_in_muneral) == 1
+    assert mun_jw.tasks[m_jw]["status"] == "in_progress"
+    assert mun_jw.tasks[m_jw]["priority"] == "high"
+    assert len(mun_jw.list_comments(m_jw)) == 1
+    assert jira_jw.list_comments("FREL-71") == []
+
+    r_jw2 = b_jw.sync(direction="bidirectional", dry_run=False)
+    assert r_jw2.updated_in_muneral == []
+    assert r_jw2.comments_synced == []
+    assert r_jw2.skipped_unchanged == 1
+    assert len(mun_jw.list_comments(m_jw)) == 1
+    assert jira_jw.list_comments("FREL-71") == []
+
+    # Meta-only change when digest comment already exists updates status without duplicating comment
+    mun_jw.tasks[m_jw]["status"] = "todo"
+    r_jw3 = b_jw.sync(direction="jira_to_muneral", dry_run=False)
+    assert len(r_jw3.updated_in_muneral) == 1
+    assert mun_jw.tasks[m_jw]["status"] == "in_progress"
+    assert len(mun_jw.list_comments(m_jw)) == 1

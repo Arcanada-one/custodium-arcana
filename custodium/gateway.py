@@ -21,6 +21,8 @@ from .errors import (
     CustodiumError, OutcomeUnknown,
 )
 from .ports import Actor, Adapter, CallContext, PolicyPort, SecretsPort
+from .role_switch import RoleResolutionResult, RoleSwitchPEP, check_invocation_owner
+from .role_switch_wiring import extract_role_claim, resolve_gateway_context, sanitize_execute_request
 from .runtime import Limits, RunTrace, run_program
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -124,21 +126,36 @@ def _validate_args(schema: dict, args: Any, what: str) -> None:
 
 
 class Gateway:
-    def __init__(self, catalog: Catalog, policy: PolicyPort, secrets: SecretsPort, adapters: dict[str, Adapter]) -> None:
+    def __init__(
+        self,
+        catalog: Catalog,
+        policy: PolicyPort,
+        secrets: SecretsPort,
+        adapters: dict[str, Adapter],
+        *,
+        role_switch_pep: RoleSwitchPEP | None = None,
+    ) -> None:
         self.catalog = catalog
         self.policy = policy
         self.secrets = secrets
         self.adapters = adapters
+        self.role_switch_pep = role_switch_pep
 
     # ================================================================ search
     def search(self, actor: Actor, query: str, kinds: list[str] | None = None,
-               project_ids: list[str] | None = None, limit: int = 10) -> dict:
+               project_ids: list[str] | None = None, limit: int = 10,
+               acting_role: str | None = None, role_key: str | None = None,
+               chat_session_ref: str | None = None) -> dict:
+        role_claim = extract_role_claim(acting_role=acting_role, role_key=role_key, chat_session_ref=chat_session_ref)
+        actor, eff_policy, _res = resolve_gateway_context(
+            self.role_switch_pep, self.policy, actor, role_claim, operation_id="custodium.search", risk_class="read"
+        )
         if not isinstance(query, str) or not query.strip():
             raise CustodiumError(ARGUMENTS_REQUIRED, "query is required", missing=["query"])
         kinds = kinds or ["program", "operation"]
         limit = max(1, min(int(limit), 32))
         request_id = str(uuid.uuid4())
-        visible = self.policy.visible_projects(actor)
+        visible = eff_policy.visible_projects(actor)
         if project_ids:
             visible &= set(project_ids)
         pool = []
@@ -157,7 +174,7 @@ class Gateway:
                              "_text": text})
         if "program" in kinds:
             for p in self.catalog.programs():
-                if not self.policy.allows_program(actor, p["program_id"]):
+                if not eff_policy.allows_program(actor, p["program_id"]):
                     continue
                 compatible = self._program_projects(actor, p, visible)
                 if project_ids and not compatible:
@@ -249,15 +266,18 @@ class Gateway:
         pid: str,
         risk: str,
         required_capabilities: tuple[str, ...] = (),
+        *,
+        policy: PolicyPort | None = None,
     ) -> bool:
+        pol = policy or self.policy
         if required_capabilities:
-            return self.policy.allows(
+            return pol.allows(
                 actor,
                 pid,
                 risk,
                 required_capabilities=required_capabilities,
             )
-        return self.policy.allows(actor, pid, risk)
+        return pol.allows(actor, pid, risk)
 
     def _may_use(self, actor: Actor, pid: str, op: dict) -> bool:
         """Effect permission, named capabilities, and for a personal operation, presence of the caller's own
@@ -275,11 +295,17 @@ class Gateway:
         return None
 
     # ================================================================ describe
-    def describe(self, actor: Actor, ref: str, sections: list[str] | None = None) -> dict:
+    def describe(self, actor: Actor, ref: str, sections: list[str] | None = None,
+                 acting_role: str | None = None, role_key: str | None = None,
+                 chat_session_ref: str | None = None) -> dict:
+        role_claim = extract_role_claim(acting_role=acting_role, role_key=role_key, chat_session_ref=chat_session_ref)
+        actor, eff_policy, _res = resolve_gateway_context(
+            self.role_switch_pep, self.policy, actor, role_claim, operation_id="custodium.describe", risk_class="read"
+        )
         if not isinstance(ref, str) or not ref:
             raise CustodiumError(ARGUMENTS_REQUIRED, "id is required", missing=["id"])
         sections = sections or ["summary", "input", "output", "effects"]
-        visible = self.policy.visible_projects(actor)
+        visible = eff_policy.visible_projects(actor)
         if ":" in ref:
             pid, oid = ref.split(":", 1)
             op = self.catalog.operation(pid, oid) if pid in visible else None
@@ -323,7 +349,7 @@ class Gateway:
                 out["errors"] = ex.get("errors", [])
             return {"profile": PROFILE, "object": out}
         p = self.catalog.program(ref)
-        if p is None or not self.policy.allows_program(actor, ref):
+        if p is None or not eff_policy.allows_program(actor, ref):
             raise CustodiumError(NOT_FOUND, "no visible object has this id")
         m = p["manifest"]
         out = {"id": ref, "kind": "program", "revision": p["revision"], "contract_digest": p["contract_digest"]}
@@ -347,17 +373,31 @@ class Gateway:
     def execute(self, actor: Actor, req: dict) -> dict:
         if not isinstance(req, dict):
             raise CustodiumError(INVALID_REQUEST, "execute takes an object")
+        role_claim = extract_role_claim(req=req)
+        req = sanitize_execute_request(req)
         mode = req.get("mode", "run")
         if mode not in MODES:
             raise CustodiumError(INVALID_REQUEST, f"mode must be one of {', '.join(MODES)}")
         if mode in ("status", "resume", "cancel"):
+            eff_actor, eff_policy, role_res = resolve_gateway_context(
+                self.role_switch_pep, self.policy, actor, role_claim, operation_id=f"custodium.{mode}", risk_class="read"
+            )
             inv_id = req.get("invocation_id")
             if not inv_id:
                 raise CustodiumError(ARGUMENTS_REQUIRED, "invocation_id is required", missing=["invocation_id"])
             inv = self.catalog.ledger_get(inv_id)
-            if inv is None or inv["actor"] != actor.principal:
+            if inv is None:
                 raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
-            self._release_check(actor, inv)
+            try:
+                check_invocation_owner(
+                    inv,
+                    caller_actor=eff_actor.principal,
+                    caller_parent=role_res.parent_actor if role_res is not None else None,
+                )
+            except CustodiumError:
+                raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
+            actor = eff_actor
+            self._release_check(actor, inv, policy=eff_policy)
             if mode == "status":
                 return self._envelope(inv)
             if mode == "cancel":
@@ -372,14 +412,42 @@ class Gateway:
                     raise CustodiumError(INVOCATION_CLAIMED, "another call holds this invocation", invocation_id=inv_id)
             if inv["state"] != "outcome_unknown":
                 return self._envelope(inv)
-            return self._resume(actor, inv)
+            return self._resume(actor, inv, policy=eff_policy, role_res=role_res)
         if req.get("capability_request") is not None:
-            return self._direct(actor, req)
+            return self._direct(actor, req, role_claim=role_claim)
         program_id = req.get("program_id")
         if not program_id:
             raise CustodiumError(ARGUMENTS_REQUIRED, "program_id is required", missing=["program_id"])
         p = self.catalog.program(program_id, req.get("revision"))
-        if p is None or not self.policy.allows_program(actor, program_id):
+        prog_risk = "write_irreversible"
+        if p is not None:
+            m = p["manifest"]
+            risks: list[str] = []
+            max_rc = m.get("max_risk_class")
+            if isinstance(max_rc, str) and max_rc in RISK_ORDER:
+                risks.append(max_rc)
+            calls = m.get("calls")
+            if isinstance(calls, list) and calls:
+                for c in calls:
+                    risks.append(
+                        (self.catalog.operation(c["project_id"], c["operation_id"]) or {}).get("exec", {}).get("risk_class", "write_irreversible")
+                    )
+            req_ifaces = m.get("requires")
+            if isinstance(req_ifaces, list) and req_ifaces:
+                all_ops = self.catalog.operations()
+                for iface in req_ifaces:
+                    matched = [
+                        op["exec"].get("risk_class", "write_irreversible")
+                        for op in all_ops
+                        if op.get("exec", {}).get("implements") == iface
+                    ]
+                    risks.extend(matched if matched else ["write_irreversible"])
+            if risks:
+                prog_risk = max(risks, key=lambda r: RISK_ORDER.get(r, 999))
+        eff_actor, eff_policy, role_res = resolve_gateway_context(
+            self.role_switch_pep, self.policy, actor, role_claim, operation_id=str(program_id), risk_class=prog_risk
+        )
+        if p is None or not eff_policy.allows_program(eff_actor, program_id):
             raise CustodiumError(NOT_FOUND, "no visible object has this id")
         expected = req.get("expected_contract_digest")
         if mode == "reuse" and not expected:
@@ -393,18 +461,23 @@ class Gateway:
         _validate_args(p["manifest"]["input_schema"], args, program_id)
         request = {"kind": "program", "program_id": program_id, "revision": p["revision"],
                    "contract_digest": p["contract_digest"], "arguments": args}
-        return self._start(actor, request, req.get("idempotency_key"))
+        return self._start(eff_actor, request, req.get("idempotency_key"), role_res=role_res, policy=eff_policy)
 
-    def _direct(self, actor: Actor, req: dict) -> dict:
+    def _direct(self, actor: Actor, req: dict, *, role_claim: dict[str, Any] | None = None) -> dict:
         cr = req["capability_request"]
         errs = list(REQUEST_V1.iter_errors(cr))
         if errs:
             raise CustodiumError(INVALID_REQUEST, "capability_request does not match CapabilityRequest v1",
                                  errors=_format_schema_errors(errs))
         pid = cr["context"]["project_id"]
-        if pid not in self.policy.visible_projects(actor):
-            raise CustodiumError(NOT_FOUND, "no visible object has this id")
         op = self.catalog.operation(pid, cr["operation_id"])
+        op_risk = op["exec"]["risk_class"] if op is not None else "read"
+        eff_actor, eff_policy, role_res = resolve_gateway_context(
+            self.role_switch_pep, self.policy, actor, role_claim,
+            operation_id=str(cr["operation_id"]), risk_class=op_risk,
+        )
+        if pid not in eff_policy.visible_projects(eff_actor):
+            raise CustodiumError(NOT_FOUND, "no visible object has this id")
         if op is None:
             raise CustodiumError(NOT_FOUND, "no visible object has this id")
         if op["version"] != cr["operation_version"] or op["contract_digest"] != cr["contract_digest"]:
@@ -412,13 +485,13 @@ class Gateway:
                                  current_revision=op["version"], current_contract_digest=op["contract_digest"])
         risk = op["exec"]["risk_class"]
         req_caps = _required_capabilities(op)
-        if not self._policy_allows(actor, pid, risk, req_caps):
+        if not self._policy_allows(eff_actor, pid, risk, req_caps, policy=eff_policy):
             # permission is decided before the route: a denied caller must not be told to write a program
             details: dict[str, Any] = {"project_id": pid, "needed": risk, "curator_route": op["doc"].get("owner_route")}
             if req_caps:
                 details["required_capabilities"] = list(req_caps)
             raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}", **details)
-        if not has_caller_binding(op, actor):
+        if not has_caller_binding(op, eff_actor):
             # a missing personal binding is a denial too, never PROGRAM_REQUIRED or executable readiness
             raise CustodiumError(AUTHZ_DENIED, "no personal credential binding exists for this caller",
                                  project_id=pid, curator_route=op["doc"].get("owner_route"))
@@ -427,39 +500,54 @@ class Gateway:
         request = {"kind": "operation", "project_id": pid, "operation_id": op["operation_id"],
                    "revision": op["version"], "contract_digest": op["contract_digest"], "arguments": cr["input"],
                    "v1_request_id": cr["request_id"], "trace_id": cr["trace_id"]}
-        return self._start(actor, request, cr.get("idempotency_key") or req.get("idempotency_key"))
+        return self._start(eff_actor, request, cr.get("idempotency_key") or req.get("idempotency_key"),
+                           role_res=role_res, policy=eff_policy)
 
-    def _start(self, actor: Actor, request: dict, key: str | None) -> dict:
+    def _start(
+        self,
+        actor: Actor,
+        request: dict,
+        key: str | None,
+        *,
+        role_res: RoleResolutionResult | None = None,
+        policy: PolicyPort | None = None,
+    ) -> dict:
         rdig = digest(request)
+        parent_actor = role_res.parent_actor if role_res is not None else None
+        role_proof = role_res.role_proof if role_res is not None else None
         if key is not None:
             if not isinstance(key, str) or not 1 <= len(key) <= 256:
                 raise CustodiumError(INVALID_REQUEST, "idempotency_key must be a string of 1-256 characters")
             prior = self.catalog.ledger_by_key(actor.principal, key)
             if prior is not None:
+                if prior.get("parent_actor") != parent_actor:
+                    raise CustodiumError(IDEMPOTENCY_CONFLICT, "this idempotency_key belongs to a different parent principal")
                 if prior["request_digest"] != rdig:
                     raise CustodiumError(IDEMPOTENCY_CONFLICT, "this idempotency_key was used for a different request")
-                self._release_check(actor, prior)
+                self._release_check(actor, prior, policy=policy)
                 if prior["state"] == "outcome_unknown":
-                    return self._resume(actor, prior)
+                    return self._resume(actor, prior, policy=policy, role_res=role_res)
                 return self._envelope(prior, replayed=True)
-        inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.principal, "idempotency_key": key,
-               "request_digest": rdig, "request": request, "state": "running", "steps": []}
+        inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.principal,
+               "parent_actor": parent_actor, "role_proof": role_proof,
+               "idempotency_key": key, "request_digest": rdig, "request": request, "state": "running", "steps": []}
         try:
             self.catalog.ledger_create(inv)
         except sqlite3.IntegrityError:
             # a concurrent first request with the same key won the insert: answer as its replay
-            return self._start(actor, request, key)
-        return self._drive(actor, inv, inv["generation"])
+            return self._start(actor, request, key, role_res=role_res, policy=policy)
+        return self._drive(actor, inv, inv["generation"], policy=policy, role_res=role_res)
 
-    def _release_check(self, actor: Actor, inv: dict) -> None:
+    def _release_check(self, actor: Actor, inv: dict, *, policy: PolicyPort | None = None) -> None:
+        pol = policy or self.policy
         """Owning an invocation is not enough: its state and result are released only under current rights.
 
         A project the caller can no longer see makes the invocation look nonexistent; a visible project
         whose effect was withdrawn answers AUTHZ_DENIED. The stored history itself is never erased.
         """
         request = inv["request"]
-        visible = self.policy.visible_projects(actor)
-        if request["kind"] == "program" and not self.policy.allows_program(actor, request["program_id"]):
+        visible = pol.visible_projects(actor)
+        if request["kind"] == "program" and not pol.allows_program(actor, request["program_id"]):
             raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
         op_cache: dict[tuple[str, str], dict | None] = {}
 
@@ -482,7 +570,7 @@ class Gateway:
                 raise CustodiumError(NOT_FOUND, "no visible invocation has this id")
         checked_allows: set[tuple[str, str, tuple[str, ...]]] = set()
         for pid, risk, req_caps in unique_needs:
-            if not self._policy_allows(actor, pid, risk, req_caps):
+            if not self._policy_allows(actor, pid, risk, req_caps, policy=pol):
                 details = {"project_id": pid, "needed": risk}
                 if req_caps:
                     details["required_capabilities"] = list(req_caps)
@@ -511,14 +599,30 @@ class Gateway:
                 break
         return self._envelope(inv)
 
-    def _resume(self, actor: Actor, inv: dict) -> dict:
+    def _resume(
+        self,
+        actor: Actor,
+        inv: dict,
+        *,
+        policy: PolicyPort | None = None,
+        role_res: RoleResolutionResult | None = None,
+    ) -> dict:
         g = self.catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running")
         if g is None:
             raise CustodiumError(INVOCATION_CLAIMED, "another call resumed or finished this invocation first",
                                  invocation_id=inv["invocation_id"])
-        return self._drive(actor, inv, g)
+        return self._drive(actor, inv, g, policy=policy, role_res=role_res)
 
-    def _drive(self, actor: Actor, inv: dict, gen: int) -> dict:
+    def _drive(
+        self,
+        actor: Actor,
+        inv: dict,
+        gen: int,
+        *,
+        policy: PolicyPort | None = None,
+        role_res: RoleResolutionResult | None = None,
+    ) -> dict:
+        pol = policy or self.policy
         request = inv["request"]
         steps: list[dict] = list(inv["steps"])
         done = {s["call_key"]: s for s in steps}
@@ -529,7 +633,7 @@ class Gateway:
             A replayed step is included: its stored answer is not handed back to the program either."""
             for earlier in steps:
                 if earlier["state"] == "succeeded":
-                    why = self._binding_lost(actor, earlier)
+                    why = self._binding_lost(actor, earlier, policy=pol)
                     if why is not None:
                         return why, earlier["project_id"]
             return None
@@ -537,12 +641,12 @@ class Gateway:
         def call_one(call: dict, call_key: str, allowed_ifaces: list[str] | None, program: dict | None) -> Any:
             pid = call.get("project_id")
             args = call.get("args") or {}
-            visible = self.policy.visible_projects(actor)
+            visible = pol.visible_projects(actor)
             if not isinstance(pid, str) or pid not in visible:
                 raise CustodiumError(NOT_FOUND, "a planned call names a project that is not visible")
             if program is not None:
                 # C201: the enclosing program grant is checked again before every planned call, not only at admission.
-                if not self.policy.allows_program(actor, request["program_id"]):
+                if not pol.allows_program(actor, request["program_id"]):
                     raise CustodiumError(NOT_FOUND, "no visible object has this id")
                 # C515-2: an answer recorded before a revoke, remap or withdrawn right is a receipt, not an input.
                 # Once any earlier step no longer matches what is published, the program dispatches nothing more,
@@ -567,7 +671,10 @@ class Gateway:
                                          current_contract_digest=op["contract_digest"])
             risk = op["exec"]["risk_class"]
             req_caps = _required_capabilities(op)
-            if not self._policy_allows(actor, pid, risk, req_caps):
+            if role_res is not None and role_res.role_proof == "claimed" and risk != "read":
+                raise CustodiumError(AUTHZ_DENIED, f"claimed role may only perform read operations, not {risk}",
+                                     project_id=pid, needed=risk)
+            if not self._policy_allows(actor, pid, risk, req_caps, policy=pol):
                 details = {"project_id": pid, "needed": risk, "curator_route": op["doc"].get("owner_route")}
                 if req_caps:
                     details["required_capabilities"] = list(req_caps)
@@ -609,8 +716,8 @@ class Gateway:
             # C199/C62: an earlier answer of this program that lost its binding or right during this fence stops
             # this dispatch too, so the request cannot carry it.
             cur = self.catalog.operation(pid, op["operation_id"])
-            why, why_pid = self._binding_lost(actor, step, op=cur), pid
-            if program is not None and not self.policy.allows_program(actor, request["program_id"]):
+            why, why_pid = self._binding_lost(actor, step, op=cur, policy=pol), pid
+            if program is not None and not pol.allows_program(actor, request["program_id"]):
                 step["state"] = "outcome_unknown" if prev is not None and risk != "read" else "failed"
                 raise CustodiumError(NOT_FOUND, "no visible object has this id")  # C201: grant withdrawn during the fence
             if why is None and program is not None:
@@ -668,7 +775,7 @@ class Gateway:
                 result = call_one({"project_id": request["project_id"], "operation_id": request["operation_id"],
                                    "args": request["arguments"]}, f"{inv_id}:0:0", None, None)
             else:
-                if not self.policy.allows_program(actor, request["program_id"]):
+                if not pol.allows_program(actor, request["program_id"]):
                     raise CustodiumError(NOT_FOUND, "no visible object has this id")
                 p = self.catalog.program(request["program_id"], request["revision"])
                 if p is None or p["contract_digest"] != request["contract_digest"]:
@@ -726,7 +833,7 @@ class Gateway:
             "generation": gen,
         }
         # the effects are recorded; the result is released only under the caller's rights at this moment
-        self._release_check(actor, inv_done)
+        self._release_check(actor, inv_done, policy=pol)
         return self._envelope(inv_done)
 
     def _binding_lost(
@@ -736,6 +843,7 @@ class Gateway:
         *,
         op: Any = _UNSET,
         policy_allowed: bool = False,
+        policy: PolicyPort | None = None,
     ) -> str | None:
         """Why a recorded step's answer may no longer be used or released for this caller, or None.
 
@@ -755,6 +863,7 @@ class Gateway:
             step["project_id"],
             step["risk_class"],
             _required_capabilities(op),
+            policy=policy,
         ):
             return f"the caller may no longer use {step['risk_class']} results of project {step['project_id']}"
         if step.get("_binding") is None:

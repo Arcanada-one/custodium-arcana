@@ -69,17 +69,23 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
         kinds: Annotated[list[Literal["program", "operation"]] | None, Field(description="Restrict to programs or operations.")] = None,
         project_ids: Annotated[list[str] | None, Field(description="Restrict to these project ids.", max_length=32)] = None,
         limit: Annotated[int, Field(ge=1, le=32)] = 10,
+        acting_role: Annotated[str | None, Field(max_length=128)] = None,
+        role_key: Annotated[str | None, Field(max_length=256)] = None,
+        chat_session_ref: Annotated[str | None, Field(max_length=128)] = None,
     ) -> dict:
         a = who()
-        return await call(gateway.search, a, query, kinds, project_ids, limit)
+        return await call(gateway.search, a, query, kinds, project_ids, limit, acting_role, role_key, chat_session_ref)
 
     async def describe(
         id: Annotated[str, Field(description="A candidate id from search: a program id, or project_id:operation_id.", min_length=1, max_length=300)],
         sections: Annotated[list[Literal["summary", "input", "output", "effects", "errors", "source"]] | None,
                             Field(description="Sections to return; default summary, input, output, effects.")] = None,
+            acting_role: Annotated[str | None, Field(max_length=128)] = None,
+        role_key: Annotated[str | None, Field(max_length=256)] = None,
+        chat_session_ref: Annotated[str | None, Field(max_length=128)] = None,
     ) -> dict:
         a = who()
-        return await call(gateway.describe, a, id, sections)
+        return await call(gateway.describe, a, id, sections, acting_role, role_key, chat_session_ref)
 
     async def execute(
         mode: Annotated[Literal["run", "reuse", "status", "resume", "cancel"], Field(description="run or reuse a program; status, resume or cancel an invocation.")] = "run",
@@ -97,11 +103,15 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
                 "input (object), mandate_ref (string or null), trace_id. Optional: idempotency_key."
             )
         )] = None,
+        acting_role: Annotated[str | None, Field(max_length=128)] = None,
+        role_key: Annotated[str | None, Field(max_length=256)] = None,
+        chat_session_ref: Annotated[str | None, Field(max_length=128)] = None,
     ) -> dict:
         a = who()
         req = {"mode": mode, "program_id": program_id, "revision": revision, "arguments": arguments,
                "expected_contract_digest": expected_contract_digest, "idempotency_key": idempotency_key,
-               "invocation_id": invocation_id, "capability_request": capability_request}
+               "invocation_id": invocation_id, "capability_request": capability_request,
+               "acting_role": acting_role, "role_key": role_key, "chat_session_ref": chat_session_ref}
         return await call(gateway.execute, a, {k: v for k, v in req.items() if v is not None})
 
     mcp.add_tool(search, name=TOOL_NAMES[0], description="Find authorized programs and operations for a need.",

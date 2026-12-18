@@ -290,7 +290,7 @@ def build_muneral_operations(
                 "Update Muneral task metadata (MUN-0077)",
                 "Update agent-safe metadata fields (priority, sprintId, dueDate, estimateHours) on a Muneral task",
                 "Calls PATCH /api/v1/tasks/{task_id}.",
-                ["update muneral task description", "update task priority"],
+                ["update muneral task metadata", "update task priority"],
                 "write_reversible",
                 "http_write",
                 {
@@ -327,7 +327,7 @@ def build_muneral_operations(
                     "path": "/api/v1/tasks/{task_id}/status",
                     "method": "PATCH",
                     "auth": write_auth,
-                    "body_fields": ["status"],
+                    "body_fields": ["status", "expectedExecutionEpoch"],
                     "forward_idempotency_key": True,
                 },
                 {
@@ -335,10 +335,12 @@ def build_muneral_operations(
                     "properties": {
                         "task_id": _uuid_schema("Muneral task UUID"),
                         "status": {"type": "string", "enum": ["todo", "in_progress", "review", "done"]},
+                        "expectedExecutionEpoch": {"type": "integer", "minimum": 1},
                     },
                     "required": ["task_id", "status"],
                     "additionalProperties": False,
                 },
+                version="2",
             ),
             _op(
                 "muneral.task.comments.list",
@@ -348,13 +350,23 @@ def build_muneral_operations(
                 ["list muneral task comments", "read comments"],
                 "read",
                 "http_read",
-                {"base_url": base, "path": "/api/v1/tasks/{task_id}/comments", "auth": read_auth},
+                {
+                    "base_url": base,
+                    "path": "/api/v1/tasks/{task_id}/comments",
+                    "query": {"page": "page", "limit": "limit"},
+                    "auth": read_auth,
+                },
                 {
                     "type": "object",
-                    "properties": {"task_id": _uuid_schema("Muneral task UUID")},
+                    "properties": {
+                        "task_id": _uuid_schema("Muneral task UUID"),
+                        "page": {"type": "integer", "minimum": 1},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
                     "required": ["task_id"],
                     "additionalProperties": False,
                 },
+                version="2",
             ),
             _op(
                 "muneral.task.comment.add",
@@ -436,19 +448,20 @@ def build_muneral_operations(
                     "path": "/api/v1/tasks/{task_id}/dependencies",
                     "method": "POST",
                     "auth": write_auth,
-                    "body_fields": ["dependsOnId", "type"],
+                    "body_fields": ["toTaskId", "type"],
                     "forward_idempotency_key": True,
                 },
                 {
                     "type": "object",
                     "properties": {
                         "task_id": _uuid_schema("Source Muneral task UUID"),
-                        "dependsOnId": _uuid_schema("Target Muneral task UUID"),
+                        "toTaskId": _uuid_schema("Target Muneral task UUID"),
                         "type": {"type": "string", "enum": ["depends_on", "blocks", "related_to", "duplicates"]},
                     },
-                    "required": ["task_id", "dependsOnId", "type"],
+                    "required": ["task_id", "toTaskId", "type"],
                     "additionalProperties": False,
                 },
+                version="2",
             ),
             _op(
                 "muneral.task.readiness",
