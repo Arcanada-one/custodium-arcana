@@ -44,6 +44,7 @@ DEFAULT_PAGES_ADMITTED_BY = (
 )
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SAFE_PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _VALID_EFFECTS = frozenset({"read", "write_reversible", "write_irreversible"})
 _FORBIDDEN_ENV_KEYS = frozenset(
     {
@@ -276,7 +277,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 1. whoami
         _op(
             operation_id="mail.mailbox.whoami",
-            version="4",
+            version="5",
             title="Who am I in the Collective Mailbox",
             purpose="Return the caller's own mailbox agent profile",
             description=(
@@ -308,7 +309,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 2. peek_new (v3)
         _op(
             operation_id="mail.mailbox.peek_new",
-            version="3",
+            version="4",
             title="Peek unread Collective Mailbox messages",
             purpose="Read unread messages for the caller without advancing read cursors",
             description=(
@@ -355,7 +356,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 3. get_history (v3)
         _op(
             operation_id="mail.mailbox.get_history",
-            version="3",
+            version="4",
             title="Get Collective Mailbox message history",
             purpose="Read message history with optional channel, direct, mention, sent, and peer filters",
             description=(
@@ -399,7 +400,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 4. get_thread (v3)
         _op(
             operation_id="mail.mailbox.get_thread",
-            version="3",
+            version="4",
             title="Get Collective Mailbox message thread",
             purpose="Read a complete message thread by any message id in that thread",
             description=(
@@ -434,7 +435,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 5. list_agents (v3)
         _op(
             operation_id="mail.mailbox.list_agents",
-            version="3",
+            version="4",
             title="List Collective Mailbox agents",
             purpose="List registered agents in the Collective Mailbox directory",
             description="Reads GET /api/agents with the caller's bound credential after /api/whoami check.",
@@ -465,7 +466,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 6. list_channels (v3)
         _op(
             operation_id="mail.mailbox.list_channels",
-            version="3",
+            version="4",
             title="List Collective Mailbox channels",
             purpose="List available channels in the Collective Mailbox",
             description="Reads GET /api/channels with the caller's bound credential after /api/whoami check.",
@@ -496,7 +497,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 7. list_tasks (v3)
         _op(
             operation_id="mail.mailbox.list_tasks",
-            version="3",
+            version="4",
             title="List Collective Mailbox tasks",
             purpose="List mailbox tasks filtered by status, assignee, channel, and limit",
             description="Reads GET /api/tasks with the caller's bound credential after /api/whoami check.",
@@ -525,7 +526,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 8. read_new (v3)
         _op(
             operation_id="mail.mailbox.read_new",
-            version="3",
+            version="4",
             title="Read and acknowledge unread Collective Mailbox messages",
             purpose="Read unread messages and advance cursors or mark filtered items read",
             description=(
@@ -579,7 +580,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 9. send_message (v3 — target_key + forward_idempotency_key: true)
         _op(
             operation_id="mail.mailbox.send_message",
-            version="3",
+            version="4",
             title="Send a Collective Mailbox message",
             purpose="Send a channel or direct message as the authenticated caller with idempotency deduplication",
             description=(
@@ -622,7 +623,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 10. create_task (v3 — target_key + forward_idempotency_key: true + in_reply_to)
         _op(
             operation_id="mail.mailbox.create_task",
-            version="3",
+            version="4",
             title="Create a Collective Mailbox task",
             purpose="Create a mailbox task as the authenticated caller with idempotency deduplication",
             description=(
@@ -664,7 +665,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 11. claim_task (v3)
         _op(
             operation_id="mail.mailbox.claim_task",
-            version="3",
+            version="4",
             title="Claim a Collective Mailbox task",
             purpose="Claim an open mailbox task for the authenticated caller",
             description=(
@@ -702,7 +703,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 12. complete_task (v3)
         _op(
             operation_id="mail.mailbox.complete_task",
-            version="3",
+            version="4",
             title="Complete a Collective Mailbox task",
             purpose="Mark a claimed mailbox task completed with a result summary",
             description="Posts to POST /api/tasks/{task_id}/complete with the caller's bound credential.",
@@ -744,7 +745,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 13. get_message (v1)
         _op(
             operation_id="mail.mailbox.get_message",
-            version="1",
+            version="2",
             title="Get a single Collective Mailbox message",
             purpose="Fetch one visible message by numeric id with optional a2a format",
             description=(
@@ -775,7 +776,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 14. create_channel (v1)
         _op(
             operation_id="mail.mailbox.create_channel",
-            version="1",
+            version="2",
             title="Create a Collective Mailbox channel",
             purpose="Create a named mailbox channel with an optional topic",
             description=(
@@ -816,7 +817,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 15. release_task (v1)
         _op(
             operation_id="mail.mailbox.release_task",
-            version="1",
+            version="2",
             title="Release a claimed Collective Mailbox task",
             purpose="Return a claimed mailbox task to open status",
             description="Posts to POST /api/tasks/{task_id}/release with an empty body as the bound caller.",
@@ -842,7 +843,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 16. cancel_task (v1)
         _op(
             operation_id="mail.mailbox.cancel_task",
-            version="1",
+            version="2",
             title="Cancel a Collective Mailbox task",
             purpose="Cancel a mailbox task with an optional reason",
             description="Posts to POST /api/tasks/{task_id}/cancel as the authenticated caller.",
@@ -871,7 +872,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 17. update_profile (v1)
         _op(
             operation_id="mail.mailbox.update_profile",
-            version="1",
+            version="2",
             title="Update caller's Collective Mailbox profile",
             purpose="Update the authenticated agent's description or webhook delivery settings",
             description=(
@@ -925,7 +926,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 18. wait_for_messages (v1 — timeout_s: 60!)
         _op(
             operation_id="mail.mailbox.wait_for_messages",
-            version="1",
+            version="2",
             title="Long-poll for new Collective Mailbox messages",
             purpose="Wait up to 55 seconds for new mailbox messages and return them",
             description=(
@@ -972,7 +973,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 19. search (v1)
         _op(
             operation_id="mail.mailbox.search",
-            version="1",
+            version="2",
             title="Search Collective Mailbox messages",
             purpose="Search visible mailbox messages by text, sender, recipient, channel, kind, and time window",
             description=(
@@ -1030,7 +1031,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 20. unread_count (v1)
         _op(
             operation_id="mail.mailbox.unread_count",
-            version="1",
+            version="2",
             title="Get Collective Mailbox unread counts",
             purpose="Return unread totals broken down by direct, broadcast, mentions, and channel",
             description=(
@@ -1083,7 +1084,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 21. list_threads (v1)
         _op(
             operation_id="mail.mailbox.list_threads",
-            version="1",
+            version="2",
             title="List Collective Mailbox threads",
             purpose="List visible conversation threads with unread, archived, and handled metadata",
             description=(
@@ -1159,7 +1160,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 22. set_message_state (v1)
         _op(
             operation_id="mail.mailbox.set_message_state",
-            version="1",
+            version="2",
             title="Set per-agent Collective Mailbox message or thread state",
             purpose="Mark a message or entire thread read, archived, handled, or record a disposition",
             description=(
@@ -1200,7 +1201,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 23. get_message_state (v1)
         _op(
             operation_id="mail.mailbox.get_message_state",
-            version="1",
+            version="2",
             title="Get per-agent Collective Mailbox message state",
             purpose="Inspect the caller's read, archived, handled, and disposition state for a message",
             description="Reads GET /api/messages/{message_id}/state strictly read-only.",
@@ -1224,7 +1225,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 24. list_sent (v1)
         _op(
             operation_id="mail.mailbox.list_sent",
-            version="1",
+            version="2",
             title="List messages sent by caller",
             purpose="Read cross-channel messages sent by the authenticated caller",
             description=(
@@ -1262,7 +1263,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 25. peek_direct (v1)
         _op(
             operation_id="mail.mailbox.peek_direct",
-            version="1",
+            version="2",
             title="Peek unread direct Collective Mailbox messages",
             purpose="Zero-noise unread DM check without advancing read cursors",
             description=(
@@ -1498,6 +1499,61 @@ def validate_tenant_isolation(
             seen_env_vars.add(role["env_var"])
 
 
+
+def _iter_secret_refs(obj: Any) -> list[str]:
+    """Recursively collect every string secret_ref declared anywhere inside an operation exec/auth block."""
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "secret_ref" and isinstance(v, str):
+                found.append(v)
+            else:
+                found.extend(_iter_secret_refs(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_iter_secret_refs(item))
+    return found
+
+
+def _load_extra_seed(
+    path: Path,
+    *,
+    forbidden_secret_refs: set[str] | frozenset[str] = frozenset(),
+) -> tuple[str, bytes, dict[str, Any]]:
+    """Load and validate an extra custodium.project/1 seed card fail-closed (incl. DEVIL #15855 F1)."""
+    if not path.is_file():
+        raise FileNotFoundError(f"extra seed file not found: {path}")
+    raw_bytes = path.read_bytes()
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"extra seed {path} is not valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"extra seed {path} must be a JSON object")
+    if doc.get("schema_version") != "custodium.project/1":
+        raise ValueError(
+            f"extra seed {path} schema_version must be 'custodium.project/1', got {doc.get('schema_version')!r}"
+        )
+    pid = doc.get("project_id")
+    if not isinstance(pid, str) or not _SAFE_PROJECT_ID_RE.fullmatch(pid):
+        raise ValueError(f"extra seed {path} has invalid project_id {pid!r}")
+    ns = doc.get("namespace")
+    if not isinstance(ns, str) or not ns.strip():
+        raise ValueError(f"extra seed {path} requires a non-empty namespace")
+    ops = doc.get("operations")
+    if not isinstance(ops, list) or not ops:
+        raise ValueError(f"extra seed {path} requires a non-empty operations list")
+    for op in ops:
+        if not isinstance(op, dict):
+            raise ValueError(f"extra seed {path} contains non-object operation entry")
+        for ref in _iter_secret_refs(op):
+            if ref.casefold().startswith("mailbox.") or ref in forbidden_secret_refs:
+                raise ValueError(
+                    f"extra seed {path} operation {op.get('operation_id')!r} references forbidden mailbox/roster secret_ref {ref!r}"
+                )
+    return pid, raw_bytes, doc
+
+
 def generate_overlay(
     roster_path: Path,
     out_dir: Path,
@@ -1510,6 +1566,8 @@ def generate_overlay(
     admitted_overlay_out: Path | None = None,
     previous_seed_path: Path | None = None,
     extra_roster_paths: list[Path] | None = None,
+    extra_seed_paths: list[Path] | None = None,
+    extra_seed_admitted_by: str | None = None,
 ) -> dict[str, Any]:
     """Generate deterministic overlay artifacts into *out_dir* and return digest summary."""
     roster = _validate_roster(json.loads(roster_path.read_text(encoding="utf-8")))
@@ -1712,6 +1770,34 @@ def generate_overlay(
             }
         )
 
+    used_seed_pids: set[str] = {card["project_id"]}
+    if pages_dst.exists():
+        used_seed_pids.add("pages-arcana")
+    used_seed_pids.update(extra_project_shas.keys())
+
+    roster_secret_refs: set[str] = {r["secret_ref"] for r in roles_sorted}
+    for er in extra_rosters:
+        roster_secret_refs.update(r["secret_ref"] for r in er["roles"])
+
+    extra_seed_shas: dict[str, str] = {}
+    extra_admitted = extra_seed_admitted_by or mailbox_admitted_by
+    for es_path in (extra_seed_paths or []):
+        es_pid, es_bytes, _es_doc = _load_extra_seed(es_path, forbidden_secret_refs=roster_secret_refs)
+        if es_pid in used_seed_pids:
+            raise ValueError(f"duplicate or colliding extra seed project_id {es_pid!r}")
+        used_seed_pids.add(es_pid)
+        es_dst = seed_proj_dir / f"{es_pid}.json"
+        es_dst.write_bytes(es_bytes)
+        es_sha = _sha256_bytes(es_bytes)
+        extra_seed_shas[es_pid] = es_sha
+        manifest_entries.append(
+            {
+                "path": f"projects/{es_pid}.json",
+                "sha256": es_sha,
+                "admitted_by": extra_admitted,
+            }
+        )
+
     seed_manifest = {"schema": "custodium.seed/1", "entries": manifest_entries}
     seed_manifest_bytes = (json.dumps(seed_manifest, indent=2) + "\n").encode("utf-8")
     (out_dir / "seed" / "SEED-MANIFEST.json").write_bytes(seed_manifest_bytes)
@@ -1770,6 +1856,7 @@ def generate_overlay(
         "seed_manifest_sha256": seed_manifest_sha,
         "admitted_overlay_sha256": admitted_sha,
         **({"extra_projects": extra_project_shas, "total_actors_count": len(actors_map)} if extra_rosters else {}),
+        **({"extra_seeds": extra_seed_shas} if extra_seed_shas else {}),
     }
 
 
@@ -1815,6 +1902,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional repeatable path to an isolated tenant mailbox roster JSON (separate project_id, namespace, base_url, and secrets)",
     )
+    ap.add_argument(
+        "--extra-seed",
+        action="append",
+        type=Path,
+        default=None,
+        help="Optional repeatable path to an additional custodium.project/1 seed JSON to bundle and hash in SEED-MANIFEST.json",
+    )
+    ap.add_argument(
+        "--extra-seed-admitted-by",
+        default=None,
+        help="Optional admitted_by provenance string for --extra-seed entries (defaults to --seed-admitted-by)",
+    )
     args = ap.parse_args(argv)
     if args.oauth_pairs is None and not args.allow_example_oauth_pairs:
         ap.error(
@@ -1832,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
         admitted_overlay_out=args.admitted_overlay_out,
         previous_seed_path=args.previous_seed,
         extra_roster_paths=args.extra_roster,
+        extra_seed_paths=args.extra_seed,
+        extra_seed_admitted_by=args.extra_seed_admitted_by,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

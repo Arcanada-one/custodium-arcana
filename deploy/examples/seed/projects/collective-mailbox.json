@@ -8,7 +8,7 @@
   "operations": [
     {
       "operation_id": "mail.mailbox.whoami",
-      "version": "4",
+      "version": "5",
       "doc": {
         "title": "Who am I in the Collective Mailbox",
         "purpose": "Return the caller's own mailbox agent profile",
@@ -165,7 +165,7 @@
     },
     {
       "operation_id": "mail.mailbox.peek_new",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Peek unread Collective Mailbox messages",
         "purpose": "Read unread messages for the caller without advancing read cursors",
@@ -393,7 +393,7 @@
     },
     {
       "operation_id": "mail.mailbox.get_history",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Get Collective Mailbox message history",
         "purpose": "Read message history with optional channel, direct, mention, sent, and peer filters",
@@ -615,7 +615,7 @@
     },
     {
       "operation_id": "mail.mailbox.get_thread",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Get Collective Mailbox message thread",
         "purpose": "Read a complete message thread by any message id in that thread",
@@ -817,7 +817,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_agents",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "List Collective Mailbox agents",
         "purpose": "List registered agents in the Collective Mailbox directory",
@@ -977,7 +977,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_channels",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "List Collective Mailbox channels",
         "purpose": "List available channels in the Collective Mailbox",
@@ -1136,7 +1136,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_tasks",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "List Collective Mailbox tasks",
         "purpose": "List mailbox tasks filtered by status, assignee, channel, and limit",
@@ -1356,7 +1356,7 @@
     },
     {
       "operation_id": "mail.mailbox.read_new",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Read and acknowledge unread Collective Mailbox messages",
         "purpose": "Read unread messages and advance cursors or mark filtered items read",
@@ -1586,7 +1586,7 @@
     },
     {
       "operation_id": "mail.mailbox.send_message",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Send a Collective Mailbox message",
         "purpose": "Send a channel or direct message as the authenticated caller with idempotency deduplication",
@@ -1810,7 +1810,7 @@
     },
     {
       "operation_id": "mail.mailbox.create_task",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Create a Collective Mailbox task",
         "purpose": "Create a mailbox task as the authenticated caller with idempotency deduplication",
@@ -2030,7 +2030,7 @@
     },
     {
       "operation_id": "mail.mailbox.claim_task",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Claim a Collective Mailbox task",
         "purpose": "Claim an open mailbox task for the authenticated caller",
@@ -2240,7 +2240,7 @@
     },
     {
       "operation_id": "mail.mailbox.complete_task",
-      "version": "3",
+      "version": "4",
       "doc": {
         "title": "Complete a Collective Mailbox task",
         "purpose": "Mark a claimed mailbox task completed with a result summary",
@@ -2510,7 +2510,7 @@
     },
     {
       "operation_id": "mail.mailbox.get_message",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Get a single Collective Mailbox message",
         "purpose": "Fetch one visible message by numeric id with optional a2a format",
@@ -2706,7 +2706,7 @@
     },
     {
       "operation_id": "mail.mailbox.create_channel",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Create a Collective Mailbox channel",
         "purpose": "Create a named mailbox channel with an optional topic",
@@ -2881,7 +2881,7 @@
     },
     {
       "operation_id": "mail.mailbox.release_task",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Release a claimed Collective Mailbox task",
         "purpose": "Return a claimed mailbox task to open status",
@@ -3022,7 +3022,7 @@
     },
     {
       "operation_id": "mail.mailbox.cancel_task",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Cancel a Collective Mailbox task",
         "purpose": "Cancel a mailbox task with an optional reason",
@@ -3169,7 +3169,7 @@
     },
     {
       "operation_id": "mail.mailbox.update_profile",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Update caller's Collective Mailbox profile",
         "purpose": "Update the authenticated agent's description or webhook delivery settings",
@@ -3356,7 +3356,7 @@
     },
     {
       "operation_id": "mail.mailbox.wait_for_messages",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Long-poll for new Collective Mailbox messages",
         "purpose": "Wait up to 55 seconds for new mailbox messages and return them",
@@ -3575,7 +3575,7 @@
     },
     {
       "operation_id": "mail.mailbox.search",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Search Collective Mailbox messages",
         "purpose": "Search visible mailbox messages by text, sender, recipient, channel, kind, and time window",
@@ -3843,7 +3843,7 @@
     },
     {
       "operation_id": "mail.mailbox.unread_count",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Get Collective Mailbox unread counts",
         "purpose": "Return unread totals broken down by direct, broadcast, mentions, and channel",
@@ -4034,7 +4034,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_threads",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "List Collective Mailbox threads",
         "purpose": "List visible conversation threads with unread, archived, and handled metadata",
@@ -4293,7 +4293,7 @@
     },
     {
       "operation_id": "mail.mailbox.set_message_state",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Set per-agent Collective Mailbox message or thread state",
         "purpose": "Mark a message or entire thread read, archived, handled, or record a disposition",
@@ -4537,7 +4537,7 @@
     },
     {
       "operation_id": "mail.mailbox.get_message_state",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Get per-agent Collective Mailbox message state",
         "purpose": "Inspect the caller's read, archived, handled, and disposition state for a message",
@@ -4737,7 +4737,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_sent",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "List messages sent by caller",
         "purpose": "Read cross-channel messages sent by the authenticated caller",
@@ -4949,7 +4949,7 @@
     },
     {
       "operation_id": "mail.mailbox.peek_direct",
-      "version": "1",
+      "version": "2",
       "doc": {
         "title": "Peek unread direct Collective Mailbox messages",
         "purpose": "Zero-noise unread DM check without advancing read cursors",
