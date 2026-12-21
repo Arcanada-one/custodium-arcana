@@ -248,26 +248,73 @@ def build_scrutator_operations(
 
     fetch_input = _strict_obj(
         {
-            "namespace": _ns_prop(),
-            "doc_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "chunk_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "source_path": {"type": "string", "minLength": 1, "maxLength": 512},
-            "include_metadata": {"type": "boolean"},
+            "by": {"type": "string", "enum": ["document_id", "source_id", "chunk_id"]},
+            "id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "range": {
+                "oneOf": [
+                    {"const": "full"},
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["parent_of_chunk"],
+                        "properties": {
+                            "parent_of_chunk": {"type": "string", "minLength": 1, "maxLength": 128},
+                        },
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["offset_start", "offset_end"],
+                        "properties": {
+                            "offset_start": {"type": "integer", "minimum": 0},
+                            "offset_end": {"type": "integer", "minimum": 0},
+                        },
+                    },
+                ]
+            },
+            "include": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": ["content", "provenance"]},
+            },
         },
-        required=["namespace"],
+        required=["by", "id"],
         title="scrutator.fetch input",
     )
     fetch_output = {
         "$schema": SCHEMA_2020_12,
         "type": "object",
         "additionalProperties": True,
+        "required": ["source_id", "path", "content", "content_hash", "namespace"],
         "properties": {
-            "chunk_id": {"type": "string"},
-            "doc_id": {"type": "string"},
-            "source_path": {"type": "string"},
+            "source_id": {"type": "string"},
+            "path": {"type": "string"},
             "content": {"type": "string"},
+            "content_len_tokens": {"type": "integer", "minimum": 0},
             "content_hash": {"type": "string"},
-            "citation": _citation_schema(),
+            "index_snapshot_id": {"type": "string"},
+            "indexed_at": {"type": "string"},
+            "embedding_model_id": {"type": "string"},
+            "namespace": {"type": "string"},
+            "trust_class": {"type": "string", "enum": ["skill", "evidence"]},
+            "chunk_manifest": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["chunk_id", "offset_start", "offset_end"],
+                    "properties": {
+                        "chunk_id": {"type": "string"},
+                        "offset_start": {"type": "integer", "minimum": 0},
+                        "offset_end": {"type": "integer", "minimum": 0},
+                    },
+                },
+            },
+            "stale": {"type": "boolean"},
+            "trust_tier": {"type": "string", "enum": ["raw", "curated"]},
+            "content_exact": {"type": "boolean"},
         },
     }
 
@@ -332,12 +379,31 @@ def build_scrutator_operations(
     )
     chunks_list_output = {
         "$schema": SCHEMA_2020_12,
-        "type": "object",
-        "additionalProperties": True,
-        "properties": {
-            "chunk_count": {"type": "integer", "minimum": 0},
-            "chunks": {"type": "array", "items": {"type": "object"}},
-        },
+        "oneOf": [
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "properties": {
+                        "chunk_id": {"type": "string"},
+                        "chunk_index": {"type": "integer", "minimum": 0},
+                        "source_path": {"type": "string"},
+                        "source_type": {"type": "string"},
+                        "content_preview": {"type": "string"},
+                        "metadata": {"type": "object"},
+                    },
+                },
+            },
+            {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "chunk_count": {"type": "integer", "minimum": 0},
+                    "chunks": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        ],
     }
 
     book_ingest_input = _strict_obj(
@@ -489,7 +555,7 @@ def build_scrutator_operations(
                 "base_url": base,
                 "method": "POST",
                 "path": "/v1/fetch",
-                "body_fields": ["namespace", "doc_id", "chunk_id", "source_path", "include_metadata"],
+                "body_fields": ["by", "id", "range", "include"],
                 "timeout_s": 30,
                 "max_response_bytes": 2 * 1024 * 1024,
                 "auth": read_auth,
@@ -741,9 +807,13 @@ def build_scrutator_operations(
                 "reconcile": {
                     "method": "GET",
                     "path_template": "/v1/chunks",
-                    "query_map": {"namespace": "namespace", "package_id": "package_id"},
-                    "items_path": "chunks",
-                    "match_fields": {"package_id": "package_id"},
+                    "query_map": {
+                        "namespace": "namespace",
+                        "source_path": "document_slices.0.source_path",
+                        "package_id": "package_id",
+                    },
+                    "items_path": "",
+                    "match_fields": {"metadata.package_id": "package_id"},
                     "auth": read_auth,
                 },
             },
@@ -774,12 +844,9 @@ def build_scrutator_operations(
                 "reconcile": {
                     "method": "GET",
                     "path_template": "/v1/chunks",
-                    "query_map": {"namespace": "namespace", "doc_id": "$scrutator_doc_id"},
-                    "items_path": "chunks",
-                    "match_fields": {
-                        "doc_id": "$scrutator_doc_id",
-                        "content_hash": "$scrutator_content_hash",
-                    },
+                    "query_map": {"namespace": "namespace", "source_path": "documents.0.source_path"},
+                    "items_path": "",
+                    "match_fields": {"source_path": "documents.0.source_path"},
                     "auth": read_auth,
                 },
             },
@@ -833,7 +900,7 @@ def build_scrutator_operations(
                     "method": "GET",
                     "path_template": "/v1/chunks",
                     "query_map": {"namespace": "namespace", "source_path": "source_path"},
-                    "items_path": "chunks",
+                    "items_path": "",
                     "match_fields": {"source_path": "source_path"},
                     "auth": read_auth,
                 },
@@ -887,9 +954,9 @@ def build_scrutator_operations(
                 "reconcile": {
                     "method": "GET",
                     "path_template": "/v1/chunks",
-                    "query_map": {"namespace": "namespace", "doc_id": "$scrutator_doc_id"},
-                    "items_path": "chunks",
-                    "match_fields": {"doc_id": "$scrutator_doc_id"},
+                    "query_map": {"namespace": "namespace", "source_path": "source_path"},
+                    "items_path": "",
+                    "match_fields": {"source_path": "source_path"},
                     "expect_absent": True,
                     "auth": read_auth,
                 },

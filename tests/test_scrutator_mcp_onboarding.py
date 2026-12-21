@@ -536,6 +536,132 @@ def test_c1_3_reconcile_404_mismatch_and_expect_absent():
     assert len(doc_id) == 16
 
 
+def test_c1_3_reconcile_top_level_array_with_empty_or_none_items_path():
+    # Empty string and None items_path are both admitted; whitespace-only or non-string rejected.
+    check_http_write_config(
+        {
+            "method": "POST",
+            "reconcile": {
+                "method": "GET",
+                "path_template": "/v1/chunks",
+                "items_path": "",
+                "match_fields": {"source_path": "documents.0.source_path"},
+            },
+        },
+        "op",
+    )
+    check_http_write_config(
+        {
+            "method": "POST",
+            "reconcile": {
+                "method": "GET",
+                "path_template": "/v1/chunks",
+                "items_path": None,
+                "match_fields": {"metadata.package_id": "package_id"},
+            },
+        },
+        "op",
+    )
+    for bad_items_path in ("   ", 123, []):
+        with pytest.raises(CustodiumError):
+            check_http_write_config(
+                {
+                    "method": "POST",
+                    "reconcile": {
+                        "method": "GET",
+                        "path_template": "/v1/chunks",
+                        "items_path": bad_items_path,
+                        "match_fields": {"source_path": "source_path"},
+                    },
+                },
+                "op",
+            )
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "chunk_id": "11111111-1111-1111-1111-111111111111",
+                    "chunk_index": 0,
+                    "source_path": "books/pkg-009/document.md#part-0",
+                    "source_type": "md",
+                    "content_preview": "Chapter 1",
+                    "metadata": {"package_id": "pkg-009"},
+                }
+            ],
+        )
+
+    adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    for items_path in ("", None):
+        op = {
+            "exec": {
+                "adapter": {
+                    "kind": "http_write",
+                    "config": {
+                        "base_url": "https://scrutator.internal",
+                        "method": "POST",
+                        "path": "/v1/book-package/ingest",
+                        "reconcile": {
+                            "method": "GET",
+                            "path_template": "/v1/chunks",
+                            "query_map": {
+                                "namespace": "namespace",
+                                "source_path": "document_slices.0.source_path",
+                                "package_id": "package_id",
+                            },
+                            "items_path": items_path,
+                            "match_fields": {"metadata.package_id": "package_id"},
+                        },
+                    },
+                }
+            }
+        }
+        found, rec = adapter.reconcile(
+            op,
+            {
+                "namespace": "arcanada-books-kb",
+                "package_id": "pkg-009",
+                "document_slices": [{"source_path": "books/pkg-009/document.md#part-0", "content": "hi"}],
+            },
+            _ctx(),
+        )
+        assert found is True
+        assert rec["chunk_id"] == "11111111-1111-1111-1111-111111111111"
+        assert rec["metadata"]["package_id"] == "pkg-009"
+    assert "source_path=books%2Fpkg-009%2Fdocument.md%23part-0" in seen_urls[0]
+    assert "package_id=pkg-009" in seen_urls[0]
+
+    # Empty top-level array with expect_absent=True -> reconciled absent
+    empty_adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[]))))
+    op_del = {
+        "exec": {
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "DELETE",
+                    "reconcile": {
+                        "method": "GET",
+                        "path_template": "/v1/chunks",
+                        "query_map": {"namespace": "namespace", "source_path": "source_path"},
+                        "items_path": "",
+                        "match_fields": {"source_path": "source_path"},
+                        "expect_absent": True,
+                    },
+                },
+            }
+        }
+    }
+    assert empty_adapter.reconcile(op_del, {"namespace": "arcanada-books-kb", "source_path": "books/a.md"}, _ctx()) == (
+        True,
+        {"reconciled": True, "absent": True},
+    )
+
+
 # ---------------------------------------------------------------------------
 # C1.4: Private-mesh allowlist in check_base_url() + docker-compose.prod.yml
 # ---------------------------------------------------------------------------
@@ -818,7 +944,35 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
         assert cfg["max_response_bytes"] > 0
         if ex["risk_class"] == "write_reversible":
             assert "reconcile" in cfg
+            assert cfg["reconcile"]["items_path"] == ""
             assert ex["required_capabilities"] == [gen.BOOKS_INGEST_CAPABILITY]
+
+    # 2b. Verify scrutator.fetch matches Scrutator FetchRequest (extra="forbid") and chunks.list accepts top-level array
+    ops_by_id = {op["operation_id"]: op for op in card["operations"]}
+    fetch_op = ops_by_id["scrutator.fetch"]
+    assert fetch_op["exec"]["adapter"]["config"]["body_fields"] == ["by", "id", "range", "include"]
+    assert set(fetch_op["exec"]["input_schema"]["properties"].keys()) == {"by", "id", "range", "include"}
+    assert fetch_op["exec"]["input_schema"]["required"] == ["by", "id"]
+    fetch_iface = json.loads((out1 / "seed" / "interfaces" / "scrutator.fetch.json").read_text(encoding="utf-8"))
+    assert fetch_iface["input_schema"] == fetch_op["exec"]["input_schema"]
+
+    from custodium.schemas import closed_validator
+
+    chunks_out_validator = closed_validator(ops_by_id["scrutator.chunks.list"]["exec"]["output_schema"])
+    assert list(
+        chunks_out_validator.iter_errors(
+            [
+                {
+                    "chunk_id": "11111111-1111-1111-1111-111111111111",
+                    "chunk_index": 0,
+                    "source_path": "books/a.md",
+                    "source_type": "md",
+                    "content_preview": "Hello",
+                    "metadata": {"package_id": "pkg-1"},
+                }
+            ]
+        )
+    ) == []
 
     # 3. Verify secrets-map.json has all 4 Scrutator secret refs
     smap = json.loads((out1 / "secrets-map.json").read_text(encoding="utf-8"))

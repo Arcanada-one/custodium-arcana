@@ -319,8 +319,8 @@ def check_reconcile_config(cfg: dict, where: str, code: str = INVALID_REQUEST) -
     ):
         raise CustodiumError(code, f"{where}: reconcile.match_fields must be a non-empty map of field -> expression")
     if "items_path" in rec and rec["items_path"] is not None:
-        if not isinstance(rec["items_path"], str) or not rec["items_path"].strip():
-            raise CustodiumError(code, f"{where}: reconcile.items_path must be a non-empty string")
+        if not isinstance(rec["items_path"], str) or (rec["items_path"] != "" and not rec["items_path"].strip()):
+            raise CustodiumError(code, f"{where}: reconcile.items_path must be a string (empty for top-level list) or null")
     if "expect_absent" in rec and not isinstance(rec["expect_absent"], bool):
         raise CustodiumError(code, f"{where}: reconcile.expect_absent must be a boolean")
     if "timeout_s" in rec:
@@ -484,12 +484,19 @@ class FixtureAdapter:
 
 
 def _extract_dotted_field(body: Any, dotted: str) -> Any:
-    """Extract a top-level or dotted field (e.g. ``task.assignee``) from a JSON object."""
+    """Extract a top-level or dotted field (e.g. ``task.assignee`` or ``documents.0.source_path``)."""
     cur = body
     for part in dotted.split("."):
-        if not isinstance(cur, dict) or part not in cur:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit():
+            idx = int(part)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+            else:
+                return None
+        else:
             return None
-        cur = cur[part]
     return cur
 
 
@@ -943,7 +950,7 @@ class HttpWriteAdapter:
 
         matched_record: Any = None
         items_path = rec.get("items_path")
-        if items_path is not None:
+        if items_path:
             container = _extract_dotted_field(body, items_path)
             if isinstance(container, list):
                 for item in container:
@@ -953,13 +960,13 @@ class HttpWriteAdapter:
             elif isinstance(container, dict) and _record_matches(container, expected_fields):
                 matched_record = container
         else:
-            if isinstance(body, dict) and _record_matches(body, expected_fields):
-                matched_record = body
-            elif isinstance(body, list):
+            if isinstance(body, list):
                 for item in body:
                     if _record_matches(item, expected_fields):
                         matched_record = item
                         break
+            elif isinstance(body, dict) and _record_matches(body, expected_fields):
+                matched_record = body
             elif isinstance(body, dict):
                 for fallback_key in ("chunks", "items", "documents"):
                     cand = body.get(fallback_key)
