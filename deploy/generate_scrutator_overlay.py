@@ -55,10 +55,12 @@ DEFAULT_FEEDER_PRINCIPALS: tuple[str, ...] = (
     "arcanada/kb-feeder",
 )
 
-PROGRAM_DIRS: tuple[tuple[str, str], ...] = (
-    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2"),
-    ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2"),
+PROGRAM_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2", "scrutator.ingest_book_package"),
+    ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2", "scrutator.hybrid_graph_retrieve"),
+    ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3", "scrutator.hybrid_graph_retrieve.r3"),
 )
+PROGRAM_DIRS: tuple[tuple[str, str], ...] = tuple((p, d) for p, d, _ in PROGRAM_SPECS)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1157,7 +1159,13 @@ def build_scrutator_policy(
     }
 
 
-def _load_library_program(programs_repo: Path, rel_dir: str, program_id: str) -> tuple[dict[str, Any], bytes]:
+def _load_library_program(
+    programs_repo: Path,
+    rel_dir: str,
+    program_id: str,
+    *,
+    file_stem: str | None = None,
+) -> tuple[dict[str, Any], bytes]:
     pkg_dir = programs_repo / rel_dir
     m_raw = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
     if m_raw.get("program_id") != program_id:
@@ -1165,6 +1173,7 @@ def _load_library_program(programs_repo: Path, rel_dir: str, program_id: str) ->
     src_bytes = (pkg_dir / m_raw["entrypoint"]).read_bytes()
     in_schema = json.loads((pkg_dir / m_raw["input_schema"]).read_text(encoding="utf-8"))
     out_schema = json.loads((pkg_dir / m_raw["output_schema"]).read_text(encoding="utf-8"))
+    stem = file_stem or program_id
     seed_manifest = {
         "program_id": m_raw["program_id"],
         "revision": str(m_raw["revision"]),
@@ -1172,7 +1181,7 @@ def _load_library_program(programs_repo: Path, rel_dir: str, program_id: str) ->
         "purpose": m_raw["purpose"],
         "tags": list(m_raw.get("tags", [])),
         "use_cases": list(m_raw.get("use_cases", [])),
-        "source_file": f"{program_id}.js",
+        "source_file": f"{stem}.js",
         "requires": [d["ref"] for d in m_raw["dependencies"]],
         "max_risk_class": m_raw["effects"]["max_risk_class"],
         "limits": dict(m_raw["budgets"]),
@@ -1228,10 +1237,10 @@ def generate_scrutator_overlay(
     }
     _write_seed("projects/scrutator.json", _canonical_json_bytes(card))
 
-    for prog_id, rel_dir in PROGRAM_DIRS:
-        prog_manifest, prog_src = _load_library_program(programs_repo, rel_dir, prog_id)
-        _write_seed(f"programs/{prog_id}.json", _canonical_json_bytes(prog_manifest))
-        _write_seed(f"programs/{prog_id}.js", prog_src)
+    for prog_id, rel_dir, file_stem in PROGRAM_SPECS:
+        prog_manifest, prog_src = _load_library_program(programs_repo, rel_dir, prog_id, file_stem=file_stem)
+        _write_seed(f"programs/{file_stem}.json", _canonical_json_bytes(prog_manifest))
+        _write_seed(f"programs/{file_stem}.js", prog_src)
 
     seed_manifest = {
         "schema": "custodium.seed/1",

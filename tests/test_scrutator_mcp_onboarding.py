@@ -856,26 +856,38 @@ def test_c1_6_scrutator_config_rejects_inline_secrets_and_unknown_keys(tmp_path:
 
 def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
     sibling = REPO_ROOT.parent / "custodium-programs"
-    if (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/2/manifest.json").is_file():
+    if (
+        (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/2/manifest.json").is_file()
+        and (sibling / "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3/manifest.json").is_file()
+    ):
         return sibling
     # Self-contained fallback for CI environments where custodium-programs is not checked out beside custodium-arcana
     fake_repo = tmp_path / "custodium-programs"
     specs = [
         (
             "scrutator.ingest_book_package",
+            "2",
             "write_reversible",
-            ["scrutator.book_package.ingest/1", "scrutator.chunks.list/1"],
+            ["scrutator.book_package.ingest/2", "scrutator.chunks.list/1"],
             {"max_calls": 12, "wall_time_ms": 180000, "memory_mib": 64, "max_output_bytes": 262144},
         ),
         (
             "scrutator.hybrid_graph_retrieve",
+            "2",
             "read",
-            ["scrutator.search/1", "scrutator.graph.traverse/1", "scrutator.fetch/1"],
+            ["scrutator.search/2", "scrutator.graph.traverse/1", "scrutator.fetch/1"],
+            {"max_calls": 8, "wall_time_ms": 45000, "memory_mib": 64, "max_output_bytes": 1048576},
+        ),
+        (
+            "scrutator.hybrid_graph_retrieve",
+            "3",
+            "read",
+            ["scrutator.search/2", "scrutator.graph.traverse/1", "scrutator.fetch/1"],
             {"max_calls": 8, "wall_time_ms": 45000, "memory_mib": 64, "max_output_bytes": 1048576},
         ),
     ]
-    for prog_id, max_risk, deps, budgets in specs:
-        pdir = fake_repo / "programs" / "scrutator" / prog_id / "revisions" / "2"
+    for prog_id, rev, max_risk, deps, budgets in specs:
+        pdir = fake_repo / "programs" / "scrutator" / prog_id / "revisions" / rev
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "step.js").write_text("function step(input, state) { return { result: { ok: true } }; }\n", encoding="utf-8")
         (pdir / "input.schema.json").write_text(
@@ -891,9 +903,9 @@ def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
                 {
                     "schema": "custodium.library-package/1",
                     "program_id": prog_id,
-                    "revision": "2",
-                    "title": f"Test {prog_id}",
-                    "purpose": f"Synthetic {prog_id} for CI",
+                    "revision": rev,
+                    "title": f"Test {prog_id} r{rev}",
+                    "purpose": f"Synthetic {prog_id} r{rev} for CI",
                     "entrypoint": "step.js",
                     "input_schema": "input.schema.json",
                     "output_schema": "output.schema.json",
@@ -925,7 +937,7 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     assert sum1 == sum2
     assert sum1["operations_count"] == 13
     assert sum1["interfaces_count"] == 7
-    assert sum1["programs_count"] == 2
+    assert sum1["programs_count"] == 3
 
     # 2. Verify all 13 direct-call operations & strict schemas + declarative reconcile on writes
     card = json.loads((out1 / "seed" / "projects" / "scrutator.json").read_text(encoding="utf-8"))
@@ -1009,6 +1021,7 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     assert len(cat.operations(["scrutator"])) == 13
     assert cat.program("scrutator.ingest_book_package", "2") is not None
     assert cat.program("scrutator.hybrid_graph_retrieve", "2") is not None
+    assert cat.program("scrutator.hybrid_graph_retrieve", "3") is not None
 
     # 4b. Verify KC2 s4 provenance/rights/quality fields on ingest and search schemas
     search_op = ops_by_id["scrutator.search"]
