@@ -7,9 +7,9 @@
   ],
   "files": {
     "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
-    "policy/POLICY-ADMISSION.json": "67e7de2882f7d36abbd5420c81d2fcd12931cbaac07e75b50c70802dfb8d6ec7",
-    "policy/prod-policy.json": "1d94b171f77ce76d49ff8132dc9fe535b2a97eb3c5523c0722e242bf3045aac2",
-    "secrets-map.json": "1e0c36bafddba0282e8e769a59967338a5df5646ab0af62781d9dc48d162ba89",
-    "seed/SEED-MANIFEST.json": "4bda939b7198230b6b2009f6b0a7ba61346fb7d480ed6bd29775978cbf1f02f7"
+    "policy/POLICY-ADMISSION.json": "bcf357e6317d170e0cc8dfc2f404f31c0ece84a81a0bc3669dd33f701f0849e3",
+    "policy/prod-policy.json": "a83433c1a0468a686859a94ae573ea7ed466cdfab3790a8b087cfd39810a5c53",
+    "secrets-map.json": "bc1651414492ce45e282c44005898855ef7c4e613a4879a79f1ee344ac032b28",
+    "seed/SEED-MANIFEST.json": "0fb2d05b8a5153d93a7931e5e2270b221a43bbd063addb79526aecfe419f44c9"
   }
 }

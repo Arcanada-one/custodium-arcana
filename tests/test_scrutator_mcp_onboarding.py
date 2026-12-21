@@ -41,7 +41,14 @@ from custodium.kb_projector import (
     compute_scrutator_content_hash,
     compute_scrutator_doc_id,
 )
-from custodium.ports import Actor, CallContext, FilePolicy, MemorySecrets
+from custodium.ports import (
+    OAUTH_CLIENT_CREDENTIALS_ENV,
+    Actor,
+    CallContext,
+    EnvSecrets,
+    FilePolicy,
+    MemorySecrets,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -706,10 +713,16 @@ def test_c1_4_private_mesh_allowlist_exact_match_and_public_rejection(monkeypatc
             check_base_url(bad, "test")
 
 
-def test_c1_4_docker_compose_prod_wires_host_gateway_and_default_empty_allowlist():
+def test_c1_4_docker_compose_prod_wires_host_gateway_and_scrutator_runtime_env():
     compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert "host.docker.internal:host-gateway" in compose
-    assert 'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"' in compose
+    assert (
+        'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-host.docker.internal:8310}"'
+        in compose
+    )
+    assert "CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON:" in compose
+    assert "scrutator.reader" in compose
+    assert "https://auth.arcanada.ai/oidc/token" in compose
 
 
 # ---------------------------------------------------------------------------
@@ -1019,4 +1032,98 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
 
     assert pol.allows(stranger, "scrutator", "read") is False
     assert pol.allows_program(stranger, "scrutator.hybrid_graph_retrieve") is False
+
+
+# ---------------------------------------------------------------------------
+# OAuth2 client_credentials token-caching resolver in EnvSecrets
+# ---------------------------------------------------------------------------
+
+
+def test_env_secrets_oauth2_client_credentials_caches_and_refreshes(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TEST_SCRUTATOR_READER_SECRET", "s3cr3t:val")
+    monkeypatch.setenv("TEST_STATIC_FEEDER", "static-feeder-tok")
+    monkeypatch.setenv(
+        OAUTH_CLIENT_CREDENTIALS_ENV,
+        json.dumps(
+            {
+                "scrutator.reader": {
+                    "token_url": "https://auth.example.test/oidc/token",
+                    "client_id": "arcana-agent-kb-reader",
+                    "resource": "urn:arcanada:scrutator:ltm",
+                    "scope": "kb:ltm.read",
+                    "refresh_margin_s": 30,
+                }
+            }
+        ),
+    )
+
+    now = [1000.0]
+    calls: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.content.decode("utf-8")))
+        assert request.headers["authorization"].startswith("Basic ")
+        idx = len(calls)
+        return httpx.Response(200, json={"access_token": f"jwt-token-{idx}", "token_type": "Bearer", "expires_in": 300})
+
+    secrets = EnvSecrets(
+        {"scrutator.reader": "TEST_SCRUTATOR_READER_SECRET", "scrutator.feeder": "TEST_STATIC_FEEDER"},
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        clock=lambda: now[0],
+    )
+
+    # Static secret unaffected
+    assert secrets.resolve("scrutator.feeder") == "static-feeder-tok"
+    assert len(calls) == 0
+
+    # First OAuth resolve fetches jwt-token-1
+    assert secrets.resolve("scrutator.reader") == "jwt-token-1"
+    assert len(calls) == 1
+    assert "grant_type=client_credentials" in calls[0][2]
+    assert "scope=kb%3Altm.read" in calls[0][2]
+    assert "resource=urn%3Aarcanada%3Ascrutator%3Altm" in calls[0][2]
+
+    # Within TTL - margin (1000 + 269 < 1270) -> cached, no second HTTP call
+    now[0] = 1269.0
+    assert secrets.resolve("scrutator.reader") == "jwt-token-1"
+    assert len(calls) == 1
+
+    # At refresh boundary (1270.0) -> refreshes to jwt-token-2
+    now[0] = 1270.0
+    assert secrets.resolve("scrutator.reader") == "jwt-token-2"
+    assert len(calls) == 2
+
+
+def test_env_secrets_oauth2_client_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TEST_READER_SECRET", "super-secret-value")
+
+    # Non-HTTPS token_url refused at init
+    with pytest.raises(ValueError, match="https://"):
+        EnvSecrets(
+            {"scrutator.reader": "TEST_READER_SECRET"},
+            oauth_client_credentials={
+                "scrutator.reader": {
+                    "token_url": "http://auth.example.test/oidc/token",
+                    "client_id": "reader",
+                    "scope": "kb:ltm.read",
+                }
+            },
+        )
+
+    # HTTP 401 from token endpoint fails closed with KeyError and never leaks client_secret
+    secrets_401 = EnvSecrets(
+        {"scrutator.reader": "TEST_READER_SECRET"},
+        oauth_client_credentials={
+            "scrutator.reader": {
+                "token_url": "https://auth.example.test/oidc/token",
+                "client_id": "reader",
+                "scope": "kb:ltm.read",
+            }
+        },
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401, json={"error": "invalid_client"}))),
+    )
+    with pytest.raises(KeyError) as exc:
+        secrets_401.resolve("scrutator.reader")
+    assert "super-secret-value" not in str(exc.value)
+
 

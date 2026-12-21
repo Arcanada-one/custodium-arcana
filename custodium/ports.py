@@ -6,16 +6,26 @@ are explicit: nothing falls back to a development identity or grant when a real 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+import threading
+import time
+import urllib.parse
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
+
 from .catalog import RISK_ORDER
+
+OAUTH_CLIENT_CREDENTIALS_ENV = "CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON"
+DEFAULT_OAUTH_REFRESH_MARGIN_S = 30.0
+DEFAULT_OAUTH_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -220,11 +230,147 @@ class FilePolicy:
         return "*" in allowed or program_id in allowed
 
 
-class EnvSecrets:
-    """Resolves only the secret references the operator mapped explicitly to environment variables."""
+def _parse_oauth_client_credentials_config(raw: Mapping[str, Any] | str | None) -> dict[str, dict[str, Any]]:
+    """Parse optional non-secret OAuth2 client_credentials exchange metadata per secret_ref.
 
-    def __init__(self, mapping: dict[str, str] | None = None) -> None:
+    Fail-closed: malformed JSON, non-HTTPS token_url, or missing required fields raise ValueError.
+    """
+    if raw is None:
+        raw_str = os.environ.get(OAUTH_CLIENT_CREDENTIALS_ENV, "").strip()
+        if not raw_str:
+            return {}
+        try:
+            doc = json.loads(raw_str)
+        except ValueError as exc:
+            raise ValueError(f"{OAUTH_CLIENT_CREDENTIALS_ENV} is not valid JSON") from exc
+    elif isinstance(raw, str):
+        raw_str = raw.strip()
+        if not raw_str:
+            return {}
+        try:
+            doc = json.loads(raw_str)
+        except ValueError as exc:
+            raise ValueError("oauth_client_credentials JSON is invalid") from exc
+    else:
+        doc = dict(raw)
+
+    if not isinstance(doc, Mapping):
+        raise ValueError("oauth_client_credentials config must be a JSON object")
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for ref, cfg in doc.items():
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError("oauth_client_credentials secret_ref must be a non-empty string")
+        if not isinstance(cfg, Mapping):
+            raise ValueError(f"oauth_client_credentials[{ref!r}] must be an object")
+        token_url = cfg.get("token_url")
+        client_id = cfg.get("client_id")
+        scope = cfg.get("scope")
+        resource = cfg.get("resource")
+        refresh_margin_s = cfg.get("refresh_margin_s", DEFAULT_OAUTH_REFRESH_MARGIN_S)
+        timeout_s = cfg.get("timeout_s", DEFAULT_OAUTH_TIMEOUT_S)
+
+        if not isinstance(token_url, str) or not token_url.startswith("https://"):
+            raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must be an https:// URL")
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ValueError(f"oauth_client_credentials[{ref!r}].client_id must be a non-empty string")
+        if not isinstance(scope, str) or not scope.strip():
+            raise ValueError(f"oauth_client_credentials[{ref!r}].scope must be a non-empty string")
+        if resource is not None and (not isinstance(resource, str) or not resource.strip()):
+            raise ValueError(f"oauth_client_credentials[{ref!r}].resource must be a non-empty string when set")
+        if isinstance(refresh_margin_s, bool) or not isinstance(refresh_margin_s, (int, float)) or refresh_margin_s < 0:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].refresh_margin_s must be a non-negative number")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0 or timeout_s > 60:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].timeout_s must be in (0, 60]")
+
+        parsed[ref] = {
+            "token_url": token_url,
+            "client_id": client_id.strip(),
+            "scope": scope.strip(),
+            "resource": resource.strip() if isinstance(resource, str) else None,
+            "refresh_margin_s": float(refresh_margin_s),
+            "timeout_s": float(timeout_s),
+        }
+    return parsed
+
+
+class EnvSecrets:
+    """Resolves only the secret references the operator mapped explicitly to environment variables.
+
+    When a secret_ref is configured in ``oauth_client_credentials`` (or ``CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON``),
+    the mapped environment variable holds the OAuth2 ``client_secret`` and ``resolve()`` exchanges it for a
+    short-lived bearer access token via OAuth2 ``client_credentials`` with in-memory caching and early refresh.
+    """
+
+    def __init__(
+        self,
+        mapping: dict[str, str] | None = None,
+        *,
+        oauth_client_credentials: Mapping[str, Any] | str | None = None,
+        http_client: httpx.Client | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self._mapping = dict(mapping or {})
+        self._oauth_configs = _parse_oauth_client_credentials_config(oauth_client_credentials)
+        self._http_client = http_client
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._token_cache: dict[str, tuple[str, float]] = {}
+
+    def _exchange_client_credentials(self, ref: str, client_secret: str, cfg: dict[str, Any]) -> tuple[str, float]:
+        client_id = cfg["client_id"]
+        basic = base64.b64encode(
+            f"{urllib.parse.quote(client_id, safe='')}:{urllib.parse.quote(client_secret, safe='')}".encode("utf-8")
+        ).decode("ascii")
+        form: dict[str, str] = {
+            "grant_type": "client_credentials",
+            "scope": cfg["scope"],
+        }
+        if cfg["resource"] is not None:
+            form["resource"] = cfg["resource"]
+        headers = {
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": "custodium/0.1",
+        }
+        try:
+            if self._http_client is not None:
+                resp = self._http_client.post(
+                    cfg["token_url"],
+                    data=form,
+                    headers=headers,
+                    timeout=cfg["timeout_s"],
+                )
+            else:
+                with httpx.Client(timeout=cfg["timeout_s"]) as client:
+                    resp = client.post(cfg["token_url"], data=form, headers=headers)
+        except httpx.HTTPError as exc:
+            raise KeyError(
+                f"oauth2 client_credentials exchange failed for {ref!r} ({exc.__class__.__name__})"
+            ) from None
+
+        if resp.status_code != 200:
+            raise KeyError(
+                f"oauth2 client_credentials exchange refused for {ref!r} (status {resp.status_code})"
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            raise KeyError(f"oauth2 client_credentials response for {ref!r} was not valid JSON") from None
+        if not isinstance(data, dict):
+            raise KeyError(f"oauth2 client_credentials response for {ref!r} was not a JSON object")
+
+        access_token = data.get("access_token")
+        expires_in = data.get("expires_in")
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise KeyError(f"oauth2 client_credentials response for {ref!r} missing access_token")
+        if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)) or expires_in <= 0:
+            raise KeyError(f"oauth2 client_credentials response for {ref!r} missing valid expires_in")
+
+        margin = cfg["refresh_margin_s"]
+        ttl = float(expires_in) - margin if float(expires_in) > margin else max(1.0, float(expires_in) * 0.5)
+        return access_token.strip(), self._clock() + ttl
 
     def resolve(self, ref: str) -> str:
         var = self._mapping.get(ref)
@@ -233,7 +379,16 @@ class EnvSecrets:
         value = os.environ.get(var)
         if not value:
             raise KeyError(f"secret reference {ref!r} has no value")
-        return value
+        cfg = self._oauth_configs.get(ref)
+        if cfg is None:
+            return value
+        with self._lock:
+            cached = self._token_cache.get(ref)
+            if cached is not None and self._clock() < cached[1]:
+                return cached[0]
+            token, refresh_at = self._exchange_client_credentials(ref, value, cfg)
+            self._token_cache[ref] = (token, refresh_at)
+            return token
 
 
 class MemorySecrets:
