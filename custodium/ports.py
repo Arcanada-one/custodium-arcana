@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -26,6 +27,8 @@ from .catalog import RISK_ORDER
 OAUTH_CLIENT_CREDENTIALS_ENV = "CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON"
 DEFAULT_OAUTH_REFRESH_MARGIN_S = 30.0
 DEFAULT_OAUTH_TIMEOUT_S = 10.0
+MAX_OAUTH_EXPIRES_IN_S = 86400.0
+MAX_OAUTH_RESPONSE_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -270,18 +273,38 @@ def _parse_oauth_client_credentials_config(raw: Mapping[str, Any] | str | None) 
         refresh_margin_s = cfg.get("refresh_margin_s", DEFAULT_OAUTH_REFRESH_MARGIN_S)
         timeout_s = cfg.get("timeout_s", DEFAULT_OAUTH_TIMEOUT_S)
 
-        if not isinstance(token_url, str) or not token_url.startswith("https://"):
+        if not isinstance(token_url, str) or not token_url.strip():
             raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must be an https:// URL")
+        if "#" in token_url:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must not contain a fragment")
+        parsed_url = urllib.parse.urlsplit(token_url)
+        if parsed_url.scheme != "https" or not parsed_url.hostname:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must be an https:// URL with a hostname")
+        if parsed_url.username is not None or parsed_url.password is not None or "@" in parsed_url.netloc:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must not contain userinfo")
+        if parsed_url.fragment:
+            raise ValueError(f"oauth_client_credentials[{ref!r}].token_url must not contain a fragment")
         if not isinstance(client_id, str) or not client_id.strip():
             raise ValueError(f"oauth_client_credentials[{ref!r}].client_id must be a non-empty string")
         if not isinstance(scope, str) or not scope.strip():
             raise ValueError(f"oauth_client_credentials[{ref!r}].scope must be a non-empty string")
         if resource is not None and (not isinstance(resource, str) or not resource.strip()):
             raise ValueError(f"oauth_client_credentials[{ref!r}].resource must be a non-empty string when set")
-        if isinstance(refresh_margin_s, bool) or not isinstance(refresh_margin_s, (int, float)) or refresh_margin_s < 0:
-            raise ValueError(f"oauth_client_credentials[{ref!r}].refresh_margin_s must be a non-negative number")
-        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0 or timeout_s > 60:
-            raise ValueError(f"oauth_client_credentials[{ref!r}].timeout_s must be in (0, 60]")
+        if (
+            isinstance(refresh_margin_s, bool)
+            or not isinstance(refresh_margin_s, (int, float))
+            or not math.isfinite(refresh_margin_s)
+            or refresh_margin_s < 0
+        ):
+            raise ValueError(f"oauth_client_credentials[{ref!r}].refresh_margin_s must be a finite non-negative number")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+            or timeout_s > 60
+        ):
+            raise ValueError(f"oauth_client_credentials[{ref!r}].timeout_s must be finite and in (0, 60]")
 
         parsed[ref] = {
             "token_url": token_url,
@@ -341,10 +364,16 @@ class EnvSecrets:
                     data=form,
                     headers=headers,
                     timeout=cfg["timeout_s"],
+                    follow_redirects=False,
                 )
             else:
-                with httpx.Client(timeout=cfg["timeout_s"]) as client:
-                    resp = client.post(cfg["token_url"], data=form, headers=headers)
+                with httpx.Client(timeout=cfg["timeout_s"], follow_redirects=False) as client:
+                    resp = client.post(
+                        cfg["token_url"],
+                        data=form,
+                        headers=headers,
+                        follow_redirects=False,
+                    )
         except httpx.HTTPError as exc:
             raise KeyError(
                 f"oauth2 client_credentials exchange failed for {ref!r} ({exc.__class__.__name__})"
@@ -354,18 +383,33 @@ class EnvSecrets:
             raise KeyError(
                 f"oauth2 client_credentials exchange refused for {ref!r} (status {resp.status_code})"
             )
+        raw_body = resp.content
+        if len(raw_body) > MAX_OAUTH_RESPONSE_BYTES:
+            raise KeyError(
+                f"oauth2 client_credentials response for {ref!r} exceeded {MAX_OAUTH_RESPONSE_BYTES} bytes"
+            )
         try:
-            data = resp.json()
-        except ValueError:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             raise KeyError(f"oauth2 client_credentials response for {ref!r} was not valid JSON") from None
         if not isinstance(data, dict):
             raise KeyError(f"oauth2 client_credentials response for {ref!r} was not a JSON object")
+
+        token_type = data.get("token_type")
+        if token_type is not None and (not isinstance(token_type, str) or token_type.strip().lower() != "bearer"):
+            raise KeyError(f"oauth2 client_credentials response for {ref!r} has unsupported token_type")
 
         access_token = data.get("access_token")
         expires_in = data.get("expires_in")
         if not isinstance(access_token, str) or not access_token.strip():
             raise KeyError(f"oauth2 client_credentials response for {ref!r} missing access_token")
-        if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)) or expires_in <= 0:
+        if (
+            isinstance(expires_in, bool)
+            or not isinstance(expires_in, (int, float))
+            or not math.isfinite(expires_in)
+            or expires_in <= 0
+            or expires_in > MAX_OAUTH_EXPIRES_IN_S
+        ):
             raise KeyError(f"oauth2 client_credentials response for {ref!r} missing valid expires_in")
 
         margin = cfg["refresh_margin_s"]

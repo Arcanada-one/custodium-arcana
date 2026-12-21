@@ -717,9 +717,11 @@ def test_c1_4_docker_compose_prod_wires_host_gateway_and_scrutator_runtime_env()
     compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert "host.docker.internal:host-gateway" in compose
     assert (
-        'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-host.docker.internal:8310}"'
+        'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"'
         in compose
     )
+    assert "path: /etc/custodium-prod/runtime-mesh.env" in compose
+    assert "required: false" in compose
     assert "CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON:" in compose
     assert "scrutator.reader" in compose
     assert "https://auth.arcanada.ai/oidc/token" in compose
@@ -855,7 +857,7 @@ def test_c1_6_scrutator_config_rejects_inline_secrets_and_unknown_keys(tmp_path:
 
 def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
     sibling = REPO_ROOT.parent / "custodium-programs"
-    if (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/1/manifest.json").is_file():
+    if (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/2/manifest.json").is_file():
         return sibling
     # Self-contained fallback for CI environments where custodium-programs is not checked out beside custodium-arcana
     fake_repo = tmp_path / "custodium-programs"
@@ -874,7 +876,7 @@ def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
         ),
     ]
     for prog_id, max_risk, deps, budgets in specs:
-        pdir = fake_repo / "programs" / "scrutator" / prog_id / "revisions" / "1"
+        pdir = fake_repo / "programs" / "scrutator" / prog_id / "revisions" / "2"
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "step.js").write_text("function step(input, state) { return { result: { ok: true } }; }\n", encoding="utf-8")
         (pdir / "input.schema.json").write_text(
@@ -890,7 +892,7 @@ def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
                 {
                     "schema": "custodium.library-package/1",
                     "program_id": prog_id,
-                    "revision": "1",
+                    "revision": "2",
                     "title": f"Test {prog_id}",
                     "purpose": f"Synthetic {prog_id} for CI",
                     "entrypoint": "step.js",
@@ -1006,20 +1008,58 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     applied = seed_apply(cat, out1 / "seed")
     assert applied["status"] == "applied"
     assert len(cat.operations(["scrutator"])) == 13
-    assert cat.program("scrutator.ingest_book_package", "1") is not None
-    assert cat.program("scrutator.hybrid_graph_retrieve", "1") is not None
+    assert cat.program("scrutator.ingest_book_package", "2") is not None
+    assert cat.program("scrutator.hybrid_graph_retrieve", "2") is not None
+
+    # 4b. Verify KC2 s4 provenance/rights/quality fields on ingest and search schemas
+    search_op = ops_by_id["scrutator.search"]
+    assert {"include_damaged", "exclude_restricted_verbatim"} <= set(search_op["exec"]["input_schema"]["properties"])
+    assert {"include_damaged", "exclude_restricted_verbatim"} <= set(search_op["exec"]["adapter"]["config"]["body_fields"])
+
+    ingest_op = ops_by_id["scrutator.book_package.ingest"]
+    manifest_props = set(ingest_op["exec"]["input_schema"]["properties"]["manifest"]["properties"])
+    assert {
+        "repository",
+        "source_commit",
+        "relative_path",
+        "revision_id",
+        "byte_digest",
+        "semantic_content_digest",
+        "generation_id",
+        "kc2_admission",
+        "semantics_status",
+        "extraction_status",
+        "quality_status",
+        "damage_place_count",
+        "package_status",
+        "rights_license_class",
+        "publishable_layers",
+        "integrity_status",
+        "objects_only",
+    } <= manifest_props
+    assert "objects_only" in ingest_op["exec"]["input_schema"]["properties"]
+    assert "objects_only" in ingest_op["exec"]["adapter"]["config"]["body_fields"]
+    kc2_item_fields = {"origin", "presented_as_author", "status", "qualifiers", "conditions", "facets"}
+    assert kc2_item_fields <= set(ingest_op["exec"]["input_schema"]["properties"]["objects"]["items"]["properties"])
+    assert kc2_item_fields <= set(ingest_op["exec"]["input_schema"]["properties"]["relations"]["items"]["properties"])
 
     # 5. Default-deny policy enforcement
     pol = FilePolicy.load(out1 / "policy" / "prod-policy.json")
     reader = Actor(actor_id="Arcana-SWE", namespace="arcanada")
+    kb_bench = Actor(actor_id="kb-bench-local", namespace="arcanada")
+    kc_brain = Actor(actor_id="KC-Brain", namespace="knowledge-collective")
     kc_swe = Actor(actor_id="KC-SWE", namespace="knowledge-collective")
     feeder = Actor(actor_id="kb-feeder", namespace="arcanada")
     stranger = Actor(actor_id="unknown", namespace="other")
 
-    assert pol.allows(reader, "scrutator", "read") is True
-    assert pol.allows(reader, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is False
-    assert pol.allows_program(reader, "scrutator.hybrid_graph_retrieve") is True
-    assert pol.allows_program(reader, "scrutator.ingest_book_package") is False
+    for ro_actor in (reader, kb_bench, kc_brain):
+        assert pol.allows(ro_actor, "scrutator", "read") is True
+        assert pol.allows(ro_actor, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is False
+        assert pol.allows_program(ro_actor, "scrutator.hybrid_graph_retrieve") is True
+        assert pol.allows_program(ro_actor, "scrutator.ingest_book_package") is False
+
+    # Law 5 dedicated bench principal has ONLY scrutator read + hybrid_graph_retrieve (no mail/muneral/write)
+    assert pol.visible_projects(kb_bench) == {"scrutator"}
 
     # Retired KC-SWE must have zero Scrutator grants (DEVIL #16980); kb-feeder is sole writer
     assert pol.allows(kc_swe, "scrutator", "read") is False
@@ -1125,5 +1165,200 @@ def test_env_secrets_oauth2_client_credentials_fail_closed(monkeypatch: pytest.M
     with pytest.raises(KeyError) as exc:
         secrets_401.resolve("scrutator.reader")
     assert "super-secret-value" not in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# DEVIL #17040 P1-P4 hardening for EnvSecrets OAuth2 client_credentials
+# ---------------------------------------------------------------------------
+
+
+def test_devil_17040_p1_oauth2_rejects_redirects_without_following(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TEST_READER_SECRET", "s3cr3t-no-redirect")
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if request.url.host == "auth.example.test":
+            return httpx.Response(302, headers={"Location": "https://attacker.example/steal-basic"})
+        return httpx.Response(200, json={"access_token": "should-never-reach", "token_type": "Bearer", "expires_in": 300})
+
+    # Even if an injected client has follow_redirects=True, _exchange_client_credentials forces follow_redirects=False
+    injected_client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    secrets = EnvSecrets(
+        {"scrutator.reader": "TEST_READER_SECRET"},
+        oauth_client_credentials={
+            "scrutator.reader": {
+                "token_url": "https://auth.example.test/oidc/token",
+                "client_id": "reader",
+                "scope": "kb:ltm.read",
+            }
+        },
+        http_client=injected_client,
+    )
+    with pytest.raises(KeyError, match="status 302"):
+        secrets.resolve("scrutator.reader")
+    assert seen_urls == ["https://auth.example.test/oidc/token"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://auth.example.test/oidc/token",
+        "https:///oidc/token",
+        "https://user:pass@auth.example.test/oidc/token",
+        "https://user@auth.example.test/oidc/token",
+        "https://@auth.example.test/oidc/token",
+        "https://auth.example.test/oidc/token#frag",
+        "https://auth.example.test/oidc/token#",
+    ],
+)
+def test_devil_17040_p2_oauth2_rejects_malformed_userinfo_or_fragment_token_url(bad_url: str):
+    with pytest.raises(ValueError):
+        EnvSecrets(
+            {"scrutator.reader": "TEST_READER_SECRET"},
+            oauth_client_credentials={
+                "scrutator.reader": {
+                    "token_url": bad_url,
+                    "client_id": "reader",
+                    "scope": "kb:ltm.read",
+                }
+            },
+        )
+
+
+def test_devil_17040_p3_oauth2_enforces_finite_numbers_and_expires_in_cap(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TEST_READER_SECRET", "s3cr3t-finite")
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            EnvSecrets(
+                {"scrutator.reader": "TEST_READER_SECRET"},
+                oauth_client_credentials={
+                    "scrutator.reader": {
+                        "token_url": "https://auth.example.test/oidc/token",
+                        "client_id": "reader",
+                        "scope": "kb:ltm.read",
+                        "refresh_margin_s": bad_val,
+                    }
+                },
+            )
+        with pytest.raises(ValueError):
+            EnvSecrets(
+                {"scrutator.reader": "TEST_READER_SECRET"},
+                oauth_client_credentials={
+                    "scrutator.reader": {
+                        "token_url": "https://auth.example.test/oidc/token",
+                        "client_id": "reader",
+                        "scope": "kb:ltm.read",
+                        "timeout_s": bad_val,
+                    }
+                },
+            )
+
+    for bad_expires in (0, -10, 86401, float("nan"), float("inf"), True):
+        body = (
+            '{"access_token":"tok","token_type":"Bearer","expires_in":NaN}'
+            if isinstance(bad_expires, float) and bad_expires != bad_expires
+            else '{"access_token":"tok","token_type":"Bearer","expires_in":Infinity}'
+            if bad_expires == float("inf")
+            else json.dumps({"access_token": "tok", "token_type": "Bearer", "expires_in": bad_expires})
+        )
+        secrets = EnvSecrets(
+            {"scrutator.reader": "TEST_READER_SECRET"},
+            oauth_client_credentials={
+                "scrutator.reader": {
+                    "token_url": "https://auth.example.test/oidc/token",
+                    "client_id": "reader",
+                    "scope": "kb:ltm.read",
+                }
+            },
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(lambda r, b=body: httpx.Response(200, content=b.encode("utf-8")))
+            ),
+        )
+        with pytest.raises(KeyError, match="expires_in"):
+            secrets.resolve("scrutator.reader")
+
+    # Boundary: expires_in == 86400 is accepted
+    secrets_ok = EnvSecrets(
+        {"scrutator.reader": "TEST_READER_SECRET"},
+        oauth_client_credentials={
+            "scrutator.reader": {
+                "token_url": "https://auth.example.test/oidc/token",
+                "client_id": "reader",
+                "scope": "kb:ltm.read",
+            }
+        },
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"access_token": "jwt-max-ttl", "token_type": "Bearer", "expires_in": 86400})
+            )
+        ),
+    )
+    assert secrets_ok.resolve("scrutator.reader") == "jwt-max-ttl"
+
+
+def test_devil_17040_p4_oauth2_bounds_body_size_and_verifies_token_type(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TEST_READER_SECRET", "s3cr3t-p4")
+
+    # >64 KiB body rejected before JSON parse
+    oversized = b'{"access_token":"' + (b"a" * (64 * 1024)) + b'","token_type":"Bearer","expires_in":300}'
+    assert len(oversized) > 64 * 1024
+    secrets_big = EnvSecrets(
+        {"scrutator.reader": "TEST_READER_SECRET"},
+        oauth_client_credentials={
+            "scrutator.reader": {
+                "token_url": "https://auth.example.test/oidc/token",
+                "client_id": "reader",
+                "scope": "kb:ltm.read",
+            }
+        },
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=oversized))),
+    )
+    with pytest.raises(KeyError, match="exceeded"):
+        secrets_big.resolve("scrutator.reader")
+
+    # Unsupported token_type rejected
+    for bad_type in ("MAC", "Basic", "", 123):
+        secrets_bad_type = EnvSecrets(
+            {"scrutator.reader": "TEST_READER_SECRET"},
+            oauth_client_credentials={
+                "scrutator.reader": {
+                    "token_url": "https://auth.example.test/oidc/token",
+                    "client_id": "reader",
+                    "scope": "kb:ltm.read",
+                }
+            },
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda r, bt=bad_type: httpx.Response(
+                        200, json={"access_token": "jwt-1", "token_type": bt, "expires_in": 300}
+                    )
+                )
+            ),
+        )
+        with pytest.raises(KeyError, match="token_type"):
+            secrets_bad_type.resolve("scrutator.reader")
+
+    # Case-insensitive "bearer" and omitted token_type accepted
+    for good_payload in (
+        {"access_token": "jwt-lower", "token_type": "bearer", "expires_in": 300},
+        {"access_token": "jwt-upper", "token_type": "BEARER", "expires_in": 300},
+        {"access_token": "jwt-omitted", "expires_in": 300},
+    ):
+        secrets_good = EnvSecrets(
+            {"scrutator.reader": "TEST_READER_SECRET"},
+            oauth_client_credentials={
+                "scrutator.reader": {
+                    "token_url": "https://auth.example.test/oidc/token",
+                    "client_id": "reader",
+                    "scope": "kb:ltm.read",
+                }
+            },
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(lambda r, p=good_payload: httpx.Response(200, json=p))
+            ),
+        )
+        assert secrets_good.resolve("scrutator.reader") == good_payload["access_token"]
 
 

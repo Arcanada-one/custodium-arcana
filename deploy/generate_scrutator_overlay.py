@@ -43,6 +43,7 @@ DEFAULT_READER_PRINCIPALS: tuple[str, ...] = (
     "arcanada/Arcana-Brain",
     "arcanada/Arcana-SWE",
     "arcanada/Custodium-Brain",
+    "arcanada/kb-bench-local",
     "knowledge-collective/DEVIL-Arcana",
     "knowledge-collective/KC-Brain",
     "knowledge-collective/Research-Arcana",
@@ -54,8 +55,8 @@ DEFAULT_FEEDER_PRINCIPALS: tuple[str, ...] = (
 )
 
 PROGRAM_DIRS: tuple[tuple[str, str], ...] = (
-    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/1"),
-    ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/1"),
+    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2"),
+    ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2"),
 )
 
 
@@ -229,6 +230,8 @@ def build_scrutator_operations(
             },
             "graph_weight": {"type": "number", "minimum": 0, "maximum": 10},
             "include_telemetry": {"type": "boolean"},
+            "include_damaged": {"type": "boolean"},
+            "exclude_restricted_verbatim": {"type": "boolean"},
         },
         required=["query", "namespace"],
         title="scrutator.search input",
@@ -405,6 +408,17 @@ def build_scrutator_operations(
         ],
     }
 
+    kc2_map_or_tags: dict[str, Any] = {
+        "oneOf": [
+            {"type": "object"},
+            {
+                "type": "array",
+                "maxItems": 64,
+                "items": {"type": "string", "minLength": 1, "maxLength": 256},
+            },
+        ]
+    }
+
     book_ingest_input = _strict_obj(
         {
             "namespace": _ns_prop(books_namespace),
@@ -419,8 +433,35 @@ def build_scrutator_operations(
                     "title": {"type": "string", "minLength": 1, "maxLength": 512},
                     "language": {"type": "string", "minLength": 2, "maxLength": 16},
                     "content_sha256": {"type": "string", "pattern": SHA256_PATTERN},
+                    "repository": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "source_commit": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "byte_digest": {"type": "string", "pattern": SHA256_PATTERN},
+                    "semantic_content_digest": {"type": "string", "pattern": SHA256_PATTERN},
+                    "generation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "kc2_admission": {
+                        "oneOf": [
+                            {"type": "string", "minLength": 1, "maxLength": 128},
+                            {"type": "object"},
+                        ]
+                    },
+                    "semantics_status": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "extraction_status": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "quality_status": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "damage_place_count": {"type": "integer", "minimum": 0},
+                    "package_status": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "rights_license_class": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "publishable_layers": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    },
+                    "integrity_status": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "objects_only": {"type": "boolean"},
                 },
             },
+            "objects_only": {"type": "boolean"},
             "batch_index": {"type": "integer", "minimum": 0},
             "batch_total": {"type": "integer", "minimum": 1},
             "document_slices": {
@@ -449,6 +490,12 @@ def build_scrutator_operations(
                         "page": {"type": "integer", "minimum": 1},
                         "content": {"type": "string", "minLength": 1, "maxLength": 65536},
                         "metadata": {"type": "object"},
+                        "origin": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "presented_as_author": {"type": "boolean"},
+                        "status": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "qualifiers": kc2_map_or_tags,
+                        "conditions": kc2_map_or_tags,
+                        "facets": kc2_map_or_tags,
                     },
                 },
             },
@@ -466,6 +513,12 @@ def build_scrutator_operations(
                         "weight": {"type": "number", "minimum": 0, "maximum": 100},
                         "page": {"type": "integer", "minimum": 1},
                         "evidence": {"type": "string", "maxLength": 4096},
+                        "origin": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "presented_as_author": {"type": "boolean"},
+                        "status": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "qualifiers": kc2_map_or_tags,
+                        "conditions": kc2_map_or_tags,
+                        "facets": kc2_map_or_tags,
                     },
                 },
             },
@@ -531,6 +584,8 @@ def build_scrutator_operations(
                     "graph_edge_types",
                     "graph_weight",
                     "include_telemetry",
+                    "include_damaged",
+                    "exclude_restricted_verbatim",
                 ],
                 "timeout_s": 30,
                 "max_response_bytes": 2 * 1024 * 1024,
@@ -792,6 +847,7 @@ def build_scrutator_operations(
                     "namespace",
                     "package_id",
                     "manifest",
+                    "objects_only",
                     "batch_index",
                     "batch_total",
                     "document_slices",

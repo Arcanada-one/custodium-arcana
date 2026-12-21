@@ -16,12 +16,15 @@ services:
       context: .
       args:
         BUILD_SHA: "${BUILD_SHA:-unknown}"
+    env_file:
+      - path: /etc/custodium-prod/runtime-mesh.env
+        required: false
     environment:
       CUSTODIUM_SECRETS_ENV_FILE: /config/mailbox-secrets.env
       CUSTODIUM_POLICY_DIR: /config/overlay/policy
       CUSTODIUM_SEED_DIR: /config/overlay/seed
-      # Explicit exact host:port allowlist for internal private-mesh HTTP targets (Scrutator on host-gateway:8310).
-      CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-host.docker.internal:8310}"
+      # Fail-closed empty default; production hosts supply exact host:port allowlist via /etc/custodium-prod/runtime-mesh.env.
+      CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"
       # Non-secret OAuth2 client_credentials metadata for short-lived Scrutator reader M2M JWTs
       # (client_secret stays in /config/mailbox-secrets.env as SCRUTATOR_READER_TOKEN; never in docker inspect).
       CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON: '{"scrutator.reader":{"token_url":"https://auth.arcanada.ai/oidc/token","client_id":"arcana-agent-kb-reader","resource":"urn:arcanada:scrutator:ltm","scope":"kb:ltm.read","refresh_margin_s":30}}'
