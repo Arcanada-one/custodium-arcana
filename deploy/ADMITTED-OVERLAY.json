@@ -1,15 +1,15 @@
 {
   "schema": "custodium.admitted-overlay/1",
-  "announced_in": "16980,16974,16775,16179",
+  "announced_in": "PENDING-co-ACK:DEVIL-17040,KC2-v2,I10-17006,KC-Brain-17033",
   "acked_by": [
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
   "files": {
     "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
-    "policy/POLICY-ADMISSION.json": "bcf357e6317d170e0cc8dfc2f404f31c0ece84a81a0bc3669dd33f701f0849e3",
-    "policy/prod-policy.json": "a83433c1a0468a686859a94ae573ea7ed466cdfab3790a8b087cfd39810a5c53",
+    "policy/POLICY-ADMISSION.json": "91784113725d7ff2954ca8f394cf10b1791561c57afc92271ba56181cead415b",
+    "policy/prod-policy.json": "99862ea7df18bb4f801f52def230aa29674cd3957d5892271556e29b742eea4c",
     "secrets-map.json": "bc1651414492ce45e282c44005898855ef7c4e613a4879a79f1ee344ac032b28",
-    "seed/SEED-MANIFEST.json": "0fb2d05b8a5153d93a7931e5e2270b221a43bbd063addb79526aecfe419f44c9"
+    "seed/SEED-MANIFEST.json": "2d299e082d8c512cfcc72625e005fa0161fecf87f1e32c86db6667cc1277a41f"
   }
 }
