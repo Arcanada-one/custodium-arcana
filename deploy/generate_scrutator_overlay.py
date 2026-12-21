@@ -10,7 +10,7 @@ and dual co-ACK (`Custodium-Brain` + `DEVIL-Arcana`) before promotion to `deploy
 - `seed/programs/scrutator.hybrid_graph_retrieve.{json,js}` (loaded from `custodium-programs`)
 - `seed/SEED-MANIFEST.json` (`custodium.seed/1` with exact SHA-256 digests)
 - `secrets-map.json` (`scrutator.reader`, `scrutator.feeder`, `scrutator.ltm_writer`, `scrutator.rollback`)
-- `policy/prod-policy.json` (default-deny grants: readers `["read"]`; `arcanada/kb-feeder` sole writer `["read", "write_reversible"]` + capability)
+- `policy/prod-policy.json` (default-deny grants: readers `["read"]`; `arcanada/kb-feeder` and `arcanada/kb-bench-local` writers `["read", "write_reversible"]` + capability)
 """
 from __future__ import annotations
 
@@ -44,7 +44,6 @@ DEFAULT_READER_PRINCIPALS: tuple[str, ...] = (
     "arcanada/Arcana-Brain",
     "arcanada/Arcana-SWE",
     "arcanada/Custodium-Brain",
-    "arcanada/kb-bench-local",
     "knowledge-collective/DEVIL-Arcana",
     "knowledge-collective/KC-Brain",
     "knowledge-collective/Research-Arcana",
@@ -52,6 +51,7 @@ DEFAULT_READER_PRINCIPALS: tuple[str, ...] = (
 )
 
 DEFAULT_FEEDER_PRINCIPALS: tuple[str, ...] = (
+    "arcanada/kb-bench-local",
     "arcanada/kb-feeder",
 )
 
