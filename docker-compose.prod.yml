@@ -20,6 +20,10 @@ services:
       CUSTODIUM_SECRETS_ENV_FILE: /config/mailbox-secrets.env
       CUSTODIUM_POLICY_DIR: /config/overlay/policy
       CUSTODIUM_SEED_DIR: /config/overlay/seed
+      # Optional exact host:port allowlist for internal private-mesh HTTP targets (fail-closed when empty).
+      CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - serve
       - --catalog

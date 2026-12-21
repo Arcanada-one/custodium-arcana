@@ -1,0 +1,864 @@
+"""Track 1 Phase A tests for Scrutator MCP onboarding (C1.1-C1.6).
+
+Covers:
+- C1.1: HttpReadAdapter POST-read (strict risk_class=='read' & idempotency=='read_only', body allowlist)
+- C1.2: HttpWriteAdapter DELETE with query params + optional JSON body + OutcomeUnknown on transport/5xx
+- C1.3: HttpWriteAdapter.reconcile() declarative readback + Gateway mode='resume' recovery
+- C1.4: check_base_url() explicit private-mesh allowlist (fail-closed default, exact host:port, no public HTTP)
+- C1.5: Per-operation max_response_bytes & timeout_s bounds + nginx client_max_body_size
+- C1.6: CLI --scrutator-config wiring into _gateway()
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from custodium.adapters import (
+    HTTP_WRITE_METHODS,
+    MAX_CONFIGURED_RESPONSE_BYTES,
+    MAX_HTTP_TIMEOUT_S,
+    PRIVATE_MESH_ALLOWLIST_ENV,
+    HttpReadAdapter,
+    HttpWriteAdapter,
+    check_base_url,
+    check_http_read_config,
+    check_http_write_config,
+    check_timeout_s,
+    parse_private_mesh_allowlist,
+)
+from custodium.catalog import Catalog
+from custodium.cli import SCRUTATOR_CONFIG_SCHEMA, _build_parser, _gateway, load_scrutator_adapter_from_config
+from custodium.errors import INVALID_REQUEST, OUTCOME_UNKNOWN, UPSTREAM_ERROR, CustodiumError, OutcomeUnknown
+from custodium.gateway import Gateway
+from custodium.kb_projector import (
+    KBProjectionSearchAdapter,
+    compute_scrutator_content_hash,
+    compute_scrutator_doc_id,
+)
+from custodium.ports import Actor, CallContext, FilePolicy, MemorySecrets
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ctx(call_key: str = "ck-001", secrets: dict[str, str] | None = None) -> CallContext:
+    return CallContext(
+        actor=Actor(actor_id="agent-1", namespace="arcanada"),
+        invocation_id="inv-001",
+        call_key=call_key,
+        secrets=MemorySecrets(secrets or {"scrutator.reader": "tok-read", "scrutator.feeder": "tok-feed"}),
+    )
+
+
+# ---------------------------------------------------------------------------
+# C1.1: HttpReadAdapter POST-read
+# ---------------------------------------------------------------------------
+
+
+def test_c1_1_http_read_post_allowlist_and_fixed_body():
+    seen: list[tuple[str, str, dict, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url), dict(request.headers), json.loads(request.content.decode())))
+        return httpx.Response(200, json={"hits": [{"chunk_id": "c1"}], "telemetry": {"total_ms": 12.0}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    adapter = HttpReadAdapter(client=client)
+    op = {
+        "project_id": "scrutator",
+        "operation_id": "scrutator.search",
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "adapter": {
+                "kind": "http",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "POST",
+                    "path": "/v1/search",
+                    "body_fields": ["query", "namespace", "limit"],
+                    "fixed_body": {"include_telemetry": True},
+                    "timeout_s": 30,
+                    "max_response_bytes": 2 * 1024 * 1024,
+                    "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "scrutator.reader"},
+                },
+            },
+        },
+    }
+    args = {
+        "query": "graph retrieval",
+        "namespace": "arcanada-books-kb",
+        "limit": 10,
+        "raw_url": "https://evil.example/steal",
+        "headers": {"X-Injected": "bad"},
+        "extra_unlisted": "must_be_dropped",
+    }
+    res = adapter.invoke(op, args, _ctx())
+    assert res["hits"] == [{"chunk_id": "c1"}]
+    assert len(seen) == 1
+    method, url, headers, body = seen[0]
+    assert method == "POST"
+    assert url == "https://scrutator.internal/v1/search"
+    assert headers["authorization"] == "Bearer tok-read"
+    assert "x-injected" not in headers
+    assert body == {
+        "query": "graph retrieval",
+        "namespace": "arcanada-books-kb",
+        "limit": 10,
+        "include_telemetry": True,
+    }
+
+
+@pytest.mark.parametrize("bad_risk", ["write_reversible", "write_irreversible", "", None])
+def test_c1_1_http_read_post_rejects_non_read_risk_class(bad_risk):
+    adapter = HttpReadAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))))
+    op = {
+        "exec": {
+            "risk_class": bad_risk,
+            "idempotency": "read_only",
+            "adapter": {
+                "kind": "http",
+                "config": {"base_url": "https://scrutator.internal", "method": "POST", "path": "/v1/search"},
+            },
+        }
+    }
+    with pytest.raises(CustodiumError) as exc:
+        adapter.invoke(op, {}, _ctx())
+    assert exc.value.code == UPSTREAM_ERROR
+
+
+@pytest.mark.parametrize("bad_idem", ["target_key", "reconcile_only", "none", "", None])
+def test_c1_1_http_read_post_rejects_non_read_only_idempotency(bad_idem):
+    adapter = HttpReadAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))))
+    op = {
+        "exec": {
+            "risk_class": "read",
+            "idempotency": bad_idem,
+            "adapter": {
+                "kind": "http",
+                "config": {"base_url": "https://scrutator.internal", "method": "POST", "path": "/v1/search"},
+            },
+        }
+    }
+    with pytest.raises(CustodiumError) as exc:
+        adapter.invoke(op, {}, _ctx())
+    assert exc.value.code == UPSTREAM_ERROR
+    assert "read_only" in exc.value.message
+
+
+def test_c1_1_http_read_rejects_unsupported_method_and_overlapping_body_keys():
+    with pytest.raises(CustodiumError) as exc:
+        check_http_read_config({"method": "DELETE"}, "op", INVALID_REQUEST, risk_class="read", idempotency="read_only")
+    assert exc.value.code == INVALID_REQUEST
+
+    with pytest.raises(CustodiumError) as exc2:
+        check_http_read_config(
+            {"method": "POST", "body_fields": ["q"], "fixed_body": {"q": "fixed"}},
+            "op",
+            INVALID_REQUEST,
+            risk_class="read",
+            idempotency="read_only",
+        )
+    assert exc2.value.code == INVALID_REQUEST
+
+
+def test_c1_1_http_read_post_transport_error_is_custodium_error_not_outcome_unknown():
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timeout")
+
+    adapter = HttpReadAdapter(client=httpx.Client(transport=httpx.MockTransport(fail_transport)))
+    op = {
+        "exec": {
+            "risk_class": "read",
+            "idempotency": "read_only",
+            "adapter": {
+                "kind": "http",
+                "config": {"base_url": "https://scrutator.internal", "method": "POST", "path": "/v1/search"},
+            },
+        }
+    }
+    with pytest.raises(CustodiumError) as exc:
+        adapter.invoke(op, {}, _ctx())
+    assert exc.value.code == UPSTREAM_ERROR
+
+
+# ---------------------------------------------------------------------------
+# C1.2: HttpWriteAdapter DELETE with query + optional JSON body
+# ---------------------------------------------------------------------------
+
+
+def test_c1_2_delete_in_http_write_methods_query_only_and_query_plus_body():
+    assert "DELETE" in HTTP_WRITE_METHODS
+    captured: list[tuple[str, str, bytes, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, str(request.url), request.content, dict(request.headers)))
+        return httpx.Response(200, json={"deleted": True})
+
+    adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    # 1. Query-only DELETE (no body_fields / fixed_body)
+    op_query_only = {
+        "exec": {
+            "risk_class": "write_reversible",
+            "idempotency": "target_key",
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "DELETE",
+                    "path": "/v1/index",
+                    "query": {"namespace": "namespace", "source_path": "source_path"},
+                },
+            },
+        }
+    }
+    res1 = adapter.invoke(op_query_only, {"namespace": "arcanada-books-kb", "source_path": "books/a.md"}, _ctx("ck-del-1"))
+    assert res1 == {"deleted": True}
+    assert captured[0][0] == "DELETE"
+    assert "namespace=arcanada-books-kb" in captured[0][1]
+    assert "source_path=books%2Fa.md" in captured[0][1]
+    assert captured[0][2] == b""
+    assert captured[0][3]["x-idempotency-key"] == "ck-del-1"
+
+    # 2. DELETE with query params AND optional JSON body
+    op_query_and_body = {
+        "exec": {
+            "risk_class": "write_reversible",
+            "idempotency": "target_key",
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "DELETE",
+                    "path": "/v1/edges",
+                    "query": {"namespace": "namespace"},
+                    "body_fields": ["edge_ids"],
+                    "fixed_body": {"tombstone": True},
+                },
+            },
+        }
+    }
+    res2 = adapter.invoke(
+        op_query_and_body,
+        {"namespace": "arcanada-books-kb", "edge_ids": ["e1", "e2"], "ignored": "x"},
+        _ctx("ck-del-2"),
+    )
+    assert res2 == {"deleted": True}
+    assert captured[1][0] == "DELETE"
+    assert "namespace=arcanada-books-kb" in captured[1][1]
+    assert json.loads(captured[1][2].decode()) == {"edge_ids": ["e1", "e2"], "tombstone": True}
+    assert captured[1][3]["x-idempotency-key"] == "ck-del-2"
+
+
+def test_c1_2_delete_transport_error_raises_outcome_unknown():
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("dropped")
+
+    adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(fail)))
+    op = {
+        "exec": {
+            "risk_class": "write_reversible",
+            "idempotency": "target_key",
+            "adapter": {
+                "kind": "http_write",
+                "config": {"base_url": "https://scrutator.internal", "method": "DELETE", "path": "/v1/index"},
+            },
+        }
+    }
+    with pytest.raises(OutcomeUnknown):
+        adapter.invoke(op, {}, _ctx())
+
+
+# ---------------------------------------------------------------------------
+# C1.3: HttpWriteAdapter.reconcile() declarative readback + Gateway resume
+# ---------------------------------------------------------------------------
+
+
+def test_c1_3_reconcile_without_config_returns_false():
+    adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))))
+    op = {"exec": {"adapter": {"kind": "http_write", "config": {"base_url": "https://scrutator.internal"}}}}
+    assert adapter.reconcile(op, {}, _ctx()) == (False, None)
+
+
+def test_c1_3_reconcile_get_chunks_matches_scrutator_doc_id_and_content_hash():
+    ns = "arcanada-books-kb"
+    sp = "books/pkg-001/document.md#part-0"
+    content = "<a id=\"p0001\"></a>Hello world"
+    expected_doc_id = compute_scrutator_doc_id(ns, sp)
+    expected_hash = compute_scrutator_content_hash(content)
+
+    seen_urls: list[str] = []
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_auth.append(request.headers.get("authorization", ""))
+        return httpx.Response(
+            200,
+            json={
+                "chunks": [
+                    {"doc_id": "other", "content_hash": "sha256:0000"},
+                    {"doc_id": expected_doc_id, "content_hash": expected_hash, "chunk_count": 3},
+                ]
+            },
+        )
+
+    adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    op = {
+        "project_id": "scrutator",
+        "operation_id": "scrutator.index.batch",
+        "exec": {
+            "risk_class": "write_reversible",
+            "idempotency": "reconcile_only",
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "POST",
+                    "path": "/v1/index",
+                    "auth": {"header": "X-KB-Feeder-Token", "secret_ref": "scrutator.feeder"},
+                    "reconcile": {
+                        "method": "GET",
+                        "path_template": "/v1/chunks",
+                        "query_map": {"namespace": "namespace", "doc_id": "$scrutator_doc_id"},
+                        "items_path": "chunks",
+                        "match_fields": {
+                            "doc_id": "$scrutator_doc_id",
+                            "content_hash": "$scrutator_content_hash",
+                        },
+                        "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "scrutator.reader"},
+                    },
+                },
+            },
+        },
+    }
+    found, rec = adapter.reconcile(op, {"namespace": ns, "source_path": sp, "content": content}, _ctx())
+    assert found is True
+    assert rec == {"doc_id": expected_doc_id, "content_hash": expected_hash, "chunk_count": 3}
+    assert f"doc_id={expected_doc_id}" in seen_urls[0]
+    assert seen_auth[0] == "Bearer tok-read"
+
+
+def test_c1_3_reconcile_post_fetch_and_gateway_resume_recovers_outcome_unknown(tmp_path: Path):
+    ns = "arcanada-books-kb"
+    sp = "books/pkg-002/document.md#part-0"
+    content = "<a id=\"p0001\"></a>Chapter 1"
+    expected_doc_id = compute_scrutator_doc_id(ns, sp)
+    expected_hash = compute_scrutator_content_hash(content)
+
+    state = {"ingest_calls": 0, "reconcile_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/book-package/ingest":
+            state["ingest_calls"] += 1
+            # Simulate write applied on upstream, then transport dropped reply
+            raise httpx.ReadTimeout("upstream reply dropped after commit")
+        if request.url.path == "/v1/fetch":
+            state["reconcile_calls"] += 1
+            body = json.loads(request.content.decode())
+            assert body == {"namespace": ns, "doc_id": expected_doc_id, "include_metadata": True}
+            return httpx.Response(
+                200,
+                json={"doc_id": expected_doc_id, "content_hash": expected_hash, "chunks_indexed": 4},
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    cat = Catalog(tmp_path / "catalog.db")
+    cat.register_project(
+        {
+            "schema_version": "custodium.project/1",
+            "project_id": "scrutator",
+            "namespace": "arcanada",
+            "title": "Scrutator",
+            "purpose": "Search and ingest",
+            "operations": [
+                {
+                    "operation_id": "scrutator.book_package.ingest",
+                    "version": 1,
+                    "doc": {"title": "Ingest book package", "purpose": "Ingest bounded book-package/2 batch"},
+                    "exec": {
+                        "direct_call": True,
+                        "risk_class": "write_reversible",
+                        "idempotency": "reconcile_only",
+                        "input_schema": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["namespace", "source_path", "content"],
+                            "properties": {
+                                "namespace": {"type": "string"},
+                                "source_path": {"type": "string"},
+                                "content": {"type": "string"},
+                            },
+                        },
+                        "output_schema": {"type": "object"},
+                        "adapter": {
+                            "kind": "http_write",
+                            "config": {
+                                "base_url": "https://scrutator.internal",
+                                "method": "POST",
+                                "path": "/v1/book-package/ingest",
+                                "body_fields": ["namespace", "source_path", "content"],
+                                "timeout_s": 120,
+                                "auth": {"header": "X-KB-Feeder-Token", "secret_ref": "scrutator.feeder"},
+                                "reconcile": {
+                                    "method": "POST",
+                                    "path_template": "/v1/fetch",
+                                    "body_map": {"namespace": "namespace", "doc_id": "$scrutator_doc_id"},
+                                    "fixed_body": {"include_metadata": True},
+                                    "match_fields": {
+                                        "doc_id": "$scrutator_doc_id",
+                                        "content_hash": "$scrutator_content_hash",
+                                    },
+                                    "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "scrutator.reader"},
+                                },
+                            },
+                        },
+                    },
+                }
+            ],
+        }
+    )
+
+    policy = FilePolicy(actors={"arcanada/feeder": {"projects": {"scrutator": ["read", "write_reversible"]}, "programs": []}})
+    secrets = MemorySecrets({"scrutator.feeder": "tok-feed", "scrutator.reader": "tok-read"})
+    write_adapter = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    gw = Gateway(cat, policy, secrets, {"http_write": write_adapter})
+    actor = Actor(actor_id="feeder", namespace="arcanada")
+
+    registered_op = cat.operation("scrutator", "scrutator.book_package.ingest")
+    assert registered_op is not None
+    req = {
+        "capability_request": {
+            "schema_version": "1",
+            "request_id": "req-ingest-002",
+            "operation_id": registered_op["operation_id"],
+            "operation_version": registered_op["version"],
+            "contract_digest": registered_op["contract_digest"],
+            "context": {
+                "project_id": registered_op["project_id"],
+                "environment": "test",
+                "purpose": "reconcile test",
+            },
+            "input": {"namespace": ns, "source_path": sp, "content": content},
+            "mandate_ref": None,
+            "trace_id": "trace-ingest-002",
+        },
+        "idempotency_key": "ingest-pkg-002-batch-0",
+    }
+
+    # Attempt 1: hits OutcomeUnknown
+    with pytest.raises(CustodiumError) as first_exc:
+        gw.execute(actor, req)
+    assert first_exc.value.code == OUTCOME_UNKNOWN
+    inv_id = first_exc.value.details["invocation_id"]
+    assert state["ingest_calls"] == 1
+    assert state["reconcile_calls"] == 0
+
+    # Attempt 2: mode="resume" runs reconcile() without repeating POST /v1/book-package/ingest
+    resumed = gw.execute(actor, {"mode": "resume", "invocation_id": inv_id})
+    assert state["ingest_calls"] == 1
+    assert state["reconcile_calls"] == 1
+    assert resumed["state"] == "succeeded"
+    assert resumed["result"] == {"doc_id": expected_doc_id, "content_hash": expected_hash, "chunks_indexed": 4}
+
+
+def test_c1_3_reconcile_404_mismatch_and_expect_absent():
+    ns = "arcanada-books-kb"
+    sp = "books/pkg-003/document.md"
+    doc_id = compute_scrutator_doc_id(ns, sp)
+
+    # 404 when expect_absent=False -> (False, None)
+    adapter_404 = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404, json={}))))
+    op_present = {
+        "exec": {
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "reconcile": {
+                        "method": "GET",
+                        "path_template": "/v1/chunks",
+                        "query_map": {"doc_id": "$scrutator_doc_id"},
+                        "match_fields": {"doc_id": "$scrutator_doc_id"},
+                    },
+                },
+            }
+        }
+    }
+    assert adapter_404.reconcile(op_present, {"namespace": ns, "source_path": sp}, _ctx()) == (False, None)
+
+    # 404 when expect_absent=True -> (True, {"reconciled": True, "absent": True})
+    op_absent = {
+        "exec": {
+            "adapter": {
+                "kind": "http_write",
+                "config": {
+                    "base_url": "https://scrutator.internal",
+                    "method": "DELETE",
+                    "reconcile": {
+                        "method": "GET",
+                        "path_template": "/v1/chunks",
+                        "query_map": {"doc_id": "$scrutator_doc_id"},
+                        "match_fields": {"doc_id": "$scrutator_doc_id"},
+                        "expect_absent": True,
+                    },
+                },
+            }
+        }
+    }
+    found, res = adapter_404.reconcile(op_absent, {"namespace": ns, "source_path": sp}, _ctx())
+    assert found is True
+    assert res == {"reconciled": True, "absent": True}
+
+    # 500 during reconcile -> raises CustodiumError (never falsely claims absent or matched)
+    adapter_500 = HttpWriteAdapter(client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500, json={}))))
+    with pytest.raises(CustodiumError) as exc500:
+        adapter_500.reconcile(op_present, {"namespace": ns, "source_path": sp}, _ctx())
+    assert exc500.value.code == UPSTREAM_ERROR
+
+    # Invalid reconcile config rejected fail-closed
+    with pytest.raises(CustodiumError):
+        check_http_write_config(
+            {"method": "POST", "reconcile": {"method": "DELETE", "path_template": "/v1/chunks", "match_fields": {"id": "id"}}},
+            "op",
+        )
+    with pytest.raises(CustodiumError):
+        check_http_write_config(
+            {"method": "POST", "reconcile": {"method": "GET", "path_template": "/v1/../secret", "match_fields": {"id": "id"}}},
+            "op",
+        )
+    assert len(doc_id) == 16
+
+
+# ---------------------------------------------------------------------------
+# C1.4: Private-mesh allowlist in check_base_url() + docker-compose.prod.yml
+# ---------------------------------------------------------------------------
+
+
+def test_c1_4_private_mesh_allowlist_fail_closed_by_default(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(PRIVATE_MESH_ALLOWLIST_ENV, raising=False)
+    # Loopback HTTP and public HTTPS still allowed
+    assert check_base_url("http://127.0.0.1:8310", "test") == "http://127.0.0.1:8310"
+    assert check_base_url("https://scrutator.arcanada.ai", "test") == "https://scrutator.arcanada.ai"
+    # Tailscale CGNAT & Docker host-gateway HTTP REJECTED by default
+    with pytest.raises(CustodiumError):
+        check_base_url("http://100.90.7.20:8310", "test")
+    with pytest.raises(CustodiumError):
+        check_base_url("http://host.docker.internal:8310", "test")
+
+
+def test_c1_4_private_mesh_allowlist_exact_match_and_public_rejection(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        PRIVATE_MESH_ALLOWLIST_ENV,
+        "100.90.7.20:8310,host.docker.internal:8310,8.8.8.8:80,example.com:80,*:8310,100.90.7.20",
+    )
+    # Public IP, public domain, wildcard, and bare host without port are NEVER admitted
+    parsed = parse_private_mesh_allowlist(None)
+    assert parsed == frozenset({("100.90.7.20", 8310), ("host.docker.internal", 8310)})
+
+    # Exact matches pass
+    assert check_base_url("http://100.90.7.20:8310/", "test") == "http://100.90.7.20:8310"
+    assert check_base_url("http://host.docker.internal:8310", "test") == "http://host.docker.internal:8310"
+
+    # Wrong port, wrong host, missing port, public IP/domain, userinfo/query all fail closed
+    for bad in (
+        "http://100.90.7.20:8311",
+        "http://100.90.7.21:8310",
+        "http://100.90.7.20",
+        "http://8.8.8.8:80",
+        "http://example.com:80",
+        "http://user@100.90.7.20:8310",
+        "http://100.90.7.20:8310?x=1",
+    ):
+        with pytest.raises(CustodiumError):
+            check_base_url(bad, "test")
+
+
+def test_c1_4_docker_compose_prod_wires_host_gateway_and_default_empty_allowlist():
+    compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "host.docker.internal:host-gateway" in compose
+    assert 'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"' in compose
+
+
+# ---------------------------------------------------------------------------
+# C1.5: max_response_bytes, timeout_s bounds, and nginx client_max_body_size
+# ---------------------------------------------------------------------------
+
+
+def test_c1_5_timeout_and_response_size_bounds_and_nginx():
+    assert check_timeout_s({}, "op") == 10.0
+    assert check_timeout_s({"timeout_s": 30}, "op") == 30.0
+    assert check_timeout_s({"timeout_s": 120}, "op") == MAX_HTTP_TIMEOUT_S
+
+    for bad_timeout in (0, -5, 120.1, True, False, "30", float("inf"), float("nan")):
+        with pytest.raises(CustodiumError):
+            check_timeout_s({"timeout_s": bad_timeout}, "op")
+
+    # 2 MiB response cap accepted on POST-read
+    check_http_read_config(
+        {"method": "POST", "max_response_bytes": 2 * 1024 * 1024, "timeout_s": 30},
+        "op",
+        risk_class="read",
+        idempotency="read_only",
+    )
+    with pytest.raises(CustodiumError):
+        check_http_read_config(
+            {"method": "POST", "max_response_bytes": MAX_CONFIGURED_RESPONSE_BYTES + 1},
+            "op",
+            risk_class="read",
+            idempotency="read_only",
+        )
+
+    nginx_conf = (REPO_ROOT / "deploy" / "nginx" / "custodium.arcanada.ai.conf").read_text(encoding="utf-8")
+    assert "client_max_body_size 4m;" in nginx_conf
+
+
+# ---------------------------------------------------------------------------
+# C1.6: CLI --scrutator-config wiring
+# ---------------------------------------------------------------------------
+
+
+def test_c1_6_cli_scrutator_config_parser_and_gateway_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cat_path = tmp_path / "catalog.db"
+    Catalog(cat_path)
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps({"actors": {}}), encoding="utf-8")
+    secrets_map_path = tmp_path / "secrets-map.json"
+    secrets_map_path.write_text(json.dumps({"scrutator.reader": "TEST_SCRUTATOR_READER"}), encoding="utf-8")
+    monkeypatch.setenv("TEST_SCRUTATOR_READER", "secret-token")
+
+    scrutator_cfg_path = tmp_path / "scrutator.json"
+    scrutator_cfg_path.write_text(
+        json.dumps(
+            {
+                "schema": SCRUTATOR_CONFIG_SCHEMA,
+                "base_url": "https://scrutator.internal",
+                "namespace": "arcanada-books-kb",
+                "bearer_secret_ref": "scrutator.reader",
+                "timeout_s": 30,
+                "fallback_mode": "stale_unavailable",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parser = _build_parser()
+    parsed = parser.parse_args(
+        [
+            "serve",
+            "--catalog",
+            str(cat_path),
+            "--policy",
+            str(policy_path),
+            "--tokens",
+            str(tmp_path / "tokens.json"),
+            "--secrets-map",
+            str(secrets_map_path),
+            "--scrutator-config",
+            str(scrutator_cfg_path),
+        ]
+    )
+    assert parsed.scrutator_config == str(scrutator_cfg_path)
+
+    gw = _gateway(parsed)
+    assert "kb_projection" in gw.adapters
+    assert isinstance(gw.adapters["kb_projection"], KBProjectionSearchAdapter)
+    assert gw.adapters["kb_projection"].projector.namespace == "arcanada-books-kb"
+
+
+def test_c1_6_scrutator_config_rejects_inline_secrets_and_unknown_keys(tmp_path: Path):
+    cat = Catalog(tmp_path / "catalog.db")
+    policy = FilePolicy(actors={})
+    secrets = MemorySecrets({})
+
+    bad_secret_cfg = tmp_path / "bad_secret.json"
+    bad_secret_cfg.write_text(
+        json.dumps(
+            {
+                "schema": SCRUTATOR_CONFIG_SCHEMA,
+                "base_url": "https://scrutator.internal",
+                "namespace": "arcanada-books-kb",
+                "token": "raw-inline-secret",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="inline secret"):
+        load_scrutator_adapter_from_config(bad_secret_cfg, catalog=cat, policy=policy, secrets=secrets)
+
+    bad_unknown_cfg = tmp_path / "bad_unknown.json"
+    bad_unknown_cfg.write_text(
+        json.dumps(
+            {
+                "schema": SCRUTATOR_CONFIG_SCHEMA,
+                "base_url": "https://scrutator.internal",
+                "namespace": "arcanada-books-kb",
+                "bearer_secret_ref": "scrutator.reader",
+                "unexpected_key": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unsupported keys"):
+        load_scrutator_adapter_from_config(bad_unknown_cfg, catalog=cat, policy=policy, secrets=secrets)
+
+
+# ---------------------------------------------------------------------------
+# C1.7: Scrutator overlay generator + seed_admission + default-deny policy
+# ---------------------------------------------------------------------------
+
+
+def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
+    sibling = REPO_ROOT.parent / "custodium-programs"
+    if (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/1/manifest.json").is_file():
+        return sibling
+    # Self-contained fallback for CI environments where custodium-programs is not checked out beside custodium-arcana
+    fake_repo = tmp_path / "custodium-programs"
+    specs = [
+        (
+            "scrutator.ingest_book_package",
+            "write_reversible",
+            ["scrutator.book_package.ingest/1", "scrutator.chunks.list/1"],
+            {"max_calls": 12, "wall_time_ms": 180000, "memory_mib": 64, "max_output_bytes": 262144},
+        ),
+        (
+            "scrutator.hybrid_graph_retrieve",
+            "read",
+            ["scrutator.search/1", "scrutator.graph.traverse/1", "scrutator.fetch/1"],
+            {"max_calls": 8, "wall_time_ms": 45000, "memory_mib": 64, "max_output_bytes": 1048576},
+        ),
+    ]
+    for prog_id, max_risk, deps, budgets in specs:
+        pdir = fake_repo / "programs" / "scrutator" / prog_id / "revisions" / "1"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "step.js").write_text("function step(input, state) { return { result: { ok: true } }; }\n", encoding="utf-8")
+        (pdir / "input.schema.json").write_text(
+            json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": False, "properties": {}}),
+            encoding="utf-8",
+        )
+        (pdir / "output.schema.json").write_text(
+            json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": True}),
+            encoding="utf-8",
+        )
+        (pdir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": "custodium.library-package/1",
+                    "program_id": prog_id,
+                    "revision": "1",
+                    "title": f"Test {prog_id}",
+                    "purpose": f"Synthetic {prog_id} for CI",
+                    "entrypoint": "step.js",
+                    "input_schema": "input.schema.json",
+                    "output_schema": "output.schema.json",
+                    "dependencies": [{"kind": "interface", "ref": r} for r in deps],
+                    "effects": {"max_risk_class": max_risk},
+                    "budgets": budgets,
+                }
+            ),
+            encoding="utf-8",
+        )
+    return fake_repo
+
+
+def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "deploy"))
+    import generate_scrutator_overlay as gen
+    from custodium.seed_admission import apply as seed_apply
+
+    programs_repo = _ensure_programs_repo_for_test(tmp_path)
+    out1 = tmp_path / "overlay-1"
+    out2 = tmp_path / "overlay-2"
+
+    sum1 = gen.generate_scrutator_overlay(out1, programs_repo=programs_repo)
+    sum2 = gen.generate_scrutator_overlay(out2, programs_repo=programs_repo)
+
+    # 1. Deterministic SHA-256 digests across runs
+    assert sum1 == sum2
+    assert sum1["operations_count"] == 13
+    assert sum1["interfaces_count"] == 5
+    assert sum1["programs_count"] == 2
+
+    # 2. Verify all 13 direct-call operations & strict schemas + declarative reconcile on writes
+    card = json.loads((out1 / "seed" / "projects" / "scrutator.json").read_text(encoding="utf-8"))
+    assert card["schema_version"] == "custodium.project/1"
+    assert card["project_id"] == "scrutator"
+    assert card["namespace"] == "arcanada"
+    op_ids = {op["operation_id"] for op in card["operations"]}
+    assert op_ids == {
+        "scrutator.search",
+        "scrutator.fetch",
+        "scrutator.graph.traverse",
+        "scrutator.edges.list",
+        "scrutator.chunks.list",
+        "scrutator.navigate.outline",
+        "scrutator.navigate.section",
+        "scrutator.ltm.graph",
+        "scrutator.stats",
+        "scrutator.book_package.ingest",
+        "scrutator.index.batch",
+        "scrutator.edges.create",
+        "scrutator.index.delete",
+    }
+    for op in card["operations"]:
+        ex = op["exec"]
+        assert ex["direct_call"] is True
+        assert ex["input_schema"]["additionalProperties"] is False
+        cfg = ex["adapter"]["config"]
+        assert cfg["base_url"] == "http://host.docker.internal:8310"
+        assert cfg["timeout_s"] > 0
+        assert cfg["max_response_bytes"] > 0
+        if ex["risk_class"] == "write_reversible":
+            assert "reconcile" in cfg
+            assert ex["required_capabilities"] == [gen.BOOKS_INGEST_CAPABILITY]
+
+    # 3. Verify secrets-map.json has all 4 Scrutator secret refs
+    smap = json.loads((out1 / "secrets-map.json").read_text(encoding="utf-8"))
+    assert set(smap.keys()) == {
+        "scrutator.reader",
+        "scrutator.feeder",
+        "scrutator.ltm_writer",
+        "scrutator.rollback",
+    }
+
+    # 4. Fail-closed seed_admission without private-mesh allowlist, passes with allowlist
+    monkeypatch.delenv(PRIVATE_MESH_ALLOWLIST_ENV, raising=False)
+    with pytest.raises(CustodiumError):
+        seed_apply(Catalog(tmp_path / "cat-denied.db"), out1 / "seed")
+
+    monkeypatch.setenv(PRIVATE_MESH_ALLOWLIST_ENV, "host.docker.internal:8310")
+    cat = Catalog(tmp_path / "cat-ok.db")
+    applied = seed_apply(cat, out1 / "seed")
+    assert applied["status"] == "applied"
+    assert len(cat.operations(["scrutator"])) == 13
+    assert cat.program("scrutator.ingest_book_package", "1") is not None
+    assert cat.program("scrutator.hybrid_graph_retrieve", "1") is not None
+
+    # 5. Default-deny policy enforcement
+    pol = FilePolicy.load(out1 / "policy" / "prod-policy.json")
+    reader = Actor(actor_id="Arcana-SWE", namespace="arcanada")
+    kc_swe = Actor(actor_id="KC-SWE", namespace="knowledge-collective")
+    feeder = Actor(actor_id="kb-feeder", namespace="arcanada")
+    stranger = Actor(actor_id="unknown", namespace="other")
+
+    assert pol.allows(reader, "scrutator", "read") is True
+    assert pol.allows(reader, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is False
+    assert pol.allows_program(reader, "scrutator.hybrid_graph_retrieve") is True
+    assert pol.allows_program(reader, "scrutator.ingest_book_package") is False
+
+    for writer in (kc_swe, feeder):
+        assert pol.allows(writer, "scrutator", "read") is True
+        assert pol.allows(writer, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is True
+        assert pol.allows_program(writer, "scrutator.ingest_book_package") is True
+
+    assert pol.allows(stranger, "scrutator", "read") is False
+    assert pol.allows_program(stranger, "scrutator.hybrid_graph_retrieve") is False
+

@@ -353,11 +353,12 @@ def test_end_to_end_gateway_muneral_contour_isolation(tmp_path):
 
 
 def test_http_write_methods_forbid_delete_and_fixed_body_validation_guards():
-    # Kills mutation adding DELETE to HTTP_WRITE_METHODS
-    assert "DELETE" not in HTTP_WRITE_METHODS
-    assert HTTP_WRITE_METHODS == frozenset({"GET", "POST", "PATCH", "PUT"})
-    with pytest.raises(CustodiumError, match="method must be one of"):
-        check_http_write_config({"method": "DELETE"}, "test")
+    # C1.2 admits DELETE alongside GET/POST/PATCH/PUT while forbidding arbitrary HTTP methods
+    assert HTTP_WRITE_METHODS == frozenset({"GET", "POST", "PATCH", "PUT", "DELETE"})
+    for bad_method in ("TRACE", "CONNECT", "OPTIONS"):
+        assert bad_method not in HTTP_WRITE_METHODS
+        with pytest.raises(CustodiumError, match="method must be one of"):
+            check_http_write_config({"method": bad_method}, "test")
 
     # Kills disabling whole fixed_body validation (invalid type & empty key)
     with pytest.raises(CustodiumError, match="fixed_body must be an object"):

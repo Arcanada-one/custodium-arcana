@@ -19,6 +19,29 @@ from .gateway import Gateway
 from .ports import CompositeAuthPort, EnvSecrets, FilePolicy, TokenFileAuth
 
 AUTH_ARCANA_CONFIG_SCHEMA = "custodium.auth-arcana-config/1"
+SCRUTATOR_CONFIG_SCHEMA = "custodium.scrutator-config/1"
+
+_ALLOWED_SCRUTATOR_CONFIG_KEYS = frozenset(
+    {
+        "schema",
+        "base_url",
+        "namespace",
+        "bearer_secret_ref",
+        "api_key_secret_ref",
+        "feeder_secret_ref",
+        "rollback_secret_ref",
+        "write_mode",
+        "auth_header",
+        "auth_scheme",
+        "source_prefix",
+        "timeout_s",
+        "fallback_mode",
+        "fallback_max_records",
+        "default_visibility",
+        "default_owner",
+        "adapter_kind",
+    }
+)
 
 _FORBIDDEN_AUTH_SECRET_KEYS = frozenset(
     {
@@ -290,6 +313,87 @@ def load_auth_arcana_from_config(config_path: str | Path) -> tuple[Any, bool]:
     return auth, use_auth_backed_policy
 
 
+def load_scrutator_adapter_from_config(
+    config_path: str | Path,
+    *,
+    catalog: Catalog,
+    policy: Any,
+    secrets: Any,
+) -> tuple[str, Any]:
+    """Load ``ScrutatorV03Client`` + ``KBProjector`` + ``KBProjectionSearchAdapter`` from a non-secret JSON config.
+
+    Inline tokens/credentials are strictly refused; all credentials resolve via ``secrets`` secret refs.
+    """
+    from .kb_projector import (
+        DEFAULT_HTTP_TIMEOUT_S,
+        DEFAULT_SCRUTATOR_SOURCE_PREFIX,
+        MAX_FALLBACK_RECORDS,
+        KBProjectionSearchAdapter,
+        KBProjector,
+        ScrutatorV03Client,
+    )
+
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != SCRUTATOR_CONFIG_SCHEMA:
+        raise ValueError(f"Scrutator config must be an object with schema {SCRUTATOR_CONFIG_SCHEMA!r}")
+
+    bad_top = sorted(_FORBIDDEN_AUTH_SECRET_KEYS & {str(k).lower() for k in raw})
+    if bad_top:
+        raise ValueError(f"Scrutator config must not contain inline secret keys: {', '.join(bad_top)}")
+    unknown_top = sorted(set(raw) - _ALLOWED_SCRUTATOR_CONFIG_KEYS)
+    if unknown_top:
+        raise ValueError(f"Scrutator config contains unsupported keys: {', '.join(unknown_top)}")
+
+    base_url = raw.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("Scrutator config 'base_url' must be a non-empty string")
+
+    namespace = raw.get("namespace")
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise ValueError("Scrutator config 'namespace' must be a non-empty string")
+
+    timeout_s = raw.get("timeout_s", DEFAULT_HTTP_TIMEOUT_S)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("Scrutator config 'timeout_s' must be a positive finite number")
+    timeout_val = float(timeout_s)
+    if not math.isfinite(timeout_val) or not (0.0 < timeout_val <= 120.0):
+        raise ValueError("Scrutator config 'timeout_s' must be a positive finite number up to 120")
+
+    adapter_kind = raw.get("adapter_kind", "kb_projection")
+    if not isinstance(adapter_kind, str) or not adapter_kind.strip():
+        raise ValueError("Scrutator config 'adapter_kind' must be a non-empty string")
+
+    client = ScrutatorV03Client(
+        base_url.strip(),
+        secrets=secrets,
+        bearer_secret_ref=raw.get("bearer_secret_ref"),
+        api_key_secret_ref=raw.get("api_key_secret_ref"),
+        feeder_secret_ref=raw.get("feeder_secret_ref"),
+        rollback_secret_ref=raw.get("rollback_secret_ref"),
+        write_mode=raw.get("write_mode"),
+        auth_header=raw.get("auth_header", "Authorization"),
+        auth_scheme=raw.get("auth_scheme", "Bearer"),
+        source_prefix=raw.get("source_prefix", DEFAULT_SCRUTATOR_SOURCE_PREFIX),
+        timeout_s=timeout_val,
+    )
+    projector = KBProjector(
+        catalog,
+        client,
+        namespace=namespace.strip(),
+        default_visibility=raw.get("default_visibility", "workspace"),
+        default_owner=raw.get("default_owner"),
+    )
+    adapter = KBProjectionSearchAdapter(
+        catalog=catalog,
+        policy=policy,
+        index=client,
+        projector=projector,
+        fallback_mode=raw.get("fallback_mode", "stale_unavailable"),
+        fallback_max_records=raw.get("fallback_max_records", MAX_FALLBACK_RECORDS),
+    )
+    return adapter_kind.strip(), adapter
+
+
 def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gateway:
     catalog = Catalog(args.catalog)
     policy: Any = FilePolicy.load(args.policy)
@@ -315,6 +419,14 @@ def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gatew
 
         eff_cfg = json.loads(Path(args.effect_config).read_text(encoding="utf-8"))
         adapters[EFFECT_ADAPTER_KIND] = ScopedEffectAdapter(**eff_cfg)
+    if getattr(args, "scrutator_config", None):
+        scrutator_kind, scrutator_adapter = load_scrutator_adapter_from_config(
+            args.scrutator_config,
+            catalog=catalog,
+            policy=policy,
+            secrets=secrets,
+        )
+        adapters[scrutator_kind] = scrutator_adapter
     role_switch_pep = None
     if getattr(args, "multi_role_config", None):
         from .role_switch_wiring import load_multi_role_pep_from_file
@@ -410,6 +522,7 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
     srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")
     srv.add_argument("--effect-config", help="optional JSON config binding scoped_effect adapter")
+    srv.add_argument("--scrutator-config", help="optional JSON config binding ScrutatorV03Client and KBProjectionSearchAdapter")
     srv.add_argument("--multi-role-config", help="optional JSON config enabling CUST-ROLES-01 Option D Phase 1 central PEP")
     srv.add_argument("--fixtures", action="store_true", help="bind the synthetic fixture adapter")
     srv.add_argument("--host", default="127.0.0.1")
