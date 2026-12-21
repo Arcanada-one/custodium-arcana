@@ -15,6 +15,7 @@ and dual co-ACK (`Custodium-Brain` + `DEVIL-Arcana`) before promotion to `deploy
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -593,7 +594,8 @@ def build_scrutator_operations(
             },
             search_input,
             search_output,
-            implements="scrutator.search/1",
+            implements="scrutator.search/2",
+            version="2",
         ),
         # 2. scrutator.fetch (POST-read)
         _op(
@@ -874,8 +876,9 @@ def build_scrutator_operations(
             },
             book_ingest_input,
             book_ingest_output,
-            implements="scrutator.book_package.ingest/1",
+            implements="scrutator.book_package.ingest/2",
             required_capabilities=[BOOKS_INGEST_CAPABILITY],
+            version="2",
         ),
         # 11. scrutator.index.batch (POST http_write + reconcile)
         _op(
@@ -1031,23 +1034,102 @@ def build_scrutator_operations(
     return ops
 
 
+def _v1_search_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact v1 scrutator.search/1 input_schema (immutable at catalog_revision=123)."""
+    s = copy.deepcopy(v2_schema)
+    for k in ("include_damaged", "exclude_restricted_verbatim"):
+        s["properties"].pop(k, None)
+    return s
+
+
+def _v1_book_ingest_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact v1 scrutator.book_package.ingest/1 input_schema (immutable at catalog_revision=123)."""
+    s = copy.deepcopy(v2_schema)
+    s["properties"].pop("objects_only", None)
+    manifest_props = s["properties"]["manifest"]["properties"]
+    for k in (
+        "repository",
+        "source_commit",
+        "relative_path",
+        "revision_id",
+        "byte_digest",
+        "semantic_content_digest",
+        "generation_id",
+        "kc2_admission",
+        "semantics_status",
+        "extraction_status",
+        "quality_status",
+        "damage_place_count",
+        "package_status",
+        "rights_license_class",
+        "publishable_layers",
+        "integrity_status",
+        "objects_only",
+    ):
+        manifest_props.pop(k, None)
+    for coll in ("objects", "relations"):
+        item_props = s["properties"][coll]["items"]["properties"]
+        for k in ("origin", "presented_as_author", "status", "qualifiers", "conditions", "facets"):
+            item_props.pop(k, None)
+    return s
+
+
 def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Build the 5 interface seed documents required by the Scrutator QuickJS programs."""
+    """Build the Scrutator interface seed documents (immutable /1 preserved + new /2 for KC2 s4)."""
     interfaces: dict[str, dict[str, Any]] = {}
     for op in operations:
         iid = op["exec"].get("implements")
         if not iid:
             continue
         op_id = op["operation_id"]
-        interfaces[f"{op_id}.json"] = {
-            "interface_id": iid,
-            "title": op["doc"]["title"],
-            "purpose": op["doc"]["purpose"],
-            "risk_class": op["exec"]["risk_class"],
-            "idempotency": op["exec"]["idempotency"],
-            "input_schema": op["exec"]["input_schema"],
-            "output_schema": op["exec"]["output_schema"],
-        }
+        if iid == "scrutator.search/2":
+            interfaces[f"{op_id}.json"] = {
+                "interface_id": "scrutator.search/1",
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": _v1_search_input_schema(op["exec"]["input_schema"]),
+                "output_schema": op["exec"]["output_schema"],
+            }
+            interfaces[f"{op_id}.v2.json"] = {
+                "interface_id": iid,
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": op["exec"]["input_schema"],
+                "output_schema": op["exec"]["output_schema"],
+            }
+        elif iid == "scrutator.book_package.ingest/2":
+            interfaces[f"{op_id}.json"] = {
+                "interface_id": "scrutator.book_package.ingest/1",
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": _v1_book_ingest_input_schema(op["exec"]["input_schema"]),
+                "output_schema": op["exec"]["output_schema"],
+            }
+            interfaces[f"{op_id}.v2.json"] = {
+                "interface_id": iid,
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": op["exec"]["input_schema"],
+                "output_schema": op["exec"]["output_schema"],
+            }
+        else:
+            interfaces[f"{op_id}.json"] = {
+                "interface_id": iid,
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": op["exec"]["input_schema"],
+                "output_schema": op["exec"]["output_schema"],
+            }
     return interfaces
 
 

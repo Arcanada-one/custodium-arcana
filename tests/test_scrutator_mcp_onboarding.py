@@ -924,7 +924,7 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     # 1. Deterministic SHA-256 digests across runs
     assert sum1 == sum2
     assert sum1["operations_count"] == 13
-    assert sum1["interfaces_count"] == 5
+    assert sum1["interfaces_count"] == 7
     assert sum1["programs_count"] == 2
 
     # 2. Verify all 13 direct-call operations & strict schemas + declarative reconcile on writes
