@@ -256,8 +256,8 @@ def test_staged_preview_seed_and_policy_end_to_end() -> None:
         ("arcanada", "kb-bench-local"),
         ("arcanada", "kb-feeder"),
         ("arcanada", "probe-devil-checkb"),
-        ("fable-relic", "any-agent"),
-        ("aether", "any-agent"),
+        ("isolated-contour-a", "any-agent"),
+        ("isolated-contour-b", "any-agent"),
     ]:
         ex_actor = Actor(actor_id=aid, namespace=ns)
         assert not policy.allows(ex_actor, "pages-arcana", "read", ["pages:read"])
