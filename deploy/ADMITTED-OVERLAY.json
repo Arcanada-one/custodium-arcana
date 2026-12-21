@@ -3,13 +3,13 @@
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
-  "announced_in": "Founder-Direct-Order-Law-2:2026-12-21T17:49Z;DEVIL-17115,Custodium-17100",
+  "announced_in": "PENDING-dual-co-ACK:pages-arcana-stage-p2-r3:DEVIL-17205,Custodium-17187",
   "files": {
     "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
-    "policy/POLICY-ADMISSION.json": "5e2409ae08189da88af0174ccfa858e017a8b81f574fadf3bb14b23c2be1184e",
-    "policy/prod-policy.json": "f8825e7ab2b75d1d1d439980ea1d93c7d5afda7fef9c870089d2f87fc18ccd3c",
-    "secrets-map.json": "bc1651414492ce45e282c44005898855ef7c4e613a4879a79f1ee344ac032b28",
-    "seed/SEED-MANIFEST.json": "60d38f68a85a64488c6f32fbd8af6c0d73ef00a8d2596cb38496eebee2dae666"
+    "policy/POLICY-ADMISSION.json": "e6fba32f43ba9612798deb1f92a32351810bd92675f1a2f04e82f3e88deded39",
+    "policy/prod-policy.json": "ec0a80c95a88b4b5508fad90c8a7d1c6d4b265f9b7c863de18c20c132aeb6423",
+    "secrets-map.json": "90c618c831d53bee93dd0a01fa4c0b64751b5c046ef1999bf6d80cdab457870c",
+    "seed/SEED-MANIFEST.json": "2adff4ec32f7a19b199abc29acb0a28467d65c1f40101c31302b223e5f633875"
   },
   "schema": "custodium.admitted-overlay/1"
 }
