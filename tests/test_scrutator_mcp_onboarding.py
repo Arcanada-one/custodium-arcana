@@ -716,10 +716,9 @@ def test_c1_4_private_mesh_allowlist_exact_match_and_public_rejection(monkeypatc
 def test_c1_4_docker_compose_prod_wires_host_gateway_and_scrutator_runtime_env():
     compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert "host.docker.internal:host-gateway" in compose
-    assert (
-        'CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST: "${CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:-}"'
-        in compose
-    )
+    # Must stay unset in environment: (fail-closed empty default, and avoids overriding env_file).
+    assert "CUSTODIUM_PRIVATE_MESH_HTTP_ALLOWLIST:" not in compose
+    assert "host.docker.internal:8310" not in compose
     assert "path: /etc/custodium-prod/runtime-mesh.env" in compose
     assert "required: false" in compose
     assert "CUSTODIUM_OAUTH_CLIENT_CREDENTIALS_JSON:" in compose
