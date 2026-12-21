@@ -1362,3 +1362,92 @@ def test_devil_17040_p4_oauth2_bounds_body_size_and_verifies_token_type(monkeypa
         assert secrets_good.resolve("scrutator.reader") == good_payload["access_token"]
 
 
+def test_devil_hc367_overlay_auth_separation_ci_gate(tmp_path: Path):
+    import subprocess
+    import sys
+
+    script = REPO_ROOT / "scripts" / "check_overlay_auth_separation.py"
+    assert script.is_file(), f"missing CI gate script: {script}"
+
+    workflow = (REPO_ROOT / ".github" / "workflows" / "production.yml").read_text(encoding="utf-8")
+    assert "scripts/check_overlay_auth_separation.py" in workflow
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _commit(files: dict[str, str], msg: str) -> None:
+        for rel, content in files.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            _git("add", rel)
+        _git("-c", "commit.gpgsign=false", "commit", "-m", msg)
+
+    def _run_gate(*extra_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "--root", str(repo), *extra_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    _git("init")
+    _git("config", "user.name", "Test")
+    _git("config", "user.email", "test@example.test")
+    _commit({"README.md": "init\n"}, "init")
+
+    # 1. Auth-only commit (custodium/ports.py) -> PASS
+    _commit({"custodium/ports.py": "# auth change 1\n"}, "auth-only ports")
+    res_ports = _run_gate("--commit", "HEAD")
+    assert res_ports.returncode == 0, res_ports.stderr
+
+    # 2. Auth-only commit (custodium/adapters.py) -> PASS
+    _commit({"custodium/adapters.py": "# adapter change 1\n"}, "auth-only adapters")
+    res_adapters = _run_gate("--commit", "HEAD")
+    assert res_adapters.returncode == 0, res_adapters.stderr
+
+    # 3. Overlay-only commit (deploy/ADMITTED-OVERLAY.json) -> PASS
+    _commit({"deploy/ADMITTED-OVERLAY.json": '{"version": 1}\n'}, "overlay-only")
+    res_overlay = _run_gate("--commit", "HEAD")
+    assert res_overlay.returncode == 0, res_overlay.stderr
+
+    # 4. Combined commit (custodium/ports.py + deploy/ADMITTED-OVERLAY.json) -> FAIL
+    _commit(
+        {
+            "custodium/ports.py": "# auth change 2\n",
+            "deploy/ADMITTED-OVERLAY.json": '{"version": 2}\n',
+        },
+        "combined ports and overlay",
+    )
+    res_combined_ports = _run_gate("--commit", "HEAD")
+    assert res_combined_ports.returncode != 0
+    assert "custodium/ports.py" in res_combined_ports.stderr
+    assert "deploy/ADMITTED-OVERLAY.json" in res_combined_ports.stderr
+
+    # 5. Combined commit (custodium/adapters.py + deploy/ADMITTED-OVERLAY.json) -> FAIL
+    _commit(
+        {
+            "custodium/adapters.py": "# adapter change 2\n",
+            "deploy/ADMITTED-OVERLAY.json": '{"version": 3}\n',
+        },
+        "combined adapters and overlay",
+    )
+    res_combined_adapters = _run_gate("--commit", "HEAD")
+    assert res_combined_adapters.returncode != 0
+    assert "custodium/adapters.py" in res_combined_adapters.stderr
+    assert "deploy/ADMITTED-OVERLAY.json" in res_combined_adapters.stderr
+
+    # 6. Fail-closed on invalid commit ref
+    res_bad_ref = _run_gate("--commit", "nonexistent-ref-0000")
+    assert res_bad_ref.returncode != 0
+
+
+

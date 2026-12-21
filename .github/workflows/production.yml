@@ -47,6 +47,12 @@ jobs:
           set -euo pipefail
           python3 -I -B custodium/overlay_admission.py --check-manifest deploy/ADMITTED-OVERLAY.json
 
+      # DEVIL H-c367 (Custodium-Brain #17046): fail closed if a single commit modifies
+      # both auth/port code (custodium/ports.py or custodium/adapters.py) and the
+      # admitted overlay manifest (deploy/ADMITTED-OVERLAY.json).
+      - name: Overlay/auth separation guard (DEVIL H-c367)
+        run: python3 -I -B scripts/check_overlay_auth_separation.py --commit HEAD
+
       - name: Sync broker checkout to this main commit
         run: sudo -n /usr/local/sbin/arcanada-compose-broker custodium-arcana sync "$GITHUB_SHA"
 
