@@ -283,7 +283,7 @@ def test_end_to_end_gateway_muneral_contour_isolation(tmp_path):
         "muneral.partner-alpha.arcana-swe": "mun_sk_pa_swe",
     })
     fa = FakeAdapter()
-    gw = Gateway(cat, FilePolicy(pol_doc["actors"], enforce_capabilities=True), secrets, {"http_read": fa, "http_write": fa})
+    gw = Gateway(cat, FilePolicy(pol_doc["actors"], enforce_capabilities=True), secrets, {"http": fa, "http_write": fa})
 
     partner = Actor("Partner-Brain", "partner-alpha")
     swe = Actor("Arcana-SWE", "arcanada")
@@ -620,3 +620,24 @@ def test_muneral_v046_exact_head_contract_fixes(tmp_path) -> None:
     assert cat.operation("arcanada-muneral", "muneral.task.dependency.add")["version"] == "2"
     assert cat.operation("arcanada-muneral", "muneral.task.comments.list")["version"] == "2"
     assert cat.operation("arcanada-muneral", "muneral.task.update_status")["version"] == "2"
+
+
+def test_muneral_read_ops_use_supported_http_adapter_kind_and_url_template(tmp_path: Path) -> None:
+    """Regression for P0 MUN-MCP-02: HttpAdapter supports only 'http', never 'http_read'."""
+    primary = _write_primary(tmp_path / "primary.json")
+    out = tmp_path / "muneral-out"
+    generate_muneral_bundle(primary, out)
+    seed_doc = json.loads((out / "seed" / "projects" / "arcanada-muneral.json").read_text(encoding="utf-8"))
+    ops = seed_doc["operations"]
+    assert len(ops) == 21
+    for op in ops:
+        kind = op["exec"]["adapter"]["kind"]
+        assert kind != "http_read", f"{op['operation_id']} uses unsupported adapter kind 'http_read'"
+        assert kind in {"http", "http_write"}
+    by_id = {op["operation_id"]: op for op in ops}
+    assert "https://app.muneral.com/projects/{projectId}/tasks/{id}" in by_id["muneral.task.create"]["doc"]["description"]
+    assert "https://app.muneral.com/projects/{projectId}/tasks/{id}" in by_id["muneral.task.get"]["doc"]["description"]
+    cat = Catalog(tmp_path / "cat.db")
+    cat.register_project(seed_doc)
+    op_rec = cat.operation("arcanada-muneral", "muneral.task.get")
+    assert op_rec is not None and op_rec["exec"]["adapter"]["kind"] == "http"

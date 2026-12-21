@@ -711,3 +711,149 @@ def test_extra_seed_f1_secret_ref_isolation_m6_roster_collision_and_m7_summary(t
     p_exfil_list.write_text(json.dumps(exfil_list), encoding="utf-8")
     with pytest.raises(ValueError, match="forbidden mailbox/roster secret_ref"):
         gen._load_extra_seed(p_exfil_list)
+
+
+def test_extra_secrets_map_merges_muneral_fragment_and_hashes_into_admitted_overlay(tmp_path: Path) -> None:
+    gen = _load_generator()
+    mun_smap_file = tmp_path / "muneral-secrets-map.json"
+    mun_smap_data = {
+        "aaa.muneral.first": "MUN_KEY_FIRST",
+        "muneral.arcana-swe": "MUN_KEY_ARCANA_SWE",
+        "muneral.kristy-cloud": "MUN_KEY_KRISTY_CLOUD",
+    }
+    mun_smap_file.write_text(json.dumps(mun_smap_data, indent=2) + "\n", encoding="utf-8")
+
+    out = tmp_path / "overlay"
+    summary = gen.generate_overlay(
+        EXAMPLES / "mailbox-roster.example.json",
+        out,
+        allow_example_oauth_pairs=True,
+        extra_secrets_map_paths=[mun_smap_file],
+    )
+    assert summary["extra_secrets_count"] == 3
+    smap = json.loads((out / "secrets-map.json").read_text(encoding="utf-8"))
+    for k, v in mun_smap_data.items():
+        assert smap[k] == v
+    assert list(smap.keys()) == sorted(
+        smap.keys(), key=lambda k: (0 if k == "mailbox.example-pax" else 1, k)
+    )
+    admitted = json.loads((out / "ADMITTED-OVERLAY.json").read_text(encoding="utf-8"))
+    assert admitted["files"]["secrets-map.json"] == summary["secrets_map_sha256"]
+
+    # Also verify CLI --extra-secrets-map flag path
+    out_cli = tmp_path / "overlay-cli"
+    rc = gen.main([
+        "--roster", str(EXAMPLES / "mailbox-roster.example.json"),
+        "--out-dir", str(out_cli),
+        "--allow-example-oauth-pairs",
+        "--extra-secrets-map", str(mun_smap_file),
+    ])
+    assert rc == 0
+    smap_cli = json.loads((out_cli / "secrets-map.json").read_text(encoding="utf-8"))
+    assert smap_cli["muneral.arcana-swe"] == "MUN_KEY_ARCANA_SWE"
+
+
+def test_extra_secrets_map_rejects_mailbox_prefix_collision_symlink_and_bad_env(tmp_path: Path) -> None:
+    gen = _load_generator()
+
+    # 1. Missing file
+    with pytest.raises(FileNotFoundError):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o1",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[tmp_path / "missing.json"],
+        )
+
+    # 1b. Directory rejected via is_file() guard as FileNotFoundError (not IsADirectoryError)
+    a_dir = tmp_path / "not_a_file"
+    a_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o1b",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[a_dir],
+        )
+
+    # 2. Symlink rejected
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"muneral.test": "MUNERAL_TEST_KEY"}), encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o2",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[link],
+        )
+
+    # 3. Invalid JSON
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="valid UTF-8 JSON"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o3",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[bad_json],
+        )
+
+    # 4. Empty object rejected
+    empty_obj = tmp_path / "empty.json"
+    empty_obj.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty JSON object"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o4",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[empty_obj],
+        )
+
+    # 5. mailbox.* prefix rejected (case-insensitive)
+    mbx_hijack = tmp_path / "mbx.json"
+    mbx_hijack.write_text(json.dumps({"Mailbox.Evil": "MUNERAL_EVIL"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="forbidden mailbox"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o5",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[mbx_hijack],
+        )
+
+    # 6. Duplicate key across two extra secrets maps rejected
+    f1 = tmp_path / "f1.json"
+    f2 = tmp_path / "f2.json"
+    f1.write_text(json.dumps({"muneral.dup": "MUNERAL_ONE"}), encoding="utf-8")
+    f2.write_text(json.dumps({"muneral.dup": "MUNERAL_TWO"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with existing secret_ref"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o6",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[f1, f2],
+        )
+
+    # 7. Invalid env var format & forbidden env var / prefix
+    for idx, bad_env in enumerate(["lowercase_var", "PATH", "LD_PRELOAD", "PYTHONPATH"]):
+        fp = tmp_path / f"env_{idx}.json"
+        fp.write_text(json.dumps({"muneral.k": bad_env}), encoding="utf-8")
+        with pytest.raises(ValueError, match="(invalid env var|forbidden env var)"):
+            gen.generate_overlay(
+                EXAMPLES / "mailbox-roster.example.json",
+                tmp_path / f"o7_{idx}",
+                allow_example_oauth_pairs=True,
+                extra_secrets_map_paths=[fp],
+            )
+
+    # 8. Blank secret_ref rejected
+    blank_ref = tmp_path / "blank.json"
+    blank_ref.write_text(json.dumps({"   ": "MUNERAL_X"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid secret_ref"):
+        gen.generate_overlay(
+            EXAMPLES / "mailbox-roster.example.json",
+            tmp_path / "o8",
+            allow_example_oauth_pairs=True,
+            extra_secrets_map_paths=[blank_ref],
+        )

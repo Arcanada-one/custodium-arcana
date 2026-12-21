@@ -1554,6 +1554,49 @@ def _load_extra_seed(
     return pid, raw_bytes, doc
 
 
+def _load_extra_secrets_map(
+    path: Path,
+    *,
+    existing_keys: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Load and validate an extra secrets-map JSON fragment fail-closed (forbids mailbox.* and collisions)."""
+    if path.is_symlink():
+        raise ValueError(f"extra secrets-map {path} must not be a symlink")
+    if not path.is_file():
+        raise FileNotFoundError(f"extra secrets-map file not found: {path}")
+    raw_bytes = path.read_bytes()
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"extra secrets-map {path} is not valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(doc, dict) or not doc:
+        raise ValueError(f"extra secrets-map {path} must be a non-empty JSON object")
+    validated: dict[str, str] = {}
+    for ref, env_var in doc.items():
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError(f"extra secrets-map {path} contains invalid secret_ref {ref!r}")
+        if ref.casefold().startswith("mailbox."):
+            raise ValueError(
+                f"extra secrets-map {path} references forbidden mailbox.* secret_ref {ref!r}"
+            )
+        if ref in existing_keys:
+            raise ValueError(
+                f"extra secrets-map {path} collides with existing secret_ref {ref!r}"
+            )
+        if not isinstance(env_var, str) or not _ENV_KEY_RE.fullmatch(env_var):
+            raise ValueError(
+                f"extra secrets-map {path} maps {ref!r} to invalid env var {env_var!r}"
+            )
+        if env_var in _FORBIDDEN_ENV_KEYS or any(
+            env_var.startswith(prefix) for prefix in _FORBIDDEN_ENV_PREFIXES
+        ):
+            raise ValueError(
+                f"extra secrets-map {path} maps {ref!r} to forbidden env var {env_var!r}"
+            )
+        validated[ref] = env_var
+    return dict(sorted(validated.items()))
+
+
 def generate_overlay(
     roster_path: Path,
     out_dir: Path,
@@ -1568,6 +1611,7 @@ def generate_overlay(
     extra_roster_paths: list[Path] | None = None,
     extra_seed_paths: list[Path] | None = None,
     extra_seed_admitted_by: str | None = None,
+    extra_secrets_map_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Generate deterministic overlay artifacts into *out_dir* and return digest summary."""
     roster = _validate_roster(json.loads(roster_path.read_text(encoding="utf-8")))
@@ -1672,6 +1716,12 @@ def generate_overlay(
         for er in extra_rosters:
             for r in sorted(er["roles"], key=lambda x: x["secret_ref"]):
                 secrets_map[r["secret_ref"]] = r["env_var"]
+    extra_secrets_count = 0
+    for esm_path in extra_secrets_map_paths or []:
+        fragment = _load_extra_secrets_map(esm_path, existing_keys=set(secrets_map.keys()))
+        secrets_map.update(fragment)
+        extra_secrets_count += len(fragment)
+    if extra_rosters or extra_secrets_count:
         secrets_map = dict(
             sorted(
                 secrets_map.items(),
@@ -1857,6 +1907,7 @@ def generate_overlay(
         "admitted_overlay_sha256": admitted_sha,
         **({"extra_projects": extra_project_shas, "total_actors_count": len(actors_map)} if extra_rosters else {}),
         **({"extra_seeds": extra_seed_shas} if extra_seed_shas else {}),
+        **({"extra_secrets_count": extra_secrets_count} if extra_secrets_count else {}),
     }
 
 
@@ -1914,6 +1965,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional admitted_by provenance string for --extra-seed entries (defaults to --seed-admitted-by)",
     )
+    ap.add_argument(
+        "--extra-secrets-map",
+        action="append",
+        type=Path,
+        default=None,
+        help="Optional repeatable path to an additional secrets-map JSON fragment (fail-closed; forbids mailbox.* and key collisions)",
+    )
     args = ap.parse_args(argv)
     if args.oauth_pairs is None and not args.allow_example_oauth_pairs:
         ap.error(
@@ -1933,6 +1991,7 @@ def main(argv: list[str] | None = None) -> int:
         extra_roster_paths=args.extra_roster,
         extra_seed_paths=args.extra_seed,
         extra_seed_admitted_by=args.extra_seed_admitted_by,
+        extra_secrets_map_paths=args.extra_secrets_map,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

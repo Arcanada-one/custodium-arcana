@@ -1008,10 +1008,14 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     assert pol.allows_program(reader, "scrutator.hybrid_graph_retrieve") is True
     assert pol.allows_program(reader, "scrutator.ingest_book_package") is False
 
-    for writer in (kc_swe, feeder):
-        assert pol.allows(writer, "scrutator", "read") is True
-        assert pol.allows(writer, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is True
-        assert pol.allows_program(writer, "scrutator.ingest_book_package") is True
+    # Retired KC-SWE must have zero Scrutator grants (DEVIL #16980); kb-feeder is sole writer
+    assert pol.allows(kc_swe, "scrutator", "read") is False
+    assert pol.allows(kc_swe, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is False
+    assert pol.allows_program(kc_swe, "scrutator.ingest_book_package") is False
+
+    assert pol.allows(feeder, "scrutator", "read") is True
+    assert pol.allows(feeder, "scrutator", "write_reversible", [gen.BOOKS_INGEST_CAPABILITY]) is True
+    assert pol.allows_program(feeder, "scrutator.ingest_book_package") is True
 
     assert pol.allows(stranger, "scrutator", "read") is False
     assert pol.allows_program(stranger, "scrutator.hybrid_graph_retrieve") is False
