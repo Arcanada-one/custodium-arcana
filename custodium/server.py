@@ -14,7 +14,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StrictInt
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -90,7 +90,7 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
     async def execute(
         mode: Annotated[Literal["run", "reuse", "status", "resume", "cancel"], Field(description="run or reuse a program; status, resume or cancel an invocation.")] = "run",
         program_id: Annotated[str | None, Field(max_length=128)] = None,
-        revision: Annotated[str | None, Field(max_length=64)] = None,
+        revision: Annotated[str | StrictInt | None, Field(description="Program revision string (e.g. '2'); integers are coerced to string.")] = None,
         arguments: Annotated[dict[str, Any] | None, Field(description="Typed program arguments, validated against its input schema.")] = None,
         expected_contract_digest: Annotated[str | None, Field(description="The contract digest you hold; a changed contract returns STALE_CONTRACT.", max_length=80)] = None,
         idempotency_key: Annotated[str | None, Field(min_length=1, max_length=256)] = None,
@@ -108,13 +108,18 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
         chat_session_ref: Annotated[str | None, Field(max_length=128)] = None,
     ) -> dict:
         a = who()
-        req = {"mode": mode, "program_id": program_id, "revision": revision, "arguments": arguments,
+        norm_revision: str | None = None
+        if revision is not None:
+            norm_revision = str(revision)
+            if len(norm_revision) > 64:
+                raise ToolError(json.dumps({"profile": PROFILE, "error": {"code": "INVALID_REQUEST", "message": "revision exceeds 64 characters"}}))
+        req = {"mode": mode, "program_id": program_id, "revision": norm_revision, "arguments": arguments,
                "expected_contract_digest": expected_contract_digest, "idempotency_key": idempotency_key,
                "invocation_id": invocation_id, "capability_request": capability_request,
                "acting_role": acting_role, "role_key": role_key, "chat_session_ref": chat_session_ref}
         return await call(gateway.execute, a, {k: v for k, v in req.items() if v is not None})
 
-    mcp.add_tool(search, name=TOOL_NAMES[0], description="Find authorized programs and operations for a need.",
+    mcp.add_tool(search, name=TOOL_NAMES[0], description="TOOL CATALOG DISCOVERY ONLY: find registered Custodium programs and operations you are allowed to call. Does NOT search user data, books, or knowledge bases — to search a knowledge base or run any action, call custodium.execute.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
     mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
