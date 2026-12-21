@@ -3,11 +3,11 @@
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
-  "announced_in": "PENDING-co-ACK:DEVIL-17080,Custodium-17083,KC2-v2-iface-v2",
+  "announced_in": "Founder-Direct-Order-Law-2:2026-12-21T17:49Z;DEVIL-17115,Custodium-17100",
   "files": {
     "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
-    "policy/POLICY-ADMISSION.json": "91784113725d7ff2954ca8f394cf10b1791561c57afc92271ba56181cead415b",
-    "policy/prod-policy.json": "99862ea7df18bb4f801f52def230aa29674cd3957d5892271556e29b742eea4c",
+    "policy/POLICY-ADMISSION.json": "5e2409ae08189da88af0174ccfa858e017a8b81f574fadf3bb14b23c2be1184e",
+    "policy/prod-policy.json": "f8825e7ab2b75d1d1d439980ea1d93c7d5afda7fef9c870089d2f87fc18ccd3c",
     "secrets-map.json": "bc1651414492ce45e282c44005898855ef7c4e613a4879a79f1ee344ac032b28",
     "seed/SEED-MANIFEST.json": "60d38f68a85a64488c6f32fbd8af6c0d73ef00a8d2596cb38496eebee2dae666"
   },
