@@ -571,8 +571,11 @@ def _stream_bounded_json(
             raise OutcomeUnknown(f"upstream request failed after dispatch: {type(exc).__name__}") from None
         raise CustodiumError(UPSTREAM_ERROR, f"upstream request failed: {type(exc).__name__}") from None
 
+    raw_bytes = bytes(buf)
+    if not raw_bytes.strip() and (status == 204 or (uncertain_on_post_failure and status in (200, 201, 202))):
+        return {"ok": True, "http_status": status}
     try:
-        return json.loads(bytes(buf).decode("utf-8"))
+        return json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         if uncertain_on_post_failure:
             raise OutcomeUnknown("upstream returned non-JSON after write dispatch") from None
