@@ -58,6 +58,7 @@ DEFAULT_FEEDER_PRINCIPALS: tuple[str, ...] = (
 PROGRAM_SPECS: tuple[tuple[str, str, str], ...] = (
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2", "scrutator.ingest_book_package"),
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/3", "scrutator.ingest_book_package.r3"),
+    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/4", "scrutator.ingest_book_package.r4"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2", "scrutator.hybrid_graph_retrieve"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3", "scrutator.hybrid_graph_retrieve.r3"),
 )
@@ -378,7 +379,8 @@ def build_scrutator_operations(
             "source_path": {"type": "string", "minLength": 1, "maxLength": 512},
             "package_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "include_content": {"type": "boolean"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            "include_metadata": {"type": "boolean"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
             "offset": {"type": "integer", "minimum": 0},
         },
         required=["namespace"],
@@ -704,6 +706,7 @@ def build_scrutator_operations(
                     "source_path": "source_path",
                     "package_id": "package_id",
                     "include_content": "include_content",
+                    "include_metadata": "include_metadata",
                     "limit": "limit",
                     "offset": "offset",
                 },
@@ -713,8 +716,8 @@ def build_scrutator_operations(
             },
             chunks_list_input,
             chunks_list_output,
-            implements="scrutator.chunks.list/2",
-            version="2",
+            implements="scrutator.chunks.list/3",
+            version="3",
         ),
         # 6. scrutator.navigate.outline (GET)
         _op(
@@ -1080,9 +1083,17 @@ def _v1_book_ingest_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
     return s
 
 
-def _v1_chunks_list_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
+def _v2_chunks_list_input_schema(v3_schema: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact v2 scrutator.chunks.list/2 input_schema (immutable at catalog_revision=146)."""
+    s = copy.deepcopy(v3_schema)
+    s["properties"].pop("include_metadata", None)
+    s["properties"]["limit"] = {"type": "integer", "minimum": 1, "maximum": 500}
+    return s
+
+
+def _v1_chunks_list_input_schema(v3_schema: dict[str, Any]) -> dict[str, Any]:
     """Return the exact v1 scrutator.chunks.list/1 input_schema (immutable at catalog_revision=123)."""
-    s = copy.deepcopy(v2_schema)
+    s = _v2_chunks_list_input_schema(v3_schema)
     s["properties"].pop("include_content", None)
     return s
 
@@ -1133,7 +1144,7 @@ def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, di
                 "input_schema": op["exec"]["input_schema"],
                 "output_schema": op["exec"]["output_schema"],
             }
-        elif iid == "scrutator.chunks.list/2":
+        elif iid == "scrutator.chunks.list/3":
             interfaces[f"{op_id}.json"] = {
                 "interface_id": "scrutator.chunks.list/1",
                 "title": op["doc"]["title"],
@@ -1144,6 +1155,15 @@ def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, di
                 "output_schema": op["exec"]["output_schema"],
             }
             interfaces[f"{op_id}.v2.json"] = {
+                "interface_id": "scrutator.chunks.list/2",
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": _v2_chunks_list_input_schema(op["exec"]["input_schema"]),
+                "output_schema": op["exec"]["output_schema"],
+            }
+            interfaces[f"{op_id}.v3.json"] = {
                 "interface_id": iid,
                 "title": op["doc"]["title"],
                 "purpose": op["doc"]["purpose"],
