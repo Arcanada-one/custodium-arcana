@@ -3,13 +3,13 @@
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
-  "announced_in": "PENDING-dual-co-ACK:fable-relic-brain-70ee0c1c:Custodium-Brain,DEVIL-Arcana",
+  "announced_in": "PENDING-dual-co-ACK:consolidated-chunks3-pages-conductor-20261222:Custodium-Brain,DEVIL-Arcana",
   "files": {
     "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
-    "policy/POLICY-ADMISSION.json": "7ea44ad4b4514e8fe1bb1c70525b054f9a294670416b7ea58597e6031e57c645",
-    "policy/prod-policy.json": "2f436c8723608a48daba494fbafa36badef7a931621e490263a57c87371acb85",
-    "secrets-map.json": "b6922571f89ec4cbef1e097699472a066e9a16fcebc8d686a5d8334003ddb3f9",
-    "seed/SEED-MANIFEST.json": "4cde404c3c56e99330e56bb60d6cbf7fa8b214a112d7cd466ca3f7f5824c1846"
+    "policy/POLICY-ADMISSION.json": "43ee23c660f443a47bab0d42aad997ca7deb64751206cb4a9e3c21e9ca63b1ca",
+    "policy/prod-policy.json": "cba1f51db2190480d378a6bcc237d97fcb7371aea5eb2c0c0717740afba9ab89",
+    "secrets-map.json": "7af5a1a9f46332454a148f00c44544428eff2dac6036fc012d710f45eb656443",
+    "seed/SEED-MANIFEST.json": "382e5e77f0b807370361d153d3cc52e75b6bd2a4feb004b0d2f5fb215e4e9399"
   },
   "schema": "custodium.admitted-overlay/1"
 }
