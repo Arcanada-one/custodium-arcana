@@ -828,12 +828,18 @@ class AuthArcanaAuthPort:
             audience=cfg.audience,
             expires_at=expires_at,
         )
+        # OAuth 2.1 transport scopes (e.g. custodium:mcp, offline_access) govern MCP
+        # resource access and are already verified against cfg.required_scope above.
+        # Record them under oauth_transport_scopes rather than _auth_scopes so
+        # FilePolicy.allows() enforces fine-grained required_capabilities (e.g.
+        # pages:read, pages:write) from prod-policy.json consistently for both OAuth
+        # JWT and TokenFileAuth callers.
         return _attach_auth_attributes(
             actor,
             binding_epoch=1,
             token_fp=tdig,
             binding_digest=binding_digest,
-            scopes=scopes,
+            binding_attrs=(("oauth_transport_scopes", scopes),),
         )
 
     def authenticate(self, bearer: str) -> Actor | None:

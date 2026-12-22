@@ -462,3 +462,50 @@ def test_nginx_conf_exposes_only_exact_readonly_prm_locations():
     assert "location = /.well-known/oauth-protected-resource/mcp {" in conf
     assert conf.count("limit_except GET { deny all; }") >= 3
     assert "location / {\n        return 404;\n    }" in conf
+
+
+def test_oauth_jwt_transport_scopes_do_not_override_policy_capabilities(rsa_keys):
+    """Regression (#17258): OAuth 2.1 transport scopes (custodium:mcp, offline_access)
+    must not block FilePolicy.allows() for operations declaring required_capabilities
+    (e.g. pages:read, pages:write) when prod-policy.json grants those capabilities,
+    while still failing closed when the policy lacks the capability or effect class."""
+    from custodium.ports import FilePolicy, actor_capabilities
+
+    priv, pub, _ = rsa_keys
+    cfg = load_oauth_pairs_file(REPO_OAUTH_PAIRS)
+    oauth = AuthArcanaAuthPort(oauth_jwt=cfg, jwks_client=_StaticJwksClient(pub))
+
+    tok_kristy = _sign_jwt(priv, client_id="chatgpt-collective-mcp", scope="custodium:mcp offline_access")
+    actor_kristy = oauth.authenticate(tok_kristy)
+    assert actor_kristy is not None and actor_kristy.principal == "collective-2/kristy-cloud"
+    assert actor_kristy.attributes["oauth_transport_scopes"] == ("custodium:mcp", "offline_access")
+    assert "_auth_scopes" not in actor_kristy.attributes
+    assert actor_capabilities(actor_kristy) is None
+
+    tok_pax = _sign_jwt(priv, client_id="claude-pax-arcana", scope="custodium:mcp offline_access")
+    actor_pax = oauth.authenticate(tok_pax)
+    assert actor_pax is not None and actor_pax.principal == "knowledge-collective/pax-arcana"
+
+    policy = FilePolicy(
+        actors={
+            "collective-2/kristy-cloud": {
+                "projects": {"pages-arcana": ["read", "write_reversible"]},
+                "capabilities": ["pages:read", "pages:write", "pages:share"],
+            },
+            "knowledge-collective/pax-arcana": {
+                "projects": {"pages-arcana": ["read"]},
+                "capabilities": ["pages:read"],
+            },
+        },
+        enforce_capabilities=True,
+    )
+
+    # Allowed when policy grants both effect class and required_capabilities
+    assert policy.allows(actor_kristy, "pages-arcana", "read", ("pages:read",)) is True
+    assert policy.allows(actor_kristy, "pages-arcana", "write_reversible", ("pages:write",)) is True
+    assert policy.allows(actor_kristy, "pages-arcana", "write_reversible", ("pages:share",)) is True
+    # Fail-closed on ungranted effect class or ungranted capability
+    assert policy.allows(actor_kristy, "pages-arcana", "write_irreversible", ("pages:delete",)) is False
+    assert policy.allows(actor_kristy, "pages-arcana", "write_reversible", ("pages:admin",)) is False
+    assert policy.allows(actor_pax, "pages-arcana", "read", ("pages:read",)) is True
+    assert policy.allows(actor_pax, "pages-arcana", "write_reversible", ("pages:write",)) is False
