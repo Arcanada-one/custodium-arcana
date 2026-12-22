@@ -3,9 +3,9 @@
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
-  "announced_in": "PENDING-dual-co-ACK:consolidated-chunks3-pages-conductor-20261222:Custodium-Brain,DEVIL-Arcana",
+  "announced_in": "PENDING-dual-co-ACK:d147-oauth-pairs-2ea80398:Custodium-Brain,DEVIL-Arcana",
   "files": {
-    "oauth_pairs.json": "46f8a39ff08161d34bbbc8017e9ac9f7545ca298ad6f9adc85d3c792f6526f1d",
+    "oauth_pairs.json": "86415011a0391ee17319649b203609b781037d242a40f119c012c8b7e7524c83",
     "policy/POLICY-ADMISSION.json": "43ee23c660f443a47bab0d42aad997ca7deb64751206cb4a9e3c21e9ca63b1ca",
     "policy/prod-policy.json": "cba1f51db2190480d378a6bcc237d97fcb7371aea5eb2c0c0717740afba9ab89",
     "secrets-map.json": "7af5a1a9f46332454a148f00c44544428eff2dac6036fc012d710f45eb656443",
