@@ -1005,3 +1005,16 @@ def test_cw1_and_n1_gateway_security_guards_and_lifecycle_attenuation(tmp_path: 
         assert adapter_calls == [], "L725 bypassed: adapter.invoke ran despite post-fence program revocation"
     finally:
         fixture_adapter.invoke = orig_invoke  # type: ignore[method-assign]
+
+
+def test_wave6_private_auth_helpers_require_explicit_policy_kwarg_and_preserve_docstring() -> None:
+    """DEVIL #15792 follow-ups: private Gateway auth helpers MUST NOT have a fail-open policy=None default,
+    and _release_check MUST preserve its docstring."""
+    import inspect
+
+    assert Gateway._release_check.__doc__ is not None and "Owning an invocation" in Gateway._release_check.__doc__
+    for meth_name in ("_policy_allows", "_may_use", "_binding_permitted", "_release_check", "_binding_lost"):
+        sig = inspect.signature(getattr(Gateway, meth_name))
+        param = sig.parameters["policy"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, f"{meth_name}.policy must be keyword-only"
+        assert param.default is inspect.Parameter.empty, f"{meth_name}.policy must not have a fail-open default"

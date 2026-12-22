@@ -1505,7 +1505,7 @@ def _iter_secret_refs(obj: Any) -> list[str]:
     found: list[str] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k == "secret_ref" and isinstance(v, str):
+            if isinstance(k, str) and k.casefold().endswith("secret_ref") and isinstance(v, str):
                 found.append(v)
             else:
                 found.extend(_iter_secret_refs(v))

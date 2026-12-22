@@ -253,7 +253,7 @@ class Gateway:
         return out
 
     def _binding_permitted(
-        self, actor: Actor, pid: str, program: dict, *, policy: PolicyPort | None = None
+        self, actor: Actor, pid: str, program: dict, *, policy: PolicyPort
     ) -> bool:
         """Every operation the program requires resolves on this project and is permitted for its effect now."""
         for iid in program["manifest"]["requires"]:
@@ -269,9 +269,9 @@ class Gateway:
         risk: str,
         required_capabilities: tuple[str, ...] = (),
         *,
-        policy: PolicyPort | None = None,
+        policy: PolicyPort,
     ) -> bool:
-        pol = policy or self.policy
+        pol = policy
         if required_capabilities:
             return pol.allows(
                 actor,
@@ -282,7 +282,7 @@ class Gateway:
         return pol.allows(actor, pid, risk)
 
     def _may_use(
-        self, actor: Actor, pid: str, op: dict, *, policy: PolicyPort | None = None
+        self, actor: Actor, pid: str, op: dict, *, policy: PolicyPort
     ) -> bool:
         """Effect permission, named capabilities, and for a personal operation, presence of the caller's own
         binding: separate prerequisites, all required. No credential is resolved here; dispatch and release check again."""
@@ -542,13 +542,13 @@ class Gateway:
             return self._start(actor, request, key, role_res=role_res, policy=policy)
         return self._drive(actor, inv, inv["generation"], policy=policy, role_res=role_res)
 
-    def _release_check(self, actor: Actor, inv: dict, *, policy: PolicyPort | None = None) -> None:
-        pol = policy or self.policy
+    def _release_check(self, actor: Actor, inv: dict, *, policy: PolicyPort) -> None:
         """Owning an invocation is not enough: its state and result are released only under current rights.
 
         A project the caller can no longer see makes the invocation look nonexistent; a visible project
         whose effect was withdrawn answers AUTHZ_DENIED. The stored history itself is never erased.
         """
+        pol = policy
         request = inv["request"]
         visible = pol.visible_projects(actor)
         if request["kind"] == "program" and not pol.allows_program(actor, request["program_id"]):
@@ -848,7 +848,7 @@ class Gateway:
         *,
         op: Any = _UNSET,
         policy_allowed: bool = False,
-        policy: PolicyPort | None = None,
+        policy: PolicyPort,
     ) -> str | None:
         """Why a recorded step's answer may no longer be used or released for this caller, or None.
 
