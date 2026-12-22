@@ -57,6 +57,7 @@ DEFAULT_FEEDER_PRINCIPALS: tuple[str, ...] = (
 
 PROGRAM_SPECS: tuple[tuple[str, str, str], ...] = (
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2", "scrutator.ingest_book_package"),
+    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/3", "scrutator.ingest_book_package.r3"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2", "scrutator.hybrid_graph_retrieve"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3", "scrutator.hybrid_graph_retrieve.r3"),
 )
@@ -376,6 +377,7 @@ def build_scrutator_operations(
             "doc_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "source_path": {"type": "string", "minLength": 1, "maxLength": 512},
             "package_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "include_content": {"type": "boolean"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
             "offset": {"type": "integer", "minimum": 0},
         },
@@ -701,6 +703,7 @@ def build_scrutator_operations(
                     "doc_id": "doc_id",
                     "source_path": "source_path",
                     "package_id": "package_id",
+                    "include_content": "include_content",
                     "limit": "limit",
                     "offset": "offset",
                 },
@@ -710,7 +713,8 @@ def build_scrutator_operations(
             },
             chunks_list_input,
             chunks_list_output,
-            implements="scrutator.chunks.list/1",
+            implements="scrutator.chunks.list/2",
+            version="2",
         ),
         # 6. scrutator.navigate.outline (GET)
         _op(
@@ -1076,8 +1080,15 @@ def _v1_book_ingest_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
     return s
 
 
+def _v1_chunks_list_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact v1 scrutator.chunks.list/1 input_schema (immutable at catalog_revision=123)."""
+    s = copy.deepcopy(v2_schema)
+    s["properties"].pop("include_content", None)
+    return s
+
+
 def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Build the Scrutator interface seed documents (immutable /1 preserved + new /2 for KC2 s4)."""
+    """Build the Scrutator interface seed documents (immutable /1 preserved + new /2 for KC2 s4 & include_content)."""
     interfaces: dict[str, dict[str, Any]] = {}
     for op in operations:
         iid = op["exec"].get("implements")
@@ -1111,6 +1122,25 @@ def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, di
                 "risk_class": op["exec"]["risk_class"],
                 "idempotency": op["exec"]["idempotency"],
                 "input_schema": _v1_book_ingest_input_schema(op["exec"]["input_schema"]),
+                "output_schema": op["exec"]["output_schema"],
+            }
+            interfaces[f"{op_id}.v2.json"] = {
+                "interface_id": iid,
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": op["exec"]["input_schema"],
+                "output_schema": op["exec"]["output_schema"],
+            }
+        elif iid == "scrutator.chunks.list/2":
+            interfaces[f"{op_id}.json"] = {
+                "interface_id": "scrutator.chunks.list/1",
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": _v1_chunks_list_input_schema(op["exec"]["input_schema"]),
                 "output_schema": op["exec"]["output_schema"],
             }
             interfaces[f"{op_id}.v2.json"] = {

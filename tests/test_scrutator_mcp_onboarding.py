@@ -858,6 +858,7 @@ def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
     sibling = REPO_ROOT.parent / "custodium-programs"
     if (
         (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/2/manifest.json").is_file()
+        and (sibling / "programs/scrutator/scrutator.ingest_book_package/revisions/3/manifest.json").is_file()
         and (sibling / "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3/manifest.json").is_file()
     ):
         return sibling
@@ -869,6 +870,13 @@ def _ensure_programs_repo_for_test(tmp_path: Path) -> Path:
             "2",
             "write_reversible",
             ["scrutator.book_package.ingest/2", "scrutator.chunks.list/1"],
+            {"max_calls": 12, "wall_time_ms": 180000, "memory_mib": 64, "max_output_bytes": 262144},
+        ),
+        (
+            "scrutator.ingest_book_package",
+            "3",
+            "write_reversible",
+            ["scrutator.book_package.ingest/2", "scrutator.chunks.list/2"],
             {"max_calls": 12, "wall_time_ms": 180000, "memory_mib": 64, "max_output_bytes": 262144},
         ),
         (
@@ -936,8 +944,8 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     # 1. Deterministic SHA-256 digests across runs
     assert sum1 == sum2
     assert sum1["operations_count"] == 13
-    assert sum1["interfaces_count"] == 7
-    assert sum1["programs_count"] == 3
+    assert sum1["interfaces_count"] == 8
+    assert sum1["programs_count"] == 4
 
     # 2. Verify all 13 direct-call operations & strict schemas + declarative reconcile on writes
     card = json.loads((out1 / "seed" / "projects" / "scrutator.json").read_text(encoding="utf-8"))
@@ -1020,8 +1028,22 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     assert applied["status"] == "applied"
     assert len(cat.operations(["scrutator"])) == 13
     assert cat.program("scrutator.ingest_book_package", "2") is not None
+    assert cat.program("scrutator.ingest_book_package", "3") is not None
     assert cat.program("scrutator.hybrid_graph_retrieve", "2") is not None
     assert cat.program("scrutator.hybrid_graph_retrieve", "3") is not None
+
+    # 4a. Verify scrutator.chunks.list/1 immutable + scrutator.chunks.list/2 with include_content=bool
+    chunks_op = ops_by_id["scrutator.chunks.list"]
+    assert chunks_op["version"] == "2"
+    assert chunks_op["exec"]["implements"] == "scrutator.chunks.list/2"
+    assert chunks_op["exec"]["input_schema"]["properties"]["include_content"] == {"type": "boolean"}
+    assert chunks_op["exec"]["adapter"]["config"]["query"]["include_content"] == "include_content"
+    chunks_v1 = json.loads((out1 / "seed" / "interfaces" / "scrutator.chunks.list.json").read_text(encoding="utf-8"))
+    chunks_v2 = json.loads((out1 / "seed" / "interfaces" / "scrutator.chunks.list.v2.json").read_text(encoding="utf-8"))
+    assert chunks_v1["interface_id"] == "scrutator.chunks.list/1"
+    assert "include_content" not in chunks_v1["input_schema"]["properties"]
+    assert chunks_v2["interface_id"] == "scrutator.chunks.list/2"
+    assert chunks_v2["input_schema"]["properties"]["include_content"] == {"type": "boolean"}
 
     # 4b. Verify KC2 s4 provenance/rights/quality fields on ingest and search schemas
     search_op = ops_by_id["scrutator.search"]
