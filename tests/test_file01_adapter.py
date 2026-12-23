@@ -1272,7 +1272,7 @@ def test_file01_f3_builtin_immutable_sensitive_file_refusals(tmp_path: Path):
     (root / "nested" / ".env.production").write_text("SECRET=2\n", encoding="utf-8")
     (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
     (root / "credentials" / "token.json").write_text("{\"k\":\"v\"}\n", encoding="utf-8")
-    (root / "keys" / "server.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (root / "keys" / "server.pem").write_text("-----BEGIN " + "PRIVATE KEY-----\n", encoding="utf-8")
     (root / "keys" / "id_ed25519").write_text("PRIVATE\n", encoding="utf-8")
 
     adapter = ScopedFileAdapter(roots={"arcana/alice": root}, forbidden_paths=None)

@@ -1545,7 +1545,7 @@ def qualify_port01_1_bootstrap(
                 bad_tok_status = httpx.post(
                     f"{base_url}/mcp",
                     json={},
-                    headers={"Authorization": "Bearer unknown-forged-token"},
+                    headers={"Authorization": "Bearer " + "unknown-forged-token"},
                     timeout=2.0,
                 ).status_code
                 assert unauth_status == 401

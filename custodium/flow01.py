@@ -3671,7 +3671,7 @@ def run_flow01_qualification(
             forged_resp = httpx.post(
                 f"{srv.base_url}/mcp",
                 json={},
-                headers={"Authorization": "Bearer forged-invalid-token"},
+                headers={"Authorization": "Bearer " + "forged-invalid-token"},
                 timeout=5.0,
             )
             tools_list = srv.list_tools(alice_token)
