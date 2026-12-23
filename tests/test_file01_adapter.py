@@ -646,9 +646,9 @@ def test_c144_pagination_does_not_read_or_hash_unreturned_files(file01_env, monk
     orig_hash = adapters_file_mod._hash_file_bytes
     orig_open = builtins.open
 
-    def spy_hash(real_path: str, rel_path: str) -> tuple[str, int]:
+    def spy_hash(real_path: str, rel_path: str, **kwargs) -> tuple[str, int]:
         hashed_rel_paths.append(rel_path)
-        return orig_hash(real_path, rel_path)
+        return orig_hash(real_path, rel_path, **kwargs)
 
     def spy_open(file, *args, **kwargs):
         try:
@@ -1126,3 +1126,179 @@ def test_file01_1_google_drive_contracts_validate_and_register_cleanly(tmp_path:
     op_drive_list = cat.operation("google-drive-files", "drive.list")
     unavail = _err_of(lambda: gw.execute(alice, _direct_req(op_drive_list, {"page_size": 10})))
     assert unavail.code == UNAVAILABLE
+
+
+# =====================================================================
+# FILE-01 r2 Hardening Tests (DEVIL #17625 F1, F2, F3)
+# =====================================================================
+
+
+def test_file01_f1_cli_wiring_opt_in_and_fail_closed(tmp_path: Path):
+    """F1: CLI serve binds 'file' adapter only when --file-config is passed."""
+    from custodium.cli import FILE_CONFIG_SCHEMA, _build_parser, _build_serve_runtime
+
+    root = tmp_path / "alice_root"
+    root.mkdir()
+    (root / "hello.txt").write_text("hello-from-cli\n", encoding="utf-8")
+
+    cat_db = tmp_path / "catalog.db"
+    cat = Catalog(cat_db)
+    card = build_file_project_card(project_id="scoped-files", namespace="arcana")
+    cat.register_project(card)
+
+    tok_raw = "tok-cli-file01-alice"
+    tok_digest = hashlib.sha256(tok_raw.encode("utf-8")).hexdigest()
+    tokens_path = tmp_path / "tokens.json"
+    tokens_path.write_text(
+        json.dumps({"tokens": {tok_digest: {"namespace": "arcana", "actor_id": "alice"}}}),
+        encoding="utf-8",
+    )
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps({"actors": {"arcana/alice": {"projects": {"scoped-files": ["read"]}, "programs": []}}}),
+        encoding="utf-8",
+    )
+    file_cfg_path = tmp_path / "file-config.json"
+    file_cfg_path.write_text(
+        json.dumps({"schema": FILE_CONFIG_SCHEMA, "roots": {"arcana/alice": {"default": str(root)}}}),
+        encoding="utf-8",
+    )
+
+    parser = _build_parser()
+    args_off = parser.parse_args(
+        ["serve", "--catalog", str(cat_db), "--policy", str(policy_path), "--tokens", str(tokens_path)]
+    )
+    _app_off, gw_off, _auth_off = _build_serve_runtime(args_off)
+    assert "file" not in gw_off.adapters
+
+    args_on = parser.parse_args(
+        [
+            "serve",
+            "--catalog",
+            str(cat_db),
+            "--policy",
+            str(policy_path),
+            "--tokens",
+            str(tokens_path),
+            "--file-config",
+            str(file_cfg_path),
+        ]
+    )
+    _app_on, gw_on, auth_on = _build_serve_runtime(args_on)
+    assert "file" in gw_on.adapters
+    alice = auth_on.authenticate(tok_raw)
+    assert alice is not None
+    op = cat.operation("scoped-files", "files.blob_read")
+    out = gw_on.execute(alice, _direct_req(op, {"path": "hello.txt", "encoding": "utf-8"}))
+    assert out["state"] == "succeeded"
+    assert out["result"]["content"] == "hello-from-cli\n"
+
+
+def test_file01_f2_streaming_blob_read_bounded_memory_and_max_file_bytes(tmp_path: Path):
+    """F2: blob_read streams without buffering whole file; max_file_bytes cap fails closed."""
+    import tracemalloc
+
+    root = tmp_path / "mem_root"
+    root.mkdir()
+    big_path = root / "big12m.bin"
+    chunk_1m = b"A" * (1024 * 1024)
+    expected_hash = hashlib.sha256()
+    with open(big_path, "wb") as fh:
+        for i in range(12):
+            block = bytes([65 + i]) + chunk_1m[1:]
+            fh.write(block)
+            expected_hash.update(block)
+    expected_digest = "sha256:" + expected_hash.hexdigest()
+
+    adapter = ScopedFileAdapter(
+        roots={"arcana/alice": root},
+        default_max_bytes=256,
+        default_max_file_bytes=16 * 1024 * 1024,
+    )
+    cat = Catalog(tmp_path / "cat.db")
+    cat.register_project(build_file_project_card(project_id="scoped-files", namespace="arcana", max_bytes=256))
+    auth = AuthArcanaAuthPort(default_namespace="arcana")
+    auth.register_binding("tok-mem", actor_id="alice", namespace="arcana")
+    alice = auth.authenticate("tok-mem")
+    assert alice is not None
+    policy = auth.wrap_policy(
+        FilePolicy(actors={"arcana/alice": {"projects": {"scoped-files": ["read"]}, "programs": []}})
+    )
+    gw = Gateway(cat, policy, MemorySecrets({}), {"file": adapter})
+    op_blob = cat.operation("scoped-files", "files.blob_read")
+
+    tracemalloc.start()
+    try:
+        out = gw.execute(alice, _direct_req(op_blob, {"path": "big12m.bin", "offset": 0, "max_bytes": 16}))
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out["state"] == "succeeded"
+    res = out["result"]
+    assert res["total_bytes"] == 12 * 1024 * 1024
+    assert res["bytes_returned"] == 16
+    assert res["source_sha256"] == expected_digest
+    assert peak < 2 * 1024 * 1024, f"Expected peak < 2 MiB for 12 MiB file, got {peak}"
+
+    capped = ScopedFileAdapter(
+        roots={"arcana/alice": root},
+        default_max_bytes=256,
+        default_max_file_bytes=1024,
+    )
+    (root / "oversized.txt").write_text("x" * 2048, encoding="utf-8")
+    gw_cap = Gateway(cat, policy, MemorySecrets({}), {"file": capped})
+    for op_name, args in (
+        ("files.stat", {"path": "oversized.txt"}),
+        ("files.blob_read", {"path": "oversized.txt", "max_bytes": 16}),
+        ("files.document_export", {"path": "oversized.txt", "export_mime": "text/plain"}),
+        ("files.list", {"path": ""}),
+    ):
+        op = cat.operation("scoped-files", op_name)
+        err = _err_of(lambda o=op, a=args: gw_cap.execute(alice, _direct_req(o, a)))
+        assert err.code == BUDGET_EXCEEDED
+        assert err.details.get("limit_name") == "max_file_bytes"
+
+
+def test_file01_f3_builtin_immutable_sensitive_file_refusals(tmp_path: Path):
+    """F3: Dotfiles, credentials/secrets dirs, and private key extensions are refused even with forbidden_paths=None."""
+    root = tmp_path / "f3_root"
+    (root / ".git").mkdir(parents=True)
+    (root / "nested").mkdir(parents=True)
+    (root / "credentials").mkdir(parents=True)
+    (root / "keys").mkdir(parents=True)
+    (root / "safe.txt").write_text("public-ok\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (root / "nested" / ".env.production").write_text("SECRET=2\n", encoding="utf-8")
+    (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (root / "credentials" / "token.json").write_text("{\"k\":\"v\"}\n", encoding="utf-8")
+    (root / "keys" / "server.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (root / "keys" / "id_ed25519").write_text("PRIVATE\n", encoding="utf-8")
+
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root}, forbidden_paths=None)
+    cat = Catalog(tmp_path / "cat_f3.db")
+    cat.register_project(build_file_project_card(project_id="scoped-files", namespace="arcana"))
+    auth = AuthArcanaAuthPort(default_namespace="arcana")
+    auth.register_binding("tok-f3", actor_id="alice", namespace="arcana")
+    alice = auth.authenticate("tok-f3")
+    assert alice is not None
+    policy = auth.wrap_policy(
+        FilePolicy(actors={"arcana/alice": {"projects": {"scoped-files": ["read"]}, "programs": []}})
+    )
+    gw = Gateway(cat, policy, MemorySecrets({}), {"file": adapter})
+
+    op_list = cat.operation("scoped-files", "files.list")
+    listed = gw.execute(alice, _direct_req(op_list, {"path": "", "recursive": True}))
+    assert listed["state"] == "succeeded"
+    listed_paths = [item["path"] for item in listed["result"]["items"]]
+    assert "safe.txt" in listed_paths
+    for bad in (".env", "nested/.env.production", ".git", ".git/config", "credentials", "credentials/token.json", "keys/server.pem", "keys/id_ed25519"):
+        assert bad not in listed_paths
+
+    op_stat = cat.operation("scoped-files", "files.stat")
+    op_blob = cat.operation("scoped-files", "files.blob_read")
+    for bad in (".env", "nested/.env.production", ".git/config", "credentials/token.json", "keys/server.pem", "keys/id_ed25519"):
+        e1 = _err_of(lambda p=bad: gw.execute(alice, _direct_req(op_stat, {"path": p})))
+        e2 = _err_of(lambda p=bad: gw.execute(alice, _direct_req(op_blob, {"path": p})))
+        assert e1.code == NOT_FOUND and e1.message == "resource is not accessible"
+        assert e2.code == NOT_FOUND and e2.message == "resource is not accessible"

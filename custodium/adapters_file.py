@@ -27,9 +27,26 @@ from .ports import CallContext
 
 DEFAULT_MAX_PAGE_SIZE = 50
 DEFAULT_MAX_BYTES = 65536
+DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB bounded streaming cap
 DEFAULT_MAX_ROWS = 200
 DEFAULT_MAX_TRAVERSAL_ENTRIES = 10_000
 _HASH_CHUNK_BYTES = 65536
+
+# Built-in immutable sensitive path segments and filename globs (F3).
+# Callers and configs may add extra forbidden patterns but can never weaken these.
+BUILTIN_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset({"credentials", "secrets"})
+BUILTIN_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    "*.env",
+    ".env*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.kdbx",
+    "*id_rsa*",
+    "*id_ed25519*",
+)
 DEFAULT_ALLOWED_EXPORT_MIMES: tuple[str, ...] = (
     "text/plain",
     "text/markdown",
@@ -82,18 +99,39 @@ def _sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _hash_file_bytes(real_path: str, rel_path: str) -> tuple[str, int]:
-    """Stream-hash a confined file without exposing host paths on OSError."""
+def _check_file_size_cap(size_bytes: int, max_file_bytes: int | None) -> None:
+    if max_file_bytes is not None and size_bytes > max_file_bytes:
+        raise CustodiumError(
+            BUDGET_EXCEEDED,
+            f"file size ({size_bytes}) exceeds max_file_bytes limit ({max_file_bytes})",
+            limit_name="max_file_bytes",
+            requested=size_bytes,
+            maximum=max_file_bytes,
+        )
+
+
+def _hash_file_bytes(
+    real_path: str,
+    rel_path: str,
+    *,
+    max_file_bytes: int | None = None,
+) -> tuple[str, int]:
+    """Stream-hash a confined file with an explicit byte cap and without exposing host paths."""
     hasher = hashlib.sha256()
     total_bytes = 0
     try:
+        st = os.stat(real_path)
+        _check_file_size_cap(st.st_size, max_file_bytes)
         with open(real_path, "rb") as fh:
             while True:
                 chunk = fh.read(_HASH_CHUNK_BYTES)
                 if not chunk:
                     break
-                hasher.update(chunk)
                 total_bytes += len(chunk)
+                _check_file_size_cap(total_bytes, max_file_bytes)
+                hasher.update(chunk)
+    except CustodiumError:
+        raise
     except OSError as exc:
         raise CustodiumError(
             UPSTREAM_ERROR,
@@ -104,11 +142,27 @@ def _hash_file_bytes(real_path: str, rel_path: str) -> tuple[str, int]:
     return "sha256:" + hasher.hexdigest(), total_bytes
 
 
-def _read_file_bytes(real_path: str, rel_path: str) -> bytes:
-    """Read a confined file's bytes, failing closed without exposing host paths on OSError."""
+def _read_file_bytes(
+    real_path: str,
+    rel_path: str,
+    *,
+    max_file_bytes: int | None = None,
+) -> bytes:
+    """Read a confined file's bytes with an explicit byte cap, failing closed on OSError."""
     try:
+        st = os.stat(real_path)
+        _check_file_size_cap(st.st_size, max_file_bytes)
+        buf = bytearray()
         with open(real_path, "rb") as fh:
-            return fh.read()
+            while True:
+                chunk = fh.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                _check_file_size_cap(len(buf) + len(chunk), max_file_bytes)
+                buf.extend(chunk)
+        return bytes(buf)
+    except CustodiumError:
+        raise
     except OSError as exc:
         raise CustodiumError(
             UPSTREAM_ERROR,
@@ -116,6 +170,51 @@ def _read_file_bytes(real_path: str, rel_path: str) -> bytes:
             resource_path=rel_path,
             error_kind=type(exc).__name__,
         ) from None
+
+
+def _read_file_range_and_hash(
+    real_path: str,
+    rel_path: str,
+    *,
+    offset: int,
+    max_bytes: int,
+    max_file_bytes: int | None = None,
+) -> tuple[bytes, str, int]:
+    """Stream-hash a confined file while buffering only the requested [offset, offset+max_bytes) slice.
+
+    Peak memory is O(max_bytes + _HASH_CHUNK_BYTES), never O(total_bytes).
+    """
+    hasher = hashlib.sha256()
+    selected = bytearray()
+    total_bytes = 0
+    slice_end = offset + max_bytes
+    try:
+        st = os.stat(real_path)
+        _check_file_size_cap(st.st_size, max_file_bytes)
+        with open(real_path, "rb") as fh:
+            while True:
+                chunk = fh.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunk_start = total_bytes
+                chunk_end = chunk_start + len(chunk)
+                _check_file_size_cap(chunk_end, max_file_bytes)
+                hasher.update(chunk)
+                if chunk_end > offset and chunk_start < slice_end:
+                    lo = max(0, offset - chunk_start)
+                    hi = min(len(chunk), slice_end - chunk_start)
+                    selected.extend(chunk[lo:hi])
+                total_bytes = chunk_end
+    except CustodiumError:
+        raise
+    except OSError as exc:
+        raise CustodiumError(
+            UPSTREAM_ERROR,
+            "resource could not be read",
+            resource_path=rel_path,
+            error_kind=type(exc).__name__,
+        ) from None
+    return bytes(selected), "sha256:" + hasher.hexdigest(), total_bytes
 
 
 @dataclass(frozen=True)
@@ -194,8 +293,28 @@ def _positive_int_limit(value: Any, name: str, ceiling: int) -> int:
     return value
 
 
+def _matches_builtin_forbidden(rel_posix: str) -> bool:
+    norm = rel_posix.strip("/")
+    if not norm:
+        return False
+    for seg in norm.split("/"):
+        if not seg:
+            continue
+        low = seg.lower()
+        if seg.startswith(".") or low in BUILTIN_FORBIDDEN_SEGMENTS:
+            return True
+        for pat in BUILTIN_FORBIDDEN_PATTERNS:
+            if fnmatch.fnmatch(low, pat):
+                return True
+    return False
+
+
 def _matches_forbidden(rel_posix: str, patterns: tuple[str, ...]) -> bool:
-    if not patterns or not rel_posix:
+    if not rel_posix:
+        return False
+    if _matches_builtin_forbidden(rel_posix):
+        return True
+    if not patterns:
         return False
     norm = rel_posix.strip("/")
     for pat in patterns:
@@ -224,12 +343,15 @@ class ScopedFileAdapter:
         forbidden_paths: Mapping[str, Iterable[str]] | None = None,
         default_max_page_size: int = DEFAULT_MAX_PAGE_SIZE,
         default_max_bytes: int = DEFAULT_MAX_BYTES,
+        default_max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
         default_max_rows: int = DEFAULT_MAX_ROWS,
         default_max_traversal_entries: int = DEFAULT_MAX_TRAVERSAL_ENTRIES,
         allowed_export_mimes: Iterable[str] = DEFAULT_ALLOWED_EXPORT_MIMES,
     ) -> None:
         if int(default_max_traversal_entries) < 1:
             raise ValueError("default_max_traversal_entries must be >= 1")
+        if int(default_max_file_bytes) < 1:
+            raise ValueError("default_max_file_bytes must be >= 1")
         self._roots: dict[str, dict[str, str]] = {}
         for principal, spec in roots.items():
             if isinstance(spec, Mapping):
@@ -244,6 +366,7 @@ class ScopedFileAdapter:
         }
         self._default_max_page_size = int(default_max_page_size)
         self._default_max_bytes = int(default_max_bytes)
+        self._default_max_file_bytes = int(default_max_file_bytes)
         self._default_max_rows = int(default_max_rows)
         self._default_max_traversal_entries = int(default_max_traversal_entries)
         self._allowed_export_mimes = tuple(sorted(set(allowed_export_mimes)))
@@ -437,7 +560,12 @@ class ScopedFileAdapter:
         collected.sort(key=lambda item: item.rel_path)
         return collected
 
-    def _materialize_list_entry(self, entry: _EntryMeta) -> dict[str, Any]:
+    def _materialize_list_entry(
+        self,
+        entry: _EntryMeta,
+        *,
+        max_file_bytes: int | None = None,
+    ) -> dict[str, Any]:
         """Compute content digest lazily only for entries in the returned page."""
         if entry.is_dir:
             return {
@@ -448,7 +576,11 @@ class ScopedFileAdapter:
                 "sha256": None,
                 "mime_type": None,
             }
-        digest_hex, byte_len = _hash_file_bytes(entry.real_path, entry.rel_path)
+        digest_hex, byte_len = _hash_file_bytes(
+            entry.real_path,
+            entry.rel_path,
+            max_file_bytes=max_file_bytes,
+        )
         return {
             "path": entry.rel_path,
             "name": PurePosixPath(entry.rel_path).name,
@@ -473,6 +605,7 @@ class ScopedFileAdapter:
 
         max_page_size = int(cfg.get("max_page_size", self._default_max_page_size))
         max_traversal_entries = int(cfg.get("max_traversal_entries", self._default_max_traversal_entries))
+        max_file_bytes = int(cfg.get("max_file_bytes", self._default_max_file_bytes))
         page_size = _positive_int_limit(args.get("page_size"), "page_size", max_page_size)
         offset = _parse_cursor(args.get("cursor"))
         recursive = bool(args.get("recursive", False))
@@ -486,7 +619,7 @@ class ScopedFileAdapter:
         )
         total_visible = len(all_entries)
         page_entries = all_entries[offset : offset + page_size]
-        page = [self._materialize_list_entry(entry) for entry in page_entries]
+        page = [self._materialize_list_entry(entry, max_file_bytes=max_file_bytes) for entry in page_entries]
         next_offset = offset + len(page)
         complete = next_offset >= total_visible
         next_cursor = None if complete else str(next_offset)
@@ -580,7 +713,8 @@ class ScopedFileAdapter:
         if not os.path.isfile(real_path):
             raise _deny_resource()
 
-        digest_hex, byte_len = _hash_file_bytes(real_path, rel_path)
+        max_file_bytes = int(cfg.get("max_file_bytes", self._default_max_file_bytes))
+        digest_hex, byte_len = _hash_file_bytes(real_path, rel_path, max_file_bytes=max_file_bytes)
         mime = _detect_mime(Path(real_path))
         exportable = list(allowed_mimes) if _is_text_exportable_mime(mime) else []
 
@@ -637,10 +771,14 @@ class ScopedFileAdapter:
                 allowed_blob_mimes=sorted(allowed_blob_mimes),
             )
 
-        raw = _read_file_bytes(real_path, rel_path)
-        total_bytes = len(raw)
-        source_sha = _sha256_bytes(raw)
-        chunk = raw[offset : offset + effective_max_bytes]
+        max_file_bytes = int(cfg.get("max_file_bytes", self._default_max_file_bytes))
+        chunk, source_sha, total_bytes = _read_file_range_and_hash(
+            real_path,
+            rel_path,
+            offset=offset,
+            max_bytes=effective_max_bytes,
+            max_file_bytes=max_file_bytes,
+        )
         chunk_sha = _sha256_bytes(chunk)
 
         if encoding == "base64":
@@ -717,7 +855,8 @@ class ScopedFileAdapter:
         if not os.path.isfile(real_path):
             raise _deny_resource()
 
-        raw = _read_file_bytes(real_path, rel_path)
+        max_file_bytes = int(cfg.get("max_file_bytes", self._default_max_file_bytes))
+        raw = _read_file_bytes(real_path, rel_path, max_file_bytes=max_file_bytes)
         source_sha = _sha256_bytes(raw)
         source_mime = _detect_mime(Path(real_path))
         if not _is_text_exportable_mime(source_mime):

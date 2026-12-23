@@ -20,6 +20,22 @@ from .ports import CompositeAuthPort, EnvSecrets, FilePolicy, TokenFileAuth
 
 AUTH_ARCANA_CONFIG_SCHEMA = "custodium.auth-arcana-config/1"
 SCRUTATOR_CONFIG_SCHEMA = "custodium.scrutator-config/1"
+FILE_CONFIG_SCHEMA = "custodium.file-config/1"
+FILE_ADAPTER_KIND = "file"
+
+_ALLOWED_FILE_CONFIG_KEYS = frozenset(
+    {
+        "schema",
+        "roots",
+        "forbidden_paths",
+        "default_max_page_size",
+        "default_max_bytes",
+        "default_max_file_bytes",
+        "default_max_rows",
+        "default_max_traversal_entries",
+        "allowed_export_mimes",
+    }
+)
 
 _ALLOWED_SCRUTATOR_CONFIG_KEYS = frozenset(
     {
@@ -419,6 +435,8 @@ def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gatew
 
         eff_cfg = json.loads(Path(args.effect_config).read_text(encoding="utf-8"))
         adapters[EFFECT_ADAPTER_KIND] = ScopedEffectAdapter(**eff_cfg)
+    if getattr(args, "file_config", None):
+        adapters[FILE_ADAPTER_KIND] = load_file_adapter_from_config(args.file_config)
     if getattr(args, "scrutator_config", None):
         scrutator_kind, scrutator_adapter = load_scrutator_adapter_from_config(
             args.scrutator_config,
@@ -432,6 +450,37 @@ def _gateway(args, *, auth_port: Any = None, wrap_policy: bool = False) -> Gatew
         from .role_switch_wiring import load_multi_role_pep_from_file
         role_switch_pep = load_multi_role_pep_from_file(args.multi_role_config)
     return Gateway(catalog, policy, secrets, adapters, role_switch_pep=role_switch_pep)
+
+
+def load_file_adapter_from_config(config_path: str | Path) -> Any:
+    """Load a confined ``ScopedFileAdapter`` from a non-secret JSON config file."""
+    from .adapters_file import ScopedFileAdapter
+
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != FILE_CONFIG_SCHEMA:
+        raise ValueError(f"File adapter config must be an object with schema {FILE_CONFIG_SCHEMA!r}")
+    bad_keys = sorted(_FORBIDDEN_AUTH_SECRET_KEYS & {str(k).lower() for k in raw})
+    if bad_keys:
+        raise ValueError(f"File adapter config must not contain inline secret keys: {', '.join(bad_keys)}")
+    unknown = sorted(set(raw) - _ALLOWED_FILE_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"File adapter config contains unsupported keys: {', '.join(unknown)}")
+    roots = raw.get("roots")
+    if not isinstance(roots, dict) or not roots:
+        raise ValueError("File adapter config 'roots' must be a non-empty mapping")
+    kwargs: dict[str, Any] = {"roots": roots}
+    for key in (
+        "forbidden_paths",
+        "default_max_page_size",
+        "default_max_bytes",
+        "default_max_file_bytes",
+        "default_max_rows",
+        "default_max_traversal_entries",
+        "allowed_export_mimes",
+    ):
+        if key in raw:
+            kwargs[key] = raw[key]
+    return ScopedFileAdapter(**kwargs)
 
 
 def _build_serve_runtime(args) -> tuple[Any, Gateway, Any]:
@@ -522,6 +571,7 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--secrets-map", help="JSON map of secret_ref to environment variable name")
     srv.add_argument("--sql-config", help="optional JSON config binding read-only sql_read sources and allowlisted queries")
     srv.add_argument("--effect-config", help="optional JSON config binding scoped_effect adapter")
+    srv.add_argument("--file-config", help="optional JSON config binding read-only ScopedFileAdapter (file)")
     srv.add_argument("--scrutator-config", help="optional JSON config binding ScrutatorV03Client and KBProjectionSearchAdapter")
     srv.add_argument("--multi-role-config", help="optional JSON config enabling CUST-ROLES-01 Option D Phase 1 central PEP")
     srv.add_argument("--fixtures", action="store_true", help="bind the synthetic fixture adapter")
