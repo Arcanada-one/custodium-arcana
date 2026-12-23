@@ -13,10 +13,10 @@ import jsonschema
 
 from . import PROFILE, schemas
 from .catalog import RISK_ORDER, Catalog, now, signature
-from .adapters import caller_binding, has_caller_binding, is_personal
-from .digest import digest
+from .adapters import DEFAULT_MAX_RESPONSE_BYTES, caller_binding, has_caller_binding, is_personal
+from .digest import canonical, digest
 from .errors import (
-    ARGUMENTS_REQUIRED, AUTHZ_DENIED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
+    ARGUMENTS_REQUIRED, AUTHZ_DENIED, BUDGET_EXCEEDED, IDEMPOTENCY_CONFLICT, INCOMPATIBLE_OPERATION, INVALID_ARGUMENTS,
     INVALID_REQUEST, INVOCATION_CLAIMED, NOT_FOUND, OUTCOME_UNKNOWN, PROGRAM_REQUIRED, STALE_CONTRACT, UNAVAILABLE, UPSTREAM_ERROR,
     CustodiumError, OutcomeUnknown,
 )
@@ -28,6 +28,8 @@ from .runtime import Limits, RunTrace, run_program
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 MODES = ("run", "reuse", "status", "resume", "cancel")
 STALE_RUNNING_S = 120
+DESCRIBE_BATCH_MAX_IDS = 16
+DESCRIBE_ID_MAX_CHARS = 300
 
 
 def _age_s(stamp: str) -> float:
@@ -123,6 +125,38 @@ def _validate_args(schema: dict, args: Any, what: str) -> None:
         raise CustodiumError(ARGUMENTS_REQUIRED, f"{what}: required arguments are missing", missing=sorted(missing))
     raise CustodiumError(INVALID_ARGUMENTS, f"{what}: arguments do not match the declared schema",
                          errors=_format_schema_errors(errors))
+
+
+class _BatchRights:
+    """The policy as one batch asks it. The first question of a batch is ``visible_projects``.
+
+    A policy may check the caller's identity behind every question and answer a failed check like a missing right.
+    """
+
+    def __init__(self, base: PolicyPort) -> None:
+        self._base, self._asked = base, []
+
+    def _ask(self, name: str, *args: Any, **required: Any) -> Any:
+        answer = getattr(self._base, name)(*args, **required)
+        self._asked.append((name, args, required, answer))
+        return answer
+
+    def visible_projects(self, actor: Actor) -> set[str]:
+        return self._ask("visible_projects", actor)
+
+    def allows(self, *args: Any, **required: Any) -> bool:
+        return self._ask("allows", *args, **required)
+
+    def allows_program(self, actor: Actor, program_id: str) -> bool:
+        return self._ask("allows_program", actor, program_id)
+
+    def confirm(self) -> None:
+        """Ask again for the visible projects, the last right granted and every right refused; one other answer fails."""
+        first, *rest = self._asked
+        granted = [q for q in rest if q[3]][-1:]
+        for name, args, required, answer in (first, *granted, *(q for q in rest if not q[3])):
+            if getattr(self._base, name)(*args, **required) != answer:
+                raise CustodiumError(UNAVAILABLE, "the caller's rights could not be confirmed for the whole batch; repeat the call")
 
 
 class Gateway:
@@ -308,8 +342,11 @@ class Gateway:
         )
         if not isinstance(ref, str) or not ref:
             raise CustodiumError(ARGUMENTS_REQUIRED, "id is required", missing=["id"])
+        return self._describe_as(actor, ref, sections, eff_policy, eff_policy.visible_projects(actor))
+
+    def _describe_as(self, actor: Actor, ref: str, sections: list[str] | None, eff_policy: PolicyPort, visible: set[str]) -> dict:
+        """``describe`` for a caller whose role and visible projects are already resolved."""
         sections = sections or ["summary", "input", "output", "effects"]
-        visible = eff_policy.visible_projects(actor)
         if ":" in ref:
             pid, oid = ref.split(":", 1)
             op = self.catalog.operation(pid, oid) if pid in visible else None
@@ -352,8 +389,9 @@ class Gateway:
             if "errors" in sections:
                 out["errors"] = ex.get("errors", [])
             return {"profile": PROFILE, "object": out}
-        p = self.catalog.program(ref)
-        if p is None or not eff_policy.allows_program(actor, ref):
+        # the right comes before the lookup, so a hidden program takes no longer to refuse than an invented one
+        p = self.catalog.program(ref) if eff_policy.allows_program(actor, ref) else None
+        if p is None:
             raise CustodiumError(NOT_FOUND, "no visible object has this id")
         m = p["manifest"]
         out = {"id": ref, "kind": "program", "revision": p["revision"], "contract_digest": p["contract_digest"]}
@@ -372,6 +410,54 @@ class Gateway:
             out["source"] = p["source"]
             out["code_digest"] = p["code_digest"]
         return {"profile": PROFILE, "object": out}
+
+    def describe_batch(self, actor: Actor, ids: list[str], sections: list[str] | None = None,
+                       acting_role: str | None = None, role_key: str | None = None,
+                       chat_session_ref: str | None = None) -> dict:
+        """Describe up to DESCRIBE_BATCH_MAX_IDS candidates, all read at one catalog revision.
+
+        Every id takes the path of the single form, so the batch shows nothing that form would not. An id refused there
+        with NOT_FOUND, hidden or invented alike, is only named in ``missing``; any other refusal fails the whole call.
+        So do rights that do not hold until the end: a failed identity check must not name a visible id in ``missing``.
+        The byte limit counts the canonical JSON of the result; the text a client receives is larger.
+        """
+        if not isinstance(ids, list) or not ids or not all(
+            isinstance(ref, str) and 1 <= len(ref) <= DESCRIBE_ID_MAX_CHARS for ref in ids
+        ):
+            raise CustodiumError(INVALID_ARGUMENTS, f"ids must be a non-empty list of ids of 1 to {DESCRIBE_ID_MAX_CHARS} characters")
+        wanted = sorted(set(ids))
+        if len(wanted) > DESCRIBE_BATCH_MAX_IDS:
+            raise CustodiumError(INVALID_ARGUMENTS, f"ids may name at most {DESCRIBE_BATCH_MAX_IDS} distinct ids",
+                                 requested=len(wanted), maximum=DESCRIBE_BATCH_MAX_IDS)
+        role_claim = extract_role_claim(acting_role=acting_role, role_key=role_key, chat_session_ref=chat_session_ref)
+        actor, eff_policy, _res = resolve_gateway_context(
+            self.role_switch_pep, self.policy, actor, role_claim, operation_id="custodium.describe", risk_class="read"
+        )
+        rights = _BatchRights(eff_policy)
+        visible = rights.visible_projects(actor)
+        for _attempt in range(2):
+            revision = self.catalog.catalog_revision()
+            objects: list[dict] = []
+            missing: list[str] = []
+            for ref in wanted:
+                try:
+                    objects.append(self._describe_as(actor, ref, sections, rights, visible)["object"])
+                except CustodiumError as exc:
+                    if exc.code != NOT_FOUND:
+                        raise
+                    missing.append(ref)
+            if self.catalog.catalog_revision() == revision:
+                break
+        else:
+            raise CustodiumError(UNAVAILABLE, "the catalog changed while the batch was read; repeat the call")
+        result = {"profile": PROFILE, "catalog_revision": revision, "snapshot_digest": digest(objects),
+                  "objects": objects, "missing": missing}
+        size = len(canonical(result))
+        if size > DEFAULT_MAX_RESPONSE_BYTES:
+            raise CustodiumError(BUDGET_EXCEEDED, "the batch result exceeds the response byte limit; ask for fewer ids or sections",
+                                 limit_name="max_response_bytes", requested=size, maximum=DEFAULT_MAX_RESPONSE_BYTES)
+        rights.confirm()
+        return result
 
     # ================================================================ execute
     def execute(self, actor: Actor, req: dict) -> dict:

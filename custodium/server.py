@@ -77,15 +77,21 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
         return await call(gateway.search, a, query, kinds, project_ids, limit, acting_role, role_key, chat_session_ref)
 
     async def describe(
-        id: Annotated[str, Field(description="A candidate id from search: a program id, or project_id:operation_id.", min_length=1, max_length=300)],
+        id: Annotated[str | None, Field(description="A candidate id from search: a program id, or project_id:operation_id.", min_length=1, max_length=300)] = None,
         sections: Annotated[list[Literal["summary", "input", "output", "effects", "errors", "source"]] | None,
                             Field(description="Sections to return; default summary, input, output, effects.")] = None,
             acting_role: Annotated[str | None, Field(max_length=128)] = None,
         role_key: Annotated[str | None, Field(max_length=256)] = None,
         chat_session_ref: Annotated[str | None, Field(max_length=128)] = None,
+        # the gateway checks count and length, because duplicates do not count towards the limit
+        ids: Annotated[list[str] | None, Field(description="Instead of id: 1 to 16 distinct candidate ids, each 1 to 300 characters.")] = None,
     ) -> dict:
         a = who()
-        return await call(gateway.describe, a, id, sections, acting_role, role_key, chat_session_ref)
+        if ids is None:
+            return await call(gateway.describe, a, id, sections, acting_role, role_key, chat_session_ref)
+        if id is not None:
+            raise ToolError(json.dumps({"profile": PROFILE, "error": {"code": "ARGUMENTS_REQUIRED", "message": "pass either id or ids, not both"}}))
+        return await call(gateway.describe_batch, a, ids, sections, acting_role, role_key, chat_session_ref)
 
     async def execute(
         mode: Annotated[Literal["run", "reuse", "status", "resume", "cancel"], Field(description="run or reuse a program; status, resume or cancel an invocation.")] = "run",
@@ -121,7 +127,7 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
 
     mcp.add_tool(search, name=TOOL_NAMES[0], description="TOOL CATALOG DISCOVERY ONLY: find registered Custodium programs and operations you are allowed to call. Does NOT search user data, books, or knowledge bases — to search a knowledge base or run any action, call custodium.execute.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
-    mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate.",
+    mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate (id), or of up to 16 candidates at one catalog revision (ids; hidden and unknown ids are both listed in missing).",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
     mcp.add_tool(execute, name=TOOL_NAMES[2],
                  description="Run a registered program (program_id + arguments) or a direct-call operation (capability_request; see custodium.describe execute_template), or check, resume or cancel an invocation.",
