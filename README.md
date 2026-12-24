@@ -15,7 +15,7 @@ This repository contains the implementation specification, proposed contracts, i
 
 Version 0.3.2 is a development release. Its search is exact and lexical; vector, graph and Scrutator adapters, OAuth client admission and an OS-level sandbox are not implemented yet. No production deployment, security certification, performance improvement or autonomy level is implied.
 
-The design extends the Custodium product concept. It integrates with identity, capability, search and execution authorities instead of replacing them. Implementations can provide equivalent conforming adapters outside the Arcanada ecosystem.
+The design extends the Custodium product concept. It integrates with identity, capability, search and execution authorities instead of replacing them. Implementations can provide equivalent conforming adapters outside Arcanada, the Laboratory of Autonomous Systems and Technologies (LAST).
 
 ## The outcome-first request path
 
@@ -41,7 +41,7 @@ Embeddings and non-generative rerankers have their own compute costs. A successf
 - [Security and access model](docs/reference/03-security-and-access.md)
 - [Caching and targeted invalidation](docs/reference/04-cache-and-invalidation.md)
 - [Retrieval and optional classification](docs/reference/05-classification.md)
-- [Ecosystem integration coverage](docs/reference/06-integration-inventory.md)
+- [Laboratory integration coverage](docs/reference/06-integration-inventory.md)
 - [Dependency and delivery plan](docs/reference/07-delivery-plan.md)
 - [Acceptance criteria](docs/reference/08-acceptance.md)
 - [Sources and evidence limits](docs/reference/09-sources.md)
@@ -75,5 +75,11 @@ Generated code receives capability proxies, never provider credentials or arbitr
 ## Contributing
 
 Read [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). All examples are synthetic. The repository must remain free of credentials, deployment inventories, private hostnames, personal data and private operational history.
+
+## About
+
+Custodium Arcana is a project of the Arcanada Laboratory: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
+
+Project page: <https://arcanada.ai/en/ecosystem/custodium-arcana>.
 
 License: [MIT](LICENSE).
