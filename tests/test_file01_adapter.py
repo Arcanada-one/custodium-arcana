@@ -40,6 +40,12 @@ from custodium.ports import FilePolicy, MemorySecrets
 from custodium.schemas import closed_validator, schema_problem
 
 
+@pytest.fixture
+def tmp_path(tmp_path_factory) -> Path:
+    """pytest names the folder after the test; with a word such as ``token`` in that name every root below it is refused."""
+    return tmp_path_factory.mktemp("box")
+
+
 def _direct_req(op: dict, args: dict | None = None, idem_key: str | None = None) -> dict:
     cr = {
         "schema_version": "1",
@@ -1252,7 +1258,6 @@ def test_file01_f2_streaming_blob_read_bounded_memory_and_max_file_bytes(tmp_pat
         ("files.stat", {"path": "oversized.txt"}),
         ("files.blob_read", {"path": "oversized.txt", "max_bytes": 16}),
         ("files.document_export", {"path": "oversized.txt", "export_mime": "text/plain"}),
-        ("files.list", {"path": ""}),
     ):
         op = cat.operation("scoped-files", op_name)
         err = _err_of(lambda o=op, a=args: gw_cap.execute(alice, _direct_req(o, a)))
@@ -1302,3 +1307,299 @@ def test_file01_f3_builtin_immutable_sensitive_file_refusals(tmp_path: Path):
         e2 = _err_of(lambda p=bad: gw.execute(alice, _direct_req(op_blob, {"path": p})))
         assert e1.code == NOT_FOUND and e1.message == "resource is not accessible"
         assert e2.code == NOT_FOUND and e2.message == "resource is not accessible"
+
+
+# =====================================================================
+# FILE-01 r3 hardening: root and config validation, wider built-in refusals, oversized entries in a listing
+# =====================================================================
+
+
+class _Caller:
+    principal = "arcana/alice"
+
+
+class _Ctx:
+    actor = _Caller()
+    invocation_id = "inv-r3"
+    call_key = "ck-r3"
+
+
+def _read(adapter: ScopedFileAdapter, action: str, args: dict, **card: object) -> dict:
+    op = {"exec": {"risk_class": "read", "adapter": {"config": {"action": action, **card}}}}
+    return adapter.invoke(op, args, _Ctx())
+
+
+def _load_via_cli(tmp_path: Path, roots: object, **extra: object) -> ScopedFileAdapter:
+    from custodium.cli import FILE_CONFIG_SCHEMA, load_file_adapter_from_config
+
+    cfg = tmp_path / "file-config.json"
+    cfg.write_text(json.dumps({"schema": FILE_CONFIG_SCHEMA, "roots": roots, **extra}), encoding="utf-8")
+    return load_file_adapter_from_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "case", ["relative", "filesystem_root", "resolves_to_filesystem_root", "missing", "not_a_directory", "nul_byte", "not_a_path"]
+)
+def test_file01_r3_unusable_root_is_refused_at_load_time(tmp_path: Path, monkeypatch, case: str):
+    base = tmp_path / "base"
+    (base / "data").mkdir(parents=True)
+    monkeypatch.chdir(base)  # the relative root exists, so only the missing leading slash can refuse it
+    (base / "plain.txt").write_text("root-file-content", encoding="utf-8")
+    os.symlink("/", base / "slash")
+    root = {
+        "relative": "data",
+        "filesystem_root": "/",
+        "resolves_to_filesystem_root": str(base / "slash"),
+        "missing": str(base / "none"),
+        "not_a_directory": str(base / "plain.txt"),
+        "nul_byte": str(base / "data") + "\x00",
+        "not_a_path": 7,
+    }[case]
+    good = str(base / "data")
+    for build in (
+        lambda: ScopedFileAdapter(roots={"arcana/alice": root}),
+        lambda: ScopedFileAdapter(roots={"arcana/bob": good, "arcana/alice": {"default": good, "work": root}}),
+        lambda: _load_via_cli(tmp_path, {"arcana/alice": root}),
+    ):
+        with pytest.raises(ValueError) as ei:
+            build()
+        assert "'arcana/alice'" in str(ei.value) and "scope" in str(ei.value)
+        assert "root-file-content" not in str(ei.value)
+    # the same config with a safe root loads and serves
+    assert _read(_load_via_cli(tmp_path, {"arcana/alice": good}), "list", {"path": ""})["items"] == []
+
+
+def _both_ways(tmp_path: Path, roots: dict, **extra: object):
+    """The same config given to the constructor and to the config loader: both have to give the same verdict."""
+    return (lambda: ScopedFileAdapter(roots=roots, **extra), lambda: _load_via_cli(tmp_path, roots, **extra))
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "through_a_link"])
+@pytest.mark.parametrize("name, rule", [
+    # the root's own name
+    (".hidden", "a hidden name"), ("credentials", "'credentials'"), ("Secrets", "'secrets'"),
+    ("api-token-store", "'*token*'"), ("dump.sql", "'*.sql'"), ("old-secrets", "'*secret*'"),
+    # a folder above the root
+    (".ssh/inner", "a hidden name"), ("credentials/inner/deep", "'credentials'"), ("SECRETS/inner", "'secrets'"),
+    ("my-tokens/current", "'*token*'"), ("Vault-Tokens/a/b", "'*token*'"), ("old-secrets/current", "'*secret*'"),
+    ("aws-credential/current", "'*credential*'"), ("ssh-keys/current", "'*key*'"), ("old_id_rsa.d/current", "'*id_rsa*'"),
+    ("old_id_ed25519.d/current", "'*id_ed25519*'"), ("old_id_ecdsa.d/current", "'*id_ecdsa*'"),
+    ("old_id_dsa.d/current", "'*id_dsa*'"),
+])
+def test_file01_r3_root_on_a_secret_named_path_is_refused_at_load_time(tmp_path: Path, name: str, rule: str, linked: bool):
+    base = tmp_path / "base"
+    (base / "data").mkdir(parents=True)
+    real = base / name
+    real.mkdir(parents=True)
+    (real / "a.txt").write_text("root-file-content", encoding="utf-8")
+    os.symlink(real, base / "public")  # a harmless name that leads to the refused folder
+    good, bad = str(base / "data"), str(base / "public" if linked else real)
+    for roots, scope in (({"arcana/alice": bad}, "'default'"), ({"arcana/alice": {"default": good, "work": bad}}, "'work'")):
+        for build in _both_ways(tmp_path, roots):
+            with pytest.raises(ValueError) as ei:
+                build()
+            assert "'arcana/alice'" in str(ei.value) and scope in str(ei.value) and rule in str(ei.value)
+            assert "root-file-content" not in str(ei.value)
+
+
+@pytest.mark.parametrize("name", ["credentials", ".current", "vault-token"])
+def test_file01_r3_token_or_credentials_link_to_a_harmless_folder_is_accepted(tmp_path: Path, name: str):
+    """Only the resolved path is checked. The test's own name holds ``token``: see the ``tmp_path`` fixture."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "a.txt").write_text("fine", encoding="utf-8")
+    os.symlink("data", tmp_path / name)
+    for build in _both_ways(tmp_path, {"arcana/alice": str(tmp_path / name)}):
+        assert _read(build(), "stat", {"path": "a.txt"})["sha256"] == _sha256(b"fine")
+
+
+@pytest.mark.parametrize("name", ["dump.sql/data", "server.pem/data", "prod.env/data"])
+def test_file01_r3_extension_patterns_do_not_refuse_a_folder_above_the_root(tmp_path: Path, name: str):
+    root = tmp_path / name
+    root.mkdir(parents=True)
+    (root / "a.txt").write_text("fine", encoding="utf-8")
+    for build in _both_ways(tmp_path, {"arcana/alice": str(root)}):
+        assert _read(build(), "stat", {"path": "a.txt"})["sha256"] == _sha256(b"fine")
+
+
+NOT_A_RULE_LIST = ("own", "", 7, {"own": 1}, [""], ["own", 5], [["own"]], ["/"], ["/own"], ["own", "//own"])
+
+
+@pytest.mark.parametrize("rules", [*NOT_A_RULE_LIST, None], ids=repr)
+@pytest.mark.parametrize("principal", ["arcana/alice", "*"])
+def test_file01_r3_rule_that_is_not_a_list_of_paths_is_refused_at_load_time(tmp_path: Path, principal: str, rules):
+    root = tmp_path / "root"
+    root.mkdir()
+    for build in _both_ways(tmp_path, {"arcana/alice": str(root)}, forbidden_paths={principal: rules}):
+        with pytest.raises(ValueError) as ei:
+            build()
+        assert "'forbidden_paths'" in str(ei.value) and repr(principal) in str(ei.value)
+
+
+@pytest.mark.parametrize("rules", [["own"], "own", []], ids=repr)
+def test_file01_r3_rules_that_name_no_principal_are_refused_at_load_time(tmp_path: Path, rules):
+    root = tmp_path / "root"
+    root.mkdir()
+    for build in _both_ways(tmp_path, {"arcana/alice": str(root)}, forbidden_paths=rules):
+        with pytest.raises(ValueError, match="'forbidden_paths'"):
+            build()
+
+
+@pytest.mark.parametrize("principal", ["arcana/bob", "arcana/Alice", "alice"])
+def test_file01_r3_rule_for_a_principal_without_a_root_is_refused_at_load_time(tmp_path: Path, principal: str):
+    root = tmp_path / "root"
+    root.mkdir()
+    rules = {"arcana/alice": ["own"], principal: ["own"]}
+    for build in _both_ways(tmp_path, {"arcana/alice": str(root)}, forbidden_paths=rules):
+        with pytest.raises(ValueError) as ei:
+            build()
+        assert "'forbidden_paths'" in str(ei.value) and repr(principal) in str(ei.value)
+
+
+def _root_with_own_folder(tmp_path: Path) -> Path:
+    root = tmp_path / "root"
+    (root / "own").mkdir(parents=True)
+    (root / "own" / "x.txt").write_text("protected", encoding="utf-8")
+    (root / "ok.txt").write_text("fine", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("rules", [["own"], ("own",)], ids=repr)
+@pytest.mark.parametrize("principal", ["arcana/alice", "*"])
+def test_file01_r3_rule_given_as_a_list_protects_its_folder(tmp_path: Path, principal: str, rules):
+    """The accepted twin of the refused bare string ``"own"``."""
+    root = _root_with_own_folder(tmp_path)
+    for build in _both_ways(tmp_path, {"arcana/alice": str(root)}, forbidden_paths={principal: rules}):
+        adapter = build()
+        assert [it["path"] for it in _read(adapter, "list", {"path": "", "recursive": True})["items"]] == ["ok.txt"]
+        assert _err_of(lambda a=adapter: _read(a, "blob_read", {"path": "own/x.txt"})).code == NOT_FOUND
+
+
+READS = (("list", {}), ("stat", {}), ("blob_read", {}), ("document_export", {"export_mime": "text/plain"}))
+
+
+@pytest.mark.parametrize("rules", NOT_A_RULE_LIST, ids=repr)
+def test_file01_r3_operation_card_with_unusable_rules_serves_nothing(tmp_path: Path, rules):
+    adapter = ScopedFileAdapter(roots={"arcana/alice": _root_with_own_folder(tmp_path)})
+    for action, extra in READS:
+        for path in ("", "own", "own/x.txt", "ok.txt", "no-such-file.txt"):
+            err = _err_of(lambda a=action, p=path, x=extra: _read(adapter, a, {"path": p, **x}, forbidden_paths=rules))
+            assert err.to_dict() == {"code": NOT_FOUND, "message": "resource is not accessible"}
+
+
+@pytest.mark.parametrize("rules, hidden", [(["own"], True), (("own",), True), ([], False), (None, False)], ids=repr)
+def test_file01_r3_operation_card_rules_add_to_the_configured_ones(tmp_path: Path, rules, hidden: bool):
+    root = _root_with_own_folder(tmp_path)
+    (root / "kept.txt").write_text("configured", encoding="utf-8")
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root}, forbidden_paths={"*": ["kept.txt"]})
+    listed = _read(adapter, "list", {"path": "", "recursive": True}, forbidden_paths=rules)
+    assert [it["path"] for it in listed["items"]] == (["ok.txt"] if hidden else ["ok.txt", "own", "own/x.txt"])
+    for action, extra in READS[1:]:
+        assert _read(adapter, action, {"path": "ok.txt", **extra}, forbidden_paths=rules)
+        assert _err_of(lambda a=action, x=extra: _read(adapter, a, {"path": "kept.txt", **x}, forbidden_paths=rules)).code == NOT_FOUND
+        if hidden:
+            assert _err_of(lambda a=action, x=extra: _read(adapter, a, {"path": "own/x.txt", **x}, forbidden_paths=rules)).code == NOT_FOUND
+
+
+@pytest.mark.parametrize("spec", [7, None, ["data"], {"default": 7}, {"default": None}, {"default": {"a": "b"}}], ids=repr)
+def test_file01_r3_root_that_is_not_a_path_or_a_map_of_paths_is_refused_at_load_time(tmp_path: Path, spec):
+    for build in _both_ways(tmp_path, {"arcana/alice": spec}):
+        with pytest.raises(ValueError) as ei:
+            build()
+        assert "'roots'" in str(ei.value) and "'arcana/alice'" in str(ei.value)
+
+
+def test_file01_r3_unknown_config_key_is_refused_at_load_time(tmp_path: Path):
+    root = tmp_path / "root"
+    root.mkdir()
+    with pytest.raises(ValueError, match="forbiden_paths"):
+        _load_via_cli(tmp_path, {"arcana/alice": str(root)}, forbiden_paths={"*": ["own"]})
+
+
+R3_REFUSED_NAMES = (
+    "credentials.json", "service-account.json", "service_account.json", "secrets.yml", "secrets.yaml", "my_id_ecdsa.bak",
+    "id_dsa", "keystore.p8", "x.ppk", "vault-token", "token.txt", "server.key.txt", "dump.sql", "dump.sql.gz", "db.dump",
+    "prod.env.bak", "server.pem.txt", "credentials.yaml", "credentials.yml", "secrets.json",
+)
+
+
+@pytest.mark.parametrize("name", [n for low in R3_REFUSED_NAMES for n in (low, low.swapcase())])
+def test_file01_r3_secret_like_name_is_never_served(tmp_path: Path, name: str):
+    root = tmp_path / "root"
+    (root / "sub" / name).mkdir(parents=True)
+    (root / "sub" / name / "inner.txt").write_text("inner", encoding="utf-8")
+    (root / name).write_text("SECRET", encoding="utf-8")
+    (root / "ok.txt").write_text("fine", encoding="utf-8")
+    os.symlink(name, root / "alias.txt")
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root})
+
+    listed = _read(adapter, "list", {"path": "", "recursive": True})
+    assert [it["path"] for it in listed["items"]] == ["ok.txt", "sub"]
+    assert listed["total_visible"] == 2
+    absent = _err_of(lambda: _read(adapter, "stat", {"path": "no-such-file.txt"}))
+    for path in (name, f"sub/{name}/inner.txt", "alias.txt"):
+        for action, extra in (("stat", {}), ("blob_read", {}), ("document_export", {"export_mime": "text/plain"})):
+            err = _err_of(lambda a=action, p=path, x=extra: _read(adapter, a, {"path": p, **x}))
+            assert err.to_dict() == absent.to_dict() == {"code": NOT_FOUND, "message": "resource is not accessible"}
+
+
+def test_file01_r3_oversized_file_does_not_fail_its_folder_listing(tmp_path: Path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"small-a")
+    (root / "big.md").write_bytes(b"x" * 65)
+    (root / "z.txt").write_bytes(b"z" * 64)  # exactly at the cap
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root}, default_max_file_bytes=64)
+
+    listed = _read(adapter, "list", {"path": ""})
+    assert listed["complete"] is True and listed["returned_count"] == listed["total_visible"] == 3
+    a, big, z = listed["items"]
+    assert (a["path"], a["sha256"]) == ("a.txt", _sha256(b"small-a"))
+    assert big == {"path": "big.md", "name": "big.md", "kind": "file", "size_bytes": 65, "sha256": None,
+                   "mime_type": "text/markdown"}
+    assert (z["path"], z["sha256"]) == ("z.txt", _sha256(b"z" * 64))
+    # the answer fits the closed output schema of the registered operation
+    cat = Catalog(tmp_path / "catalog.db")
+    cat.register_project(build_file_project_card(project_id="scoped-files", namespace="arcana"))
+    schema = cat.operation("scoped-files", "files.list")["exec"]["output_schema"]
+    assert list(closed_validator(schema).iter_errors(listed)) == []
+
+    for action, extra in (("stat", {}), ("blob_read", {"max_bytes": 1}), ("document_export", {"export_mime": "text/markdown"})):
+        err = _err_of(lambda a=action, x=extra: _read(adapter, a, {"path": "big.md", **x}))
+        assert err.code == BUDGET_EXCEEDED and err.details["limit_name"] == "max_file_bytes"
+
+
+def test_file01_r3_gateway_lists_a_folder_that_holds_an_oversized_file(tmp_path: Path):
+    """The same listing through the Gateway, where the result also passes the output schema of the registered card."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"small-a")
+    (root / "big.txt").write_bytes(b"x" * 65)
+    cat = Catalog(tmp_path / "catalog.db")
+    cat.register_project(build_file_project_card(project_id="scoped-files", namespace="arcana"))
+    auth = AuthArcanaAuthPort(default_namespace="arcana")
+    auth.register_binding("tok-r3-list", actor_id="alice", namespace="arcana")
+    alice = auth.authenticate("tok-r3-list")
+    policy = auth.wrap_policy(FilePolicy(actors={"arcana/alice": {"projects": {"scoped-files": ["read"]}, "programs": []}}))
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root}, default_max_file_bytes=64)
+    gw = Gateway(cat, policy, MemorySecrets({}), {"file": adapter})
+
+    out = gw.execute(alice, _direct_req(cat.operation("scoped-files", "files.list"), {"path": ""}))
+    assert out["state"] == "succeeded"
+    assert [(it["path"], it["size_bytes"], it["sha256"]) for it in out["result"]["items"]] == [
+        ("a.txt", 7, _sha256(b"small-a")), ("big.txt", 65, None)]
+
+
+def test_file01_r3_listing_still_fails_closed_on_an_unreadable_file(tmp_path: Path, monkeypatch):
+    """Only the size cap is answered with a null digest; any other read failure still fails the listing."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("a", encoding="utf-8")
+    adapter = ScopedFileAdapter(roots={"arcana/alice": root})
+
+    def broken_open(*_args, **_kwargs):
+        raise PermissionError("synthetic")
+
+    monkeypatch.setattr(builtins, "open", broken_open)
+    err = _err_of(lambda: _read(adapter, "list", {"path": ""}))
+    monkeypatch.undo()
+    assert err.code == UPSTREAM_ERROR

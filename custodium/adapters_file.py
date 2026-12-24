@@ -34,7 +34,20 @@ _HASH_CHUNK_BYTES = 65536
 
 # Built-in immutable sensitive path segments and filename globs (F3).
 # Callers and configs may add extra forbidden patterns but can never weaken these.
-BUILTIN_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset({"credentials", "secrets"})
+BUILTIN_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "credentials",
+        "secrets",
+        "credentials.json",
+        "credentials.yaml",
+        "credentials.yml",
+        "service-account.json",
+        "service_account.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+    }
+)
 BUILTIN_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     "*.env",
     ".env*",
@@ -46,6 +59,30 @@ BUILTIN_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     "*.kdbx",
     "*id_rsa*",
     "*id_ed25519*",
+    "*id_ecdsa*",
+    "*id_dsa*",
+    "*.p8",
+    "*.ppk",
+    "*token*",
+    "*.key.*",
+    "*.env.*",
+    "*.pem.*",
+    "*.sql",
+    "*.sql.gz",
+    "*.dump",
+)
+# Every folder on the resolved path of a root is tested by these, the root's own name also by the patterns above. They
+# are wide on purpose: a root is configured once, and a refusal stops the start where the administrator sees it. The
+# extension patterns are left out above the root: a folder named ``dump.sql`` says nothing about what lies below it.
+ROOT_PATH_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    "*token*",
+    "*secret*",
+    "*credential*",
+    "*key*",
+    "*id_rsa*",
+    "*id_ed25519*",
+    "*id_ecdsa*",
+    "*id_dsa*",
 )
 DEFAULT_ALLOWED_EXPORT_MIMES: tuple[str, ...] = (
     "text/plain",
@@ -293,20 +330,21 @@ def _positive_int_limit(value: Any, name: str, ceiling: int) -> int:
     return value
 
 
+def _builtin_refusal(seg: str, patterns: tuple[str, ...] = BUILTIN_FORBIDDEN_PATTERNS) -> str | None:
+    """Name the built-in rule that refuses one path segment; ``None`` when no rule does."""
+    low = seg.lower()
+    if seg.startswith("."):
+        return "a hidden name"
+    if low in BUILTIN_FORBIDDEN_SEGMENTS:
+        return f"the name {low!r}"
+    for pat in patterns:
+        if fnmatch.fnmatch(low, pat):
+            return f"the pattern {pat!r}"
+    return None
+
+
 def _matches_builtin_forbidden(rel_posix: str) -> bool:
-    norm = rel_posix.strip("/")
-    if not norm:
-        return False
-    for seg in norm.split("/"):
-        if not seg:
-            continue
-        low = seg.lower()
-        if seg.startswith(".") or low in BUILTIN_FORBIDDEN_SEGMENTS:
-            return True
-        for pat in BUILTIN_FORBIDDEN_PATTERNS:
-            if fnmatch.fnmatch(low, pat):
-                return True
-    return False
+    return any(_builtin_refusal(seg) for seg in rel_posix.split("/") if seg)
 
 
 def _matches_forbidden(rel_posix: str, patterns: tuple[str, ...]) -> bool:
@@ -326,6 +364,51 @@ def _matches_forbidden(rel_posix: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def _validated_root(principal: str, scope: str, raw: Any) -> str:
+    """Resolve one configured root, or refuse it with ``ValueError`` before the adapter exists."""
+
+    def refused(why: str) -> ValueError:
+        return ValueError(f"'roots' entry of principal {principal!r}, scope {scope!r} is refused: {why}")
+
+    if not isinstance(raw, (str, Path)) or "\x00" in str(raw):
+        raise refused("it is not a path")
+    if not os.path.isabs(raw):
+        raise refused("the path must be absolute")
+    real = os.path.realpath(raw)
+    if real == os.path.sep:
+        raise refused("it resolves to the filesystem root")
+    if not os.path.isdir(real):
+        raise refused("it is not an existing directory")
+    # Only the resolved path is judged: a link counts by where it leads, not by its name.
+    folders = real.strip(os.path.sep).split(os.path.sep)
+    rules = [_builtin_refusal(seg, ROOT_PATH_FORBIDDEN_PATTERNS) for seg in folders] + [_builtin_refusal(folders[-1])]
+    for rule in filter(None, rules):
+        raise refused(f"a folder on its resolved path matches a built-in refusal rule, {rule}")
+    return real
+
+
+def _is_rule_list(raw: Any) -> bool:
+    """A list of non-empty relative paths. A bare string would be read as a list of single characters."""
+    return isinstance(raw, (list, tuple)) and all(isinstance(p, str) and p and not p.startswith("/") for p in raw)
+
+
+def _validated_forbidden(raw: Any, roots: Mapping[str, Mapping[str, str]]) -> dict[str, tuple[str, ...]]:
+    """Check the shape of the extra refusal rules, so that a rule list which protects nothing stops the start."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("'forbidden_paths' must map a principal, or '*' for all of them, to a list of paths")
+    rules: dict[str, tuple[str, ...]] = {}
+    for principal, paths in raw.items():
+        where = f"'forbidden_paths' entry of principal {principal!r} is refused: "
+        if principal != "*" and not roots.get(principal):
+            raise ValueError(where + "the principal has no root")
+        if not _is_rule_list(paths):
+            raise ValueError(where + "it must be a list of non-empty relative paths")
+        rules[principal] = tuple(paths)
+    return rules
+
+
 class ScopedFileAdapter:
     """Confined read-only filesystem adapter supporting ``list``, ``stat``, ``blob_read``, and ``document_export``.
 
@@ -334,13 +417,19 @@ class ScopedFileAdapter:
     Every target path is resolved with ``os.path.realpath`` and verified to remain inside the
     caller's authorized root; missing files, forbidden files, cross-tenant scopes, path traversal,
     and symlink escapes all raise the same non-disclosing ``NOT_FOUND`` error.
+
+    Roots and ``forbidden_paths`` are checked when the adapter is built. ``ValueError`` is raised for a root
+    that is relative, missing, not a directory, the filesystem root, or whose resolved path holds a folder with
+    a hidden or secret-like name, and for rules that are not a list of relative paths or that name a principal
+    without a root (``"*"`` means every principal). An operation card may add ``forbidden_paths`` of its own;
+    when they are not such a list, that operation answers ``NOT_FOUND`` for every path.
     """
 
     def __init__(
         self,
         roots: Mapping[str, str | Path | Mapping[str, str | Path]],
         *,
-        forbidden_paths: Mapping[str, Iterable[str]] | None = None,
+        forbidden_paths: Mapping[str, list[str] | tuple[str, ...]] | None = None,
         default_max_page_size: int = DEFAULT_MAX_PAGE_SIZE,
         default_max_bytes: int = DEFAULT_MAX_BYTES,
         default_max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
@@ -356,14 +445,12 @@ class ScopedFileAdapter:
         for principal, spec in roots.items():
             if isinstance(spec, Mapping):
                 self._roots[principal] = {
-                    str(scope): os.path.realpath(os.fspath(path))
+                    str(scope): _validated_root(principal, str(scope), path)
                     for scope, path in spec.items()
                 }
             else:
-                self._roots[principal] = {"default": os.path.realpath(os.fspath(spec))}
-        self._forbidden: dict[str, tuple[str, ...]] = {
-            k: tuple(str(p) for p in v) for k, v in (forbidden_paths or {}).items()
-        }
+                self._roots[principal] = {"default": _validated_root(principal, "default", spec)}
+        self._forbidden = _validated_forbidden(forbidden_paths, self._roots)
         self._default_max_page_size = int(default_max_page_size)
         self._default_max_bytes = int(default_max_bytes)
         self._default_max_file_bytes = int(default_max_file_bytes)
@@ -418,8 +505,11 @@ class ScopedFileAdapter:
         combined: list[str] = []
         combined.extend(self._forbidden.get("*", ()))
         combined.extend(self._forbidden.get(principal, ()))
-        for p in cfg.get("forbidden_paths") or ():
-            combined.append(str(p))
+        own = cfg.get("forbidden_paths")
+        if own is not None:
+            if not _is_rule_list(own):
+                raise _deny_resource()
+            combined.extend(own)
         return tuple(combined)
 
     def _confine(
@@ -566,7 +656,10 @@ class ScopedFileAdapter:
         *,
         max_file_bytes: int | None = None,
     ) -> dict[str, Any]:
-        """Compute content digest lazily only for entries in the returned page."""
+        """Compute content digest lazily only for entries in the returned page.
+
+        A file over ``max_file_bytes`` is listed with ``sha256: None`` instead of failing its whole folder.
+        """
         if entry.is_dir:
             return {
                 "path": entry.rel_path,
@@ -576,11 +669,17 @@ class ScopedFileAdapter:
                 "sha256": None,
                 "mime_type": None,
             }
-        digest_hex, byte_len = _hash_file_bytes(
-            entry.real_path,
-            entry.rel_path,
-            max_file_bytes=max_file_bytes,
-        )
+        digest_hex: str | None
+        try:
+            digest_hex, byte_len = _hash_file_bytes(
+                entry.real_path,
+                entry.rel_path,
+                max_file_bytes=max_file_bytes,
+            )
+        except CustodiumError as exc:
+            if exc.code != BUDGET_EXCEEDED:
+                raise
+            digest_hex, byte_len = None, entry.size_bytes
         return {
             "path": entry.rel_path,
             "name": PurePosixPath(entry.rel_path).name,
