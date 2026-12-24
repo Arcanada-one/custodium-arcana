@@ -127,7 +127,7 @@ def build_mcp(gateway: Gateway, actor_of: Callable[[], Actor | None] = current_a
 
     mcp.add_tool(search, name=TOOL_NAMES[0], description="TOOL CATALOG DISCOVERY ONLY: find registered Custodium programs and operations you are allowed to call. Does NOT search user data, books, or knowledge bases — to search a knowledge base or run any action, call custodium.execute.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
-    mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate (id), or of up to 16 candidates at one catalog revision (ids; hidden and unknown ids are both listed in missing).",
+    mcp.add_tool(describe, name=TOOL_NAMES[1], description="Expand selected contract sections of one candidate (id), or of up to 16 candidates at one catalog revision (ids; hidden and unknown ids are both listed in missing). The 512 KiB limit of the ids form counts the canonical JSON of the result.",
                  annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False))
     mcp.add_tool(execute, name=TOOL_NAMES[2],
                  description="Run a registered program (program_id + arguments) or a direct-call operation (capability_request; see custodium.describe execute_template), or check, resume or cancel an invocation.",

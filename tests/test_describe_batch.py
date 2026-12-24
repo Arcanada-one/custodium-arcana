@@ -377,6 +377,9 @@ def test_there_are_still_three_tools_and_describe_names_the_batch_form(gateway):
     assert sorted(tools) == sorted(TOOL_NAMES) and len(tools) == 3
     assert "ids" in tools[TOOL_NAMES[1]].description
     assert "ids" in tools[TOOL_NAMES[1]].inputSchema["properties"]
+    # what the limit counts is said to the caller, with the number the gateway enforces
+    limit = f"{gateway_mod.DEFAULT_MAX_RESPONSE_BYTES // 1024} KiB limit of the ids form counts the canonical JSON"
+    assert limit in tools[TOOL_NAMES[1]].description
 
 
 # ---------------------------------------------------------------- one snapshot
@@ -418,18 +421,20 @@ def test_a_catalog_that_keeps_changing_is_unavailable(gateway, monkeypatch):
 
 
 # ---------------------------------------------------------------- authority
-def _role_gateway(catalog, adapter):
+def _role_gateway(catalog, adapter, *more_projects: str):
     key = CHILD_VALUE
+    more = {project: ["read"] for project in more_projects}
+    policy = copy.deepcopy(POLICY)
+    policy["demo/alice"]["projects"].update(more)
     pep = RoleSwitchPEP(
         parents={"demo/parent": MultiRoleParentConfig(
-            parent_principal="demo/parent", child_roles=("demo/alice",), parent_ceiling={"demo-work": ["read"]},
+            parent_principal="demo/parent", child_roles=("demo/alice",), parent_ceiling={"demo-work": ["read"], **more},
             direct_root_grants={}, allow_tier2_claimed=False, revoked_children=frozenset())},
-        child_grants={"demo/alice": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"]}},
+        child_grants={"demo/alice": {"demo-work": ["read", "write_reversible"], "demo-notes": ["read"], **more}},
         role_keys=[RoleKeyBinding(key_id="k1", parent_principal="demo/parent", child_principal="demo/alice",
                                   sha256_digest=hash_role_key(key), revoked=False)],
     )
-    return Gateway(catalog, FilePolicy(copy.deepcopy(POLICY)), MemorySecrets({}), {"fixture": adapter},
-                   role_switch_pep=pep), key
+    return Gateway(catalog, FilePolicy(policy), MemorySecrets({}), {"fixture": adapter}, role_switch_pep=pep), key
 
 
 def test_a_delegated_role_sees_in_a_batch_only_what_it_sees_one_by_one(catalog, fixture_adapter):
@@ -441,6 +446,18 @@ def test_a_delegated_role_sees_in_a_batch_only_what_it_sees_one_by_one(catalog, 
     assert out["missing"] == ["demo-notes:notes.list"]
     assert out["objects"] == [gw.describe(parent, "demo-work:tasks.create", **role)["object"]]
     assert _tool(gw, parent, {"ids": ["demo-work:tasks.create", "demo-notes:notes.list"], **role}) == out
+
+
+@pytest.mark.parametrize("count", [1, 16])
+def test_a_batch_resolves_its_role_once_for_any_number_of_ids(bulk, fixture_adapter, monkeypatch, count):
+    gw, ids = bulk
+    gw, key = _role_gateway(gw.catalog, fixture_adapter, "demo-bulk")
+    resolved, real = [], gw.role_switch_pep.resolve
+    monkeypatch.setattr(gw.role_switch_pep, "resolve", lambda *a, **k: (resolved.append(1), real(*a, **k))[1])
+    role = {"acting_role": "demo/alice", "role_key": key, "chat_session_ref": "chat-1"}
+    out = gw.describe_batch(Actor("parent", "demo"), ids[:count], **role)
+    assert [o["id"] for o in out["objects"]] == ids[:count]
+    assert len(resolved) == 1
 
 
 def test_a_refused_role_is_an_error_and_not_a_missing_id(catalog, fixture_adapter, gateway):
