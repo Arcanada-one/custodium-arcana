@@ -236,12 +236,15 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         timeout_s: int = 10,
         query: dict[str, str] | None = None,
         fixed_query: dict[str, str] | None = None,
+        response_presence: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         cfg: dict[str, Any] = {"base_url": base_url, "path": path, "timeout_s": timeout_s, "auth": auth}
         if query:
             cfg["query"] = query
         if fixed_query:
             cfg["fixed_query"] = fixed_query
+        if response_presence:
+            cfg["response_presence"] = response_presence
         return cfg
 
     def _write_cfg(
@@ -254,6 +257,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         fixed_query: dict[str, str] | None = None,
         body_fields: list[str] | None = None,
         forward_idempotency_key: bool | None = None,
+        response_presence: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         cfg: dict[str, Any] = {
             "base_url": base_url,
@@ -270,20 +274,27 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
             cfg["body_fields"] = body_fields
         if forward_idempotency_key is not None:
             cfg["forward_idempotency_key"] = forward_idempotency_key
+        if response_presence:
+            cfg["response_presence"] = response_presence
         return cfg
+
+    # The address of a webhook can itself be the key to it: a profile says only whether one is set, and the gateway,
+    # which keeps every answer, never sees more than that.
+    webhook_presence = {"webhook_url": "webhook_set"}
 
     ops: list[dict[str, Any]] = [
         # --- A. 12 existing live operations ---
         # 1. whoami
         _op(
             operation_id="mail.mailbox.whoami",
-            version="5",
+            version="6",
             title="Who am I in the Collective Mailbox",
             purpose="Return the caller's own mailbox agent profile",
             description=(
                 "Reads GET /api/whoami with the caller's own mailbox credential. The answer is released "
                 "only when its name equals the agent bound to the caller; otherwise the call fails closed. "
-                "Read only, no mail is marked read."
+                "Read only, no mail is marked read. webhook_set says whether a webhook address is set; the "
+                "address itself is not returned."
             ),
             tags=["mail", "mailbox", "collective", "whoami", "identity", "read"],
             use_cases=["check which mailbox agent I am", "verify my mailbox binding"],
@@ -295,6 +306,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
                     "description": {"type": ["string", "null"]},
                     "created_at": {"type": ["string", "null"]},
                     "last_seen": {"type": ["string", "null"]},
+                    "webhook_set": {"type": "boolean"},
                 },
                 "required": ["name"],
             },
@@ -304,6 +316,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
             adapter_config=_http_cfg(
                 "/api/whoami",
                 auth=_auth_block(callers, identity_field="name", identity_check_path=None),
+                response_presence=webhook_presence,
             ),
         ),
         # 2. peek_new (v3)
@@ -435,7 +448,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
         # 5. list_agents (v3)
         _op(
             operation_id="mail.mailbox.list_agents",
-            version="4",
+            version="5",
             title="List Collective Mailbox agents",
             purpose="List registered agents in the Collective Mailbox directory",
             description="Reads GET /api/agents with the caller's bound credential after /api/whoami check.",
@@ -451,6 +464,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
                         "description": {"type": ["string", "null"]},
                         "created_at": {"type": ["string", "null"]},
                         "last_seen": {"type": ["string", "null"]},
+                        "webhook_set": {"type": "boolean"},
                     },
                     "required": ["name"],
                 },
@@ -461,6 +475,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
             adapter_config=_http_cfg(
                 "/api/agents",
                 auth=_auth_block(callers, identity_field="name", identity_check_path="/api/whoami"),
+                response_presence=webhook_presence,
             ),
         ),
         # 6. list_channels (v3)
@@ -869,27 +884,24 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
                 auth=_auth_block(callers, identity_field="name", identity_check_path="/api/whoami"),
             ),
         ),
-        # 17. update_profile (v1)
+        # 17. update_profile (v3: the description only). The gateway keeps the input of every call, so an operation
+        # that takes a webhook secret would keep it in plain text; webhook settings are not set through this operation.
         _op(
             operation_id="mail.mailbox.update_profile",
-            version="2",
+            version="3",
             title="Update caller's Collective Mailbox profile",
-            purpose="Update the authenticated agent's description or webhook delivery settings",
+            purpose="Update the authenticated agent's description",
             description=(
-                "Posts to POST /api/agents to update only the caller's own profile. Server never echoes "
-                "webhook secrets in the response."
+                "Posts to POST /api/agents to update only the description of the caller's own profile. "
+                "Webhook settings are not accepted here; webhook_set in the answer says whether an address is set."
             ),
-            tags=["mail", "mailbox", "collective", "profile", "webhook", "write"],
-            use_cases=["update agent mailbox description or webhook URL"],
+            tags=["mail", "mailbox", "collective", "profile", "write"],
+            use_cases=["update agent mailbox description"],
             input_schema={
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "description": {"type": "string", "maxLength": 512},
-                    "webhook_url": {"type": "string", "maxLength": 512},
-                    "webhook_secret": {"type": "string", "maxLength": 512},
-                    "webhook_auth_header": {"type": "string", "maxLength": 128},
-                    "webhook_auth_value": {"type": "string", "maxLength": 512},
                 },
             },
             output_schema={
@@ -899,6 +911,7 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
                     "description": {"type": ["string", "null"]},
                     "created_at": {"type": ["string", "null"]},
                     "last_seen": {"type": ["string", "null"]},
+                    "webhook_set": {"type": "boolean"},
                 },
                 "required": ["name"],
             },
@@ -908,13 +921,8 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
             adapter_config=_write_cfg(
                 "POST",
                 "/api/agents",
-                body_fields=[
-                    "description",
-                    "webhook_url",
-                    "webhook_secret",
-                    "webhook_auth_header",
-                    "webhook_auth_value",
-                ],
+                body_fields=["description"],
+                response_presence=webhook_presence,
                 auth=_auth_block(
                     callers,
                     identity_field="name",

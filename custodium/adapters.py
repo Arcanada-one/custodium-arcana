@@ -259,6 +259,43 @@ def _check_body_allowlist(cfg: dict, where: str, code: str, *, check_personal_se
                     )
 
 
+def check_response_presence(cfg: dict, where: str, code: str = INVALID_REQUEST) -> dict[str, str]:
+    """Validate the optional map of answer fields that are released only as "is it set": {"field": "name of the flag"}."""
+    if "response_presence" not in cfg:
+        return {}
+    rp = cfg["response_presence"]
+    if (
+        not isinstance(rp, dict)
+        or not rp
+        or any(not isinstance(n, str) or not n.strip() or n.strip() != n for pair in rp.items() for n in pair)
+        or len(set(rp.values())) != len(rp)
+        or set(rp) & set(rp.values())
+    ):
+        raise CustodiumError(code, f"{where}: response_presence must map field names to different, unique flag names")
+    return rp
+
+
+def _presence_only(value: Any, presence: dict[str, str]) -> Any:
+    """Replace each named field, at any depth, by a flag that says whether it holds anything. The value goes no further.
+    No recursion: an answer must not be lost for its depth after the call went out."""
+    if not presence:
+        return value
+    out = [None]
+    todo = [(value, out, 0)]
+    while todo:
+        item, holder, key = todo.pop()
+        if isinstance(item, list):
+            copy = holder[key] = [None] * len(item)
+            todo.extend((v, copy, i) for i, v in enumerate(item))
+        elif isinstance(item, dict):
+            copy = holder[key] = dict.fromkeys(k for k in item if k not in presence)
+            todo.extend((item[k], copy, k) for k in copy)
+            copy.update({flag: bool(item[k]) for k, flag in presence.items() if k in item})
+        else:
+            holder[key] = item
+    return out[0]
+
+
 def check_http_read_config(
     cfg: dict,
     where: str,
@@ -280,6 +317,7 @@ def check_http_read_config(
         if idempotency != "read_only":
             raise CustodiumError(code, f"{where}: HTTP POST-read requires idempotency == 'read_only'")
     _check_body_allowlist(cfg, where, code, check_personal_sender=False)
+    check_response_presence(cfg, where, code)
     return method_u
 
 
@@ -345,6 +383,7 @@ def check_http_write_config(cfg: dict, where: str, code: str = INVALID_REQUEST) 
     if not isinstance(fwd, bool):
         raise CustodiumError(code, f"{where}: forward_idempotency_key must be a boolean")
     _check_body_allowlist(cfg, where, code, check_personal_sender=True)
+    check_response_presence(cfg, where, code)
     check_reconcile_config(cfg, where, code)
 
 
@@ -715,6 +754,7 @@ class HttpReadAdapter:
     "fixed_body": {"include_telemetry": true} (POST only), "result": "items" (optional top-level key),
     "fixed_query": {"peek": "true"} (optional; sent on every request, never taken from arguments),
     "max_response_bytes": 524288 (optional pre-parse response byte cap, up to 4 MiB),
+    "response_presence": {"webhook_url": "webhook_set"} (optional; the answer says only whether the field is set),
     "auth": {"header": "Authorization", "scheme": "Bearer", "secret_ref": "..."} (optional, shared), or
     "auth": {"header": ..., "identity_field": "name", "identity_check_path": "/api/whoami" (optional),
              "callers": {"<namespace>/<actor>": {"secret_ref": "...",
@@ -779,7 +819,7 @@ class HttpReadAdapter:
             if not isinstance(body, dict) or key not in body:
                 raise CustodiumError(UPSTREAM_ERROR, f"upstream response has no {key!r} member")
             body = body[key]
-        return body
+        return _presence_only(body, check_response_presence(cfg, "registered operation", UPSTREAM_ERROR))
 
     def reconcile(self, operation: dict, args: dict, ctx: CallContext) -> tuple[bool, Any]:
         return (False, None)
@@ -859,7 +899,7 @@ class HttpWriteAdapter:
             if not isinstance(body, dict) or key not in body:
                 raise CustodiumError(UPSTREAM_ERROR, f"upstream response has no {key!r} member")
             body = body[key]
-        return body
+        return _presence_only(body, check_response_presence(cfg, "registered operation", UPSTREAM_ERROR))
 
     def reconcile(self, operation: dict, args: dict, ctx: CallContext) -> tuple[bool, Any]:
         cfg = ((operation.get("exec") or {}).get("adapter") or {}).get("config") or {}
@@ -993,5 +1033,5 @@ class HttpWriteAdapter:
         if result_key is not None:
             if not isinstance(body, dict) or result_key not in body:
                 raise CustodiumError(UPSTREAM_ERROR, f"reconcile response has no {result_key!r} member")
-            return (True, body[result_key])
-        return (True, matched_record)
+            matched_record = body[result_key]
+        return (True, _presence_only(matched_record, check_response_presence(cfg, "registered operation", UPSTREAM_ERROR)))

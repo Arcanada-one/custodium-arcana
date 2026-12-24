@@ -197,6 +197,113 @@ NOT_OBSERVED = ("adapter_dispatch_attempts", "reconcile_calls", "usage", "cost",
 _META_SCHEMA = jsonschema.Draft202012Validator.META_SCHEMA
 
 
+LEDGER_REDACTED = "[REDACTED]"
+LEDGER_UNREAD = "[REDACTED: text not read]"  # stored for a string too costly to search
+_JSON_OPENING = re.compile(r"[\{\[]")
+
+
+class _Unread(Exception):
+    pass
+
+
+def ledger_scrub(value: Any) -> Any:
+    """Copy of value for storage: a non-empty string, list or object under a webhook* key becomes a placeholder,
+    also in JSON held as a string (the whole string, or objects and arrays inside free text). No recursion over
+    objects and lists: any depth that json.loads accepts is walked."""
+    return _scrub(value)[0]
+
+
+def _scrub(value: Any) -> tuple[Any, bool]:
+    """The copy, and whether it differs from value (comparing deep values would recurse)."""
+    out, changed = [None], False
+    todo = [(value, out, 0)]
+    while todo:
+        item, holder, key = todo.pop()
+        if isinstance(item, dict):
+            copy = holder[key] = dict.fromkeys(item)  # keeps the order of the keys
+            for k, v in item.items():
+                if str(k).casefold().startswith("webhook") and isinstance(v, (str, list, dict)) and v:
+                    copy[k], changed = LEDGER_REDACTED, True
+                else:
+                    todo.append((v, copy, k))
+        elif isinstance(item, list):
+            copy = holder[key] = [None] * len(item)
+            todo.extend((v, copy, i) for i, v in enumerate(item))
+        elif isinstance(item, str) and "webhook" in item.casefold():
+            try:
+                holder[key] = _scrub_text(item)
+            except (_Unread, RecursionError):
+                holder[key] = LEDGER_UNREAD
+            changed = changed or holder[key] != item
+        else:
+            holder[key] = item
+    return out[0], changed
+
+
+def _json_in(text: str):
+    """(start, end, parsed) of each JSON object or array in text. Failed attempts are bounded by the length of
+    text: whoever wrote a mail body must not be able to hold the ledger's write lock for minutes."""
+    decoder, at, left = json.JSONDecoder(), 0, 4 * len(text) + 65536
+    while (found := _JSON_OPENING.search(text, at)) is not None:
+        start = found.start()
+        try:
+            inner, at = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError) as exc:
+            left -= getattr(exc, "pos", len(text)) - start + (start >> 6) + 64
+            if left < 0:
+                raise _Unread from None
+            at = start + 1
+            continue
+        yield start, at, inner
+
+
+def _whole_json(text: str) -> list:
+    if text.lstrip()[:1] in ("{", "[", '"'):
+        try:
+            return [json.loads(text)]
+        except ValueError:
+            pass
+    return []
+
+
+def _scrub_text(text: str) -> str:
+    for inner in _whole_json(text):
+        new, changed = _scrub(inner)
+        return json.dumps(new, ensure_ascii=False) if changed else text
+    out, done = [], 0
+    for start, end, inner in _json_in(text):
+        new, changed = _scrub(inner)
+        if changed:
+            out += [text[done:start], json.dumps(new, ensure_ascii=False)]
+            done = end
+    return "".join(out) + text[done:] if out else text
+
+
+def ledger_holds_placeholder(value: Any, in_text: bool = True) -> bool:
+    """True when a webhook* key holds the placeholder, at any depth, also inside JSON held as a string, or where a
+    string was not read. A caller's input is checked with in_text=False: a letter may quote a stored row."""
+    todo = [(value, False)]
+    while todo:
+        item, under = todo.pop()
+        if isinstance(item, dict):
+            todo.extend((v, under or str(k).casefold().startswith("webhook")) for k, v in item.items())
+        elif isinstance(item, list):
+            todo.extend((v, under) for v in item)
+        elif under and item == LEDGER_REDACTED:
+            return True
+        elif in_text and isinstance(item, str):
+            if item == LEDGER_UNREAD:
+                return True
+            if LEDGER_UNREAD not in item and (LEDGER_REDACTED not in item or "webhook" not in item.casefold()):
+                continue
+            try:
+                held = _whole_json(item) or [inner for _, _, inner in _json_in(item)]
+            except (_Unread, RecursionError):
+                return True
+            todo.extend((v, under) for v in held)
+    return False
+
+
 def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -882,7 +989,7 @@ class Catalog:
                 " result, error, created_at, updated_at, generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                 (inv["invocation_id"], inv["actor"], inv.get("parent_actor"), inv.get("role_proof"),
                  inv.get("idempotency_key"), inv["request_digest"],
-                 json.dumps(inv["request"], sort_keys=True), inv["state"], json.dumps(inv["steps"]),
+                 json.dumps(ledger_scrub(inv["request"]), sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
             # The request digest stays in the ledger row only. It covers the arguments, and the fact shows every
@@ -907,7 +1014,7 @@ class Catalog:
         sets, params = ["state=?", "generation=generation+1", "updated_at=?"], [state, now()]
         if error is not None:
             sets.append("error=?")
-            params.append(json.dumps(error))
+            params.append(json.dumps(ledger_scrub(error)))
         with self._tx() as db:
             if unknown_dispatched:
                 # Read the steps inside this transaction. The holder writes steps without changing the
@@ -936,8 +1043,8 @@ class Catalog:
             cur = db.execute(
                 "UPDATE invocations SET state=?, steps=?, result=?, error=?, updated_at=? "
                 "WHERE invocation_id=? AND generation=? AND state='running'",
-                (state, json.dumps(steps), None if result is None else json.dumps(result),
-                 None if error is None else json.dumps(error), now(), invocation_id, generation),
+                (state, json.dumps(ledger_scrub(steps)), None if result is None else json.dumps(ledger_scrub(result)),
+                 None if error is None else json.dumps(ledger_scrub(error)), now(), invocation_id, generation),
             )
             if cur.rowcount != 1:
                 raise CustodiumError(INVOCATION_CLAIMED, "another call took this invocation over; this one stopped",

@@ -33,7 +33,8 @@ def test_generate_mailbox_overlay_deterministic_25_ops_and_admitted_overlay_v1(t
 
     example_admitted_by = (
         "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z "
-        "(collective-mailbox 8ccd97c511); Mail M3 25-op catalog (Pax-Arcana #13901)"
+        "(collective-mailbox 8ccd97c511); Mail M3 25-op catalog (Pax-Arcana #13901); "
+        "profiles without webhook settings (whoami 6, list_agents 5, update_profile 3), asked for in DEVIL-Arcana #20405, #20503"
     )
 
     s1 = gen.generate_overlay(
@@ -247,16 +248,12 @@ def test_seed_admitted_by_default_and_override(tmp_path):
 def test_unbumped_changed_seed_op_fails_closed(tmp_path):
     from deploy.generate_mailbox_overlay import generate_overlay, validate_seed_version_bumps
 
-    prev = {
-        "operations": [
-            {"operation_id": "mail.mailbox.whoami", "version": "5", "exec": {"url": "https://old.example"}},
-        ]
-    }
-    cur = {
-        "operations": [
-            {"operation_id": "mail.mailbox.whoami", "version": "5", "exec": {"url": "https://new.example"}},
-        ]
-    }
+    # the version the generator writes today, so that a later version step cannot turn this into a legal upgrade
+    generate_overlay(Path("deploy/examples/mailbox-roster.example.json"), tmp_path / "today", allow_example_oauth_pairs=True)
+    card = json.loads((tmp_path / "today" / "seed" / "projects" / "collective-mailbox.json").read_text(encoding="utf-8"))
+    (version,) = [op["version"] for op in card["operations"] if op["operation_id"] == "mail.mailbox.whoami"]
+    prev = {"operations": [{"operation_id": "mail.mailbox.whoami", "version": version, "exec": {"url": "https://old.example"}}]}
+    cur = {"operations": [{"operation_id": "mail.mailbox.whoami", "version": version, "exec": {"url": "https://new.example"}}]}
     with pytest.raises(ValueError, match="unbumped changed seed operation"):
         validate_seed_version_bumps(prev, cur)
 
@@ -288,11 +285,11 @@ def test_v5_seed_upgrades_cleanly_in_existing_catalog_db(tmp_path):
     )
     v5_card = json.loads((out_dir / "seed" / "projects" / "collective-mailbox.json").read_text(encoding="utf-8"))
     by_id = {op["operation_id"]: op for op in v5_card["operations"]}
-    assert by_id["mail.mailbox.whoami"]["version"] == "5"
+    assert by_id["mail.mailbox.whoami"]["version"] == "6"
+    assert by_id["mail.mailbox.list_agents"]["version"] == "5"
     for oid in (
         "mail.mailbox.claim_task",
         "mail.mailbox.complete_task",
-        "mail.mailbox.list_agents",
         "mail.mailbox.list_channels",
         "mail.mailbox.list_tasks",
     ):
@@ -345,15 +342,19 @@ def test_bump25_upgrades_from_live_v4_v3_v1_catalog_with_added_role(tmp_path):
     assert len(by_id) == 25
     v4_ops = {
         "mail.mailbox.peek_new", "mail.mailbox.get_history", "mail.mailbox.get_thread",
-        "mail.mailbox.list_agents", "mail.mailbox.list_channels", "mail.mailbox.list_tasks",
+        "mail.mailbox.list_channels", "mail.mailbox.list_tasks",
         "mail.mailbox.read_new", "mail.mailbox.send_message", "mail.mailbox.create_task",
         "mail.mailbox.claim_task", "mail.mailbox.complete_task",
     }
     for oid, op in by_id.items():
         if oid == "mail.mailbox.whoami":
+            assert op["version"] == "6"
+        elif oid == "mail.mailbox.list_agents":
             assert op["version"] == "5"
         elif oid in v4_ops:
             assert op["version"] == "4"
+        elif oid == "mail.mailbox.update_profile":
+            assert op["version"] == "3"
         else:
             assert op["version"] == "2"
 
@@ -388,7 +389,7 @@ def test_bump25_upgrades_from_live_v4_v3_v1_catalog_with_added_role(tmp_path):
     load_tree(cat, out_upgraded / "seed")
     loaded = {op["operation_id"]: op for op in cat.operations(["collective-mailbox"])}
     assert len(loaded) == 25
-    assert loaded["mail.mailbox.whoami"]["version"] == "5"
+    assert loaded["mail.mailbox.whoami"]["version"] == "6"
 
 
 def test_extra_seed_bundling_hashing_cli_and_fail_closed_validation(tmp_path, monkeypatch):

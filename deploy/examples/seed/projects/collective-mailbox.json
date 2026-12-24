@@ -8,11 +8,11 @@
   "operations": [
     {
       "operation_id": "mail.mailbox.whoami",
-      "version": "5",
+      "version": "6",
       "doc": {
         "title": "Who am I in the Collective Mailbox",
         "purpose": "Return the caller's own mailbox agent profile",
-        "description": "Reads GET /api/whoami with the caller's own mailbox credential. The answer is released only when its name equals the agent bound to the caller; otherwise the call fails closed. Read only, no mail is marked read.",
+        "description": "Reads GET /api/whoami with the caller's own mailbox credential. The answer is released only when its name equals the agent bound to the caller; otherwise the call fails closed. Read only, no mail is marked read. webhook_set says whether a webhook address is set; the address itself is not returned.",
         "tags": [
           "mail",
           "mailbox",
@@ -56,6 +56,9 @@
                 "string",
                 "null"
               ]
+            },
+            "webhook_set": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -158,6 +161,9 @@
                   "epoch": 1
                 }
               }
+            },
+            "response_presence": {
+              "webhook_url": "webhook_set"
             }
           }
         }
@@ -817,7 +823,7 @@
     },
     {
       "operation_id": "mail.mailbox.list_agents",
-      "version": "4",
+      "version": "5",
       "doc": {
         "title": "List Collective Mailbox agents",
         "purpose": "List registered agents in the Collective Mailbox directory",
@@ -866,6 +872,9 @@
                   "string",
                   "null"
                 ]
+              },
+              "webhook_set": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -970,6 +979,9 @@
                   "epoch": 1
                 }
               }
+            },
+            "response_presence": {
+              "webhook_url": "webhook_set"
             }
           }
         }
@@ -3169,21 +3181,20 @@
     },
     {
       "operation_id": "mail.mailbox.update_profile",
-      "version": "2",
+      "version": "3",
       "doc": {
         "title": "Update caller's Collective Mailbox profile",
-        "purpose": "Update the authenticated agent's description or webhook delivery settings",
-        "description": "Posts to POST /api/agents to update only the caller's own profile. Server never echoes webhook secrets in the response.",
+        "purpose": "Update the authenticated agent's description",
+        "description": "Posts to POST /api/agents to update only the description of the caller's own profile. Webhook settings are not accepted here; webhook_set in the answer says whether an address is set.",
         "tags": [
           "mail",
           "mailbox",
           "collective",
           "profile",
-          "webhook",
           "write"
         ],
         "use_cases": [
-          "update agent mailbox description or webhook URL"
+          "update agent mailbox description"
         ],
         "owner_route": "arcanada/Custodium-Brain"
       },
@@ -3193,22 +3204,6 @@
           "additionalProperties": false,
           "properties": {
             "description": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_url": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_secret": {
-              "type": "string",
-              "maxLength": 512
-            },
-            "webhook_auth_header": {
-              "type": "string",
-              "maxLength": 128
-            },
-            "webhook_auth_value": {
               "type": "string",
               "maxLength": 512
             }
@@ -3237,6 +3232,9 @@
                 "string",
                 "null"
               ]
+            },
+            "webhook_set": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -3344,12 +3342,11 @@
               }
             },
             "body_fields": [
-              "description",
-              "webhook_url",
-              "webhook_secret",
-              "webhook_auth_header",
-              "webhook_auth_value"
-            ]
+              "description"
+            ],
+            "response_presence": {
+              "webhook_url": "webhook_set"
+            }
           }
         }
       }

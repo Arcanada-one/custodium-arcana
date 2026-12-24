@@ -2,6 +2,7 @@
 the catalog outbox (C79, C214, C217)."""
 
 import copy
+import json
 import sqlite3
 
 import pytest
@@ -165,21 +166,24 @@ def test_schema_1_fact_is_read_under_the_current_name(tmp_path):
 
 def test_refusal_before_dispatch_is_observed_as_a_failed_invocation_with_no_step(gateway, catalog):
     """Negative fixture 1 (C201): the invocation is admitted to the ledger and the child call is refused before any
-    dispatch. One failed transition, zero logical steps, zero adapter calls."""
-    from test_gateway import v1_request
-
+    dispatch. One failed transition, zero logical steps, zero adapter calls. An invalid input of a direct call no
+    longer reaches the ledger, so the refused child call here is one of a program that allows more than the operation."""
     counter = CountingAdapter(gateway.adapters["fixture"])
     gateway.adapters["fixture"] = counter
-    op = catalog.operation("demo-work", "tasks.list")
+    p = catalog.program("items.add")
+    manifest = json.loads(json.dumps(p["manifest"]))
+    manifest["revision"], manifest["input_schema"]["properties"]["title"]["maxLength"] = "2", 300
+    catalog.register_program(manifest, p["source"])
     with pytest.raises(CustodiumError) as ei:
-        gateway.execute(ALICE, {"capability_request": v1_request(op, input={"state": "open", "limit": 2, "extra": 1})})
+        gateway.execute(ALICE, {"program_id": "items.add", "arguments": {"project_id": "demo-work", "title": "x" * 201}})
     assert ei.value.code == "INVALID_ARGUMENTS" and counter.calls == 0
     mine = _obs(catalog, ei.value.details["invocation_id"])
     assert [(o["kind"], o["state"]) for o in mine] == [("ledger_create", "running"), ("ledger_update", "failed")]
     assert mine[-1]["error_code"] == "INVALID_ARGUMENTS" and mine[-1]["logical_steps"]["count"] == 0
     assert mine[-1]["result_present"] is False and mine[-1]["result_declares_complete"] is None
-    assert mine[0]["request"]["kind"] == "operation" and mine[0]["request"]["contract_digest"] == op["contract_digest"]
-    assert "extra" not in repr(mine)
+    assert mine[0]["request"]["kind"] == "program"
+    assert mine[0]["request"]["contract_digest"] == catalog.program("items.add")["contract_digest"]
+    assert "x" * 201 not in repr(mine)
 
 
 def test_unknown_outcome_then_resume_and_replay_keep_one_logical_step(gateway, catalog, fixture_adapter):

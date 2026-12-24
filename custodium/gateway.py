@@ -13,6 +13,7 @@ import jsonschema
 
 from . import PROFILE, schemas
 from .catalog import RISK_ORDER, Catalog, now, signature
+from .catalog import ledger_holds_placeholder, ledger_scrub
 from .adapters import DEFAULT_MAX_RESPONSE_BYTES, caller_binding, has_caller_binding, is_personal
 from .digest import canonical, digest
 from .errors import (
@@ -125,6 +126,12 @@ def _validate_args(schema: dict, args: Any, what: str) -> None:
         raise CustodiumError(ARGUMENTS_REQUIRED, f"{what}: required arguments are missing", missing=sorted(missing))
     raise CustodiumError(INVALID_ARGUMENTS, f"{what}: arguments do not match the declared schema",
                          errors=_format_schema_errors(errors))
+
+
+def _refuse_placeholder(args: Any, what: str) -> None:
+    """A webhook input that is the ledger's placeholder is a stored answer handed back, not a value."""
+    if ledger_holds_placeholder(args, in_text=False):
+        raise CustodiumError(INVALID_ARGUMENTS, f"{what}: a webhook argument is the ledger's placeholder, not a value")
 
 
 class _BatchRights:
@@ -587,6 +594,9 @@ class Gateway:
                                  project_id=pid, curator_route=op["doc"].get("owner_route"))
         if not op["exec"].get("direct_call"):
             raise CustodiumError(PROGRAM_REQUIRED, "this operation is reachable only through a registered program")
+        # the ledger keeps the arguments of every started call, so an input the card refuses must never start one
+        _validate_args(op["exec"]["input_schema"], cr["input"], op["operation_id"])
+        _refuse_placeholder(cr["input"], op["operation_id"])
         request = {"kind": "operation", "project_id": pid, "operation_id": op["operation_id"],
                    "revision": op["version"], "contract_digest": op["contract_digest"], "arguments": cr["input"],
                    "v1_request_id": cr["request_id"], "trace_id": cr["trace_id"]}
@@ -698,6 +708,11 @@ class Gateway:
         policy: PolicyPort | None = None,
         role_res: RoleResolutionResult | None = None,
     ) -> dict:
+        # neither what would be sent again nor an earlier answer a program would be given may be the placeholder
+        if ledger_holds_placeholder([inv["request"], inv["steps"]]):
+            raise CustodiumError(OUTCOME_UNKNOWN, "this call sent nothing; the earlier attempt may have reached the "
+                                 "target. Check there first (for mail: list_sent); send a new request only if it is "
+                                 "not there.", invocation_id=inv["invocation_id"])
         g = self.catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running")
         if g is None:
             raise CustodiumError(INVOCATION_CLAIMED, "another call resumed or finished this invocation first",
@@ -772,6 +787,7 @@ class Gateway:
                 raise CustodiumError(AUTHZ_DENIED, f"the caller may not perform {risk} in project {pid}", **details)
             _admitted(op["exec"].get("output_schema", {}), op["operation_id"] + " output")  # before any dispatch
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
+            _refuse_placeholder(args, op["operation_id"])
             # refuses a caller without its own binding before any dispatch. The binding is part of the executable
             # contract digest, so the call-key rule below already stops a remapped resume from dispatching.
             bind = caller_binding(op, actor)
@@ -916,7 +932,7 @@ class Gateway:
         inv_done = {
             "invocation_id": inv_id,
             "actor": actor.principal,
-            "request": request,
+            "request": ledger_scrub(request),  # the same arguments_digest as status and a replay show
             "state": "succeeded",
             "steps": stored_steps,
             "result": result,

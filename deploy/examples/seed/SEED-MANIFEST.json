@@ -3,8 +3,8 @@
   "entries": [
     {
       "path": "projects/collective-mailbox.json",
-      "sha256": "6c6fc429682ddfe248b5003417010e491ccddc38699d69566df5724cbccf19b4",
-      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511); Mail M3 25-op catalog (Pax-Arcana #13901)"
+      "sha256": "611dee775116a07409b860a38df87b581ac0b6b61745bc9d04f920d8d6a11b34",
+      "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511); Mail M3 25-op catalog (Pax-Arcana #13901); profiles without webhook settings (whoami 6, list_agents 5, update_profile 3), asked for in DEVIL-Arcana #20405, #20503"
     },
     {
       "path": "projects/pages-arcana.json",
