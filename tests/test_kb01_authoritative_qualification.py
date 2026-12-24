@@ -2,12 +2,12 @@
 
 Exercises the strict 3-tool Custodium MCP surface (`custodium.search`, `custodium.describe`,
 `custodium.execute`) over a served FastMCP/Starlette app against a faithful local Scrutator
-v0.3.0 HTTP stub seeded with the real authoritative `Projects/Custodium Arcana/README.md`
-(7795 bytes, sha256:b8ff220053067e0c098b1cc68625350f5980994878d791fa0bca32ee82129167) plus an
-unaffected control document.
+v0.3.0 HTTP stub seeded with a made-up document under the source path of the authoritative README,
+plus an unaffected control document. The real README lives in another repository and changes; no test reads it.
 
-Proves all 4 frozen KB-01 criteria deterministically without touching
-`dev-tools/kb-feeder/config/kc2-store/` and without minting any new grant or credential:
+Shows on that made-up document how the code behaves under the 4 frozen KB-01 criteria, deterministically,
+without touching `dev-tools/kb-feeder/config/kc2-store/` and without minting any new grant or credential. This does
+not prove that the criteria are met for the real source: criterion 1 still needs the live reindex. The criteria:
   1. Registered project/operation/program projection + exact authoritative search/fetch.
   2. Actual source change + generation/content_hash increment without stale cache bleed.
   3. Stale/revoked selective refresh + unaffected control (with 0 upstream calls on revoked principal).
@@ -53,8 +53,13 @@ from custodium.kb_projector import (
 from custodium.ports import CallContext, FilePolicy, MemorySecrets
 
 AUTHORITATIVE_SOURCE_PATH = "Projects/Custodium Arcana/README.md"
-AUTHORITATIVE_EXPECTED_SHA256 = "b8ff220053067e0c098b1cc68625350f5980994878d791fa0bca32ee82129167"
-AUTHORITATIVE_EXPECTED_BYTES = 7795
+AUTHORITATIVE_CONTENT = (
+    "---\nstatus: test\n---\n\n# Custodium Arcana\n\n"
+    "A made-up source document for KB-01, with a table and a non-ASCII word: caf\u00e9.\n\n"
+    "| Column | Value |\n|---|---|\n| content token | kb01-authoritative-doc |\n"
+)
+AUTHORITATIVE_EXPECTED_SHA256 = hashlib.sha256(AUTHORITATIVE_CONTENT.encode("utf-8")).hexdigest()
+AUTHORITATIVE_EXPECTED_BYTES = len(AUTHORITATIVE_CONTENT.encode("utf-8"))
 
 CONTROL_SOURCE_PATH = "Projects/Custodium Arcana/CONTROL.md"
 CONTROL_CONTENT = (
@@ -70,29 +75,10 @@ DOCS_SEARCH_INTERFACE = "kb.authoritative.search/1"
 DOCS_FETCH_INTERFACE = "kb.authoritative.fetch/1"
 
 
-def _authoritative_readme_path() -> Path:
-    """Locate the real authoritative `Projects/Custodium Arcana/README.md`."""
-    candidates = [
-        Path("/home/dev/arcanada/Projects/Custodium Arcana/README.md"),
-        Path(__file__).resolve().parents[3] / "Custodium Arcana" / "README.md",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    pytest.fail(f"Authoritative README not found in any expected location: {candidates}")
-
-
 def _load_authoritative_readme() -> tuple[bytes, str, str]:
-    """Read authoritative README and assert its exact frozen byte length and SHA-256."""
-    path = _authoritative_readme_path()
-    raw = path.read_bytes()
-    assert len(raw) == AUTHORITATIVE_EXPECTED_BYTES, (
-        f"Expected {AUTHORITATIVE_EXPECTED_BYTES} bytes, got {len(raw)}"
-    )
+    """The source document of this suite: its bytes, its text and its SHA-256."""
+    raw = AUTHORITATIVE_CONTENT.encode("utf-8")
     sha_hex = hashlib.sha256(raw).hexdigest()
-    assert sha_hex == AUTHORITATIVE_EXPECTED_SHA256, (
-        f"Expected sha256 {AUTHORITATIVE_EXPECTED_SHA256}, got {sha_hex}"
-    )
     text = raw.decode("utf-8")
     assert compute_scrutator_content_hash(text) == f"sha256:{AUTHORITATIVE_EXPECTED_SHA256}"
     return raw, text, sha_hex
@@ -521,7 +507,7 @@ def _direct_call_request(
 
 
 def test_kb01_authoritative_qualification_all_four_criteria_over_strict_3_tool_surface(tmp_path: Path):
-    """End-to-end KB-01 qualification against the real authoritative Custodium README.
+    """End-to-end run of the KB-01 surface on a made-up document at the source path of the README.
 
     Exercises all 4 frozen KB-01 criteria over the strict 3-tool MCP surface
     (`custodium.search`, `custodium.describe`, `custodium.execute`) backed by a faithful
@@ -1082,9 +1068,9 @@ def test_kb01_authoritative_qualification_all_four_criteria_over_strict_3_tool_s
 
 
 def test_kb01_authoritative_readme_integrity_and_scrutator_ids():
-    """Verify the frozen authoritative Custodium README bytes, SHA-256, and Scrutator IDs."""
+    """Verify the source document's bytes, SHA-256, and Scrutator IDs."""
     raw, text, sha_hex = _load_authoritative_readme()
-    assert len(raw) == AUTHORITATIVE_EXPECTED_BYTES == 7795
+    assert len(raw) == AUTHORITATIVE_EXPECTED_BYTES
     assert sha_hex == AUTHORITATIVE_EXPECTED_SHA256
     assert compute_scrutator_content_hash(text) == f"sha256:{AUTHORITATIVE_EXPECTED_SHA256}"
     doc_id = compute_scrutator_doc_id(NS_PRIMARY, AUTHORITATIVE_SOURCE_PATH)
