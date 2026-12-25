@@ -20,7 +20,7 @@ from typing import Any, Iterable
 
 import jsonschema
 
-from .digest import digest, digest_bytes
+from .digest import canonical, digest, digest_bytes
 from .schemas import admit as admit_schema
 from .doc_sanitize import (
     doc_digest as sanitized_doc_digest,
@@ -484,6 +484,8 @@ class Catalog:
             admit_schema(ex.get("output_schema", {}), f"{oid}: exec.output_schema")
             if ex.get("risk_class") not in RISK_ORDER or ex.get("idempotency") not in IDEMPOTENCY:
                 raise CustodiumError(INVALID_REQUEST, f"{oid}: risk_class or idempotency is not a declared value")
+            if "ledger_arguments" in ex and (ex["ledger_arguments"] != "digest" or ex.get("direct_call") is not True):
+                raise CustodiumError(INVALID_REQUEST, f'{oid}: exec.ledger_arguments may only be "digest", on a direct call')
             adapter = ex.get("adapter")
             if not isinstance(adapter, dict) or not isinstance(adapter.get("kind"), str):
                 raise CustodiumError(INVALID_REQUEST, f"{oid}: exec.adapter.kind is required")
@@ -983,13 +985,18 @@ class Catalog:
         return _inv_row(row) if row else None
 
     def ledger_create(self, inv: dict) -> None:
+        stored = ledger_scrub(inv["request"])
+        if inv.get("digest_only"):  # the operation says that the ledger never holds its arguments
+            stored = {k: v for k, v in stored.items() if k != "arguments"}
+            stored["arguments_digest"] = digest(inv["request"]["arguments"])
+            stored["arguments_bytes"] = len(canonical(inv["request"]["arguments"]))
         with self._tx() as db:
             db.execute(
                 "INSERT INTO invocations (invocation_id, actor, parent_actor, role_proof, idempotency_key, request_digest, request, state, steps,"
                 " result, error, created_at, updated_at, generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                 (inv["invocation_id"], inv["actor"], inv.get("parent_actor"), inv.get("role_proof"),
                  inv.get("idempotency_key"), inv["request_digest"],
-                 json.dumps(ledger_scrub(inv["request"]), sort_keys=True), inv["state"], json.dumps(inv["steps"]),
+                 json.dumps(stored, sort_keys=True), inv["state"], json.dumps(inv["steps"]),
                  None, None, now(), now()),
             )
             # The request digest stays in the ledger row only. It covers the arguments, and the fact shows every

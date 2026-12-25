@@ -111,6 +111,22 @@ def _format_schema_errors(errors: list[Any], limit: int = 16) -> list[dict[str, 
     ]
 
 
+def _digest_only(op: dict | None) -> bool:
+    return op is not None and op["exec"].get("ledger_arguments") == "digest"
+
+
+def _kept_error(inv: dict, error: dict) -> dict:
+    """The error as the ledger keeps it. For an operation whose arguments are never stored it is the code, the
+    upstream status and a fixed sentence: no text that an adapter or a target could have filled from the input."""
+    if not inv.get("digest_only") and "arguments_digest" not in inv["request"]:
+        return error
+    out = {"code": error.get("code"), "message": "the error text of this operation is not kept"}
+    status = (error.get("details") or {}).get("status")
+    if type(status) is int:
+        out["details"] = {"status": status}
+    return out
+
+
 def _validate_args(schema: dict, args: Any, what: str) -> None:
     v = schemas.admitted_validator(schema, f"{what}: the stored schema is no longer admitted;", UNAVAILABLE)
     errors = sorted(v.iter_errors(args), key=lambda e: list(e.path))
@@ -631,6 +647,11 @@ class Gateway:
         inv = {"invocation_id": str(uuid.uuid4()), "actor": actor.principal,
                "parent_actor": parent_actor, "role_proof": role_proof,
                "idempotency_key": key, "request_digest": rdig, "request": request, "state": "running", "steps": []}
+        if request["kind"] == "operation":
+            # an operation that is gone at this moment is treated as one that keeps nothing
+            op = self.catalog.operation(request["project_id"], request["operation_id"])
+            inv["digest_only"] = (op is None or op["contract_digest"] != request["contract_digest"]
+                                  or _digest_only(op))
         try:
             self.catalog.ledger_create(inv)
         except sqlite3.IntegrityError:
@@ -713,6 +734,10 @@ class Gateway:
             raise CustodiumError(OUTCOME_UNKNOWN, "this call sent nothing; the earlier attempt may have reached the "
                                  "target. Check there first (for mail: list_sent); send a new request only if it is "
                                  "not there.", invocation_id=inv["invocation_id"])
+        if "arguments_digest" in inv["request"]:
+            raise CustodiumError(OUTCOME_UNKNOWN, "the ledger keeps no arguments of this call, so it is never sent "
+                                 "again; make a new request with a new idempotency_key, or close this one with "
+                                 "mode=cancel", invocation_id=inv["invocation_id"])
         g = self.catalog.ledger_claim(inv["invocation_id"], inv["generation"], ("outcome_unknown",), "running")
         if g is None:
             raise CustodiumError(INVOCATION_CLAIMED, "another call resumed or finished this invocation first",
@@ -788,6 +813,9 @@ class Gateway:
             _admitted(op["exec"].get("output_schema", {}), op["operation_id"] + " output")  # before any dispatch
             _validate_args(op["exec"]["input_schema"], args, op["operation_id"])
             _refuse_placeholder(args, op["operation_id"])
+            if program is not None and _digest_only(op):
+                # a program's arguments and earlier answers are stored while it runs, so the text would be kept
+                raise CustodiumError(INVALID_REQUEST, f"{op['operation_id']} is reachable only by a direct call")
             # refuses a caller without its own binding before any dispatch. The binding is part of the executable
             # contract digest, so the call-key rule below already stops a remapped resume from dispatching.
             bind = caller_binding(op, actor)
@@ -911,7 +939,8 @@ class Gateway:
             state = "outcome_unknown" if any(s["state"] in ("dispatched", "outcome_unknown") for s in steps) else "failed"
             if exc.code in (AUTHZ_DENIED, NOT_FOUND):
                 # a denial stops the caller and discloses nothing more than the invocation it already holds
-                self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
+                self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps),
+                                           error=_kept_error(inv, exc.to_dict()))
                 exc.details.setdefault("invocation_id", inv_id)
                 raise
             if state == "outcome_unknown" and exc.code != OUTCOME_UNKNOWN:
@@ -922,7 +951,8 @@ class Gateway:
                 exc = CustodiumError(OUTCOME_UNKNOWN, f"this attempt ended with {attempt['code']}; an earlier call of "
                                      "this invocation may have applied; use mode=status or mode=resume",
                                      attempt_error=attempt)
-            self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps), error=exc.to_dict())
+            self.catalog.ledger_update(inv_id, gen, state=state, steps=_store_steps(steps),
+                                       error=_kept_error(inv, exc.to_dict()))
             # a failed invocation is not a zero-effect receipt: name it and what it may have changed
             exc.details.setdefault("invocation_id", inv_id)
             exc.details["effects"] = _effects(steps)
@@ -932,7 +962,9 @@ class Gateway:
         inv_done = {
             "invocation_id": inv_id,
             "actor": actor.principal,
-            "request": ledger_scrub(request),  # the same arguments_digest as status and a replay show
+            # the same arguments_digest as status and a replay show
+            "request": (dict(ledger_scrub(request), arguments_digest=digest(request["arguments"]))
+                        if inv.get("digest_only") else ledger_scrub(request)),
             "state": "succeeded",
             "steps": stored_steps,
             "result": result,
@@ -1024,9 +1056,10 @@ class Gateway:
         return result
 
     def _envelope(self, inv: dict, replayed: bool = False) -> dict:
+        hidden = ("arguments", "arguments_digest", "arguments_bytes")
         out = {"profile": PROFILE, "invocation_id": inv["invocation_id"], "state": inv["state"],
-               "request": {k: v for k, v in inv["request"].items() if k != "arguments"},
-               "arguments_digest": digest(inv["request"].get("arguments")),
+               "request": {k: v for k, v in inv["request"].items() if k not in hidden},
+               "arguments_digest": inv["request"].get("arguments_digest") or digest(inv["request"].get("arguments")),
                "evidence": _public_steps(inv["steps"])}
         if replayed:
             out["replayed"] = True
