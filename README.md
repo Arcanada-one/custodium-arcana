@@ -2,7 +2,7 @@
 
 ## Current delivery sequence — version 1.1
 
-The first pilot is universal permissioned mailbox MCP, including scoped reads, actual send/reply, delivery reconciliation and explicit processing acknowledgment. Read [the v1.1 pilot](docs/reference/11-universal-mailbox-pilot.md), [client qualification](docs/reference/12-client-compatibility.md) and [the pilot DAG](specifications/mailbox-pilot-delivery-graph.json). These amend the original read-only-first sequencing; broad external access remains later. All baseline security, retrieval, cache and authority rules remain binding. Personal-client admission and ecosystem interoperability remain NOT_MEASURED; the portable development gateway is described below.
+The first pilot is universal permissioned mailbox MCP, including scoped reads, actual send/reply, delivery reconciliation and explicit processing acknowledgment. Read [the v1.1 pilot](docs/reference/11-universal-mailbox-pilot.md), [client qualification](docs/reference/12-client-compatibility.md) and [the pilot DAG](specifications/mailbox-pilot-delivery-graph.json). These amend the original read-only-first sequencing; broad external access remains later. All baseline security, retrieval, cache and authority rules remain binding. Personal-client admission and interoperability across services remain NOT_MEASURED; the portable development gateway is described below.
 
 
 **Find the right capability. Reuse verified code. Execute without exposing credentials.**
