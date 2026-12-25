@@ -950,11 +950,11 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
 
     # 1. Deterministic SHA-256 digests across runs
     assert sum1 == sum2
-    assert sum1["operations_count"] == 13
-    assert sum1["interfaces_count"] == 9
-    assert sum1["programs_count"] == 5
+    assert sum1["operations_count"] == 14
+    assert sum1["interfaces_count"] == 10
+    assert sum1["programs_count"] == 6
 
-    # 2. Verify all 13 direct-call operations & strict schemas + declarative reconcile on writes
+    # 2. Verify all 14 direct-call operations & strict schemas + declarative reconcile on writes
     card = json.loads((out1 / "seed" / "projects" / "scrutator.json").read_text(encoding="utf-8"))
     assert card["schema_version"] == "custodium.project/1"
     assert card["project_id"] == "scrutator"
@@ -971,6 +971,7 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
         "scrutator.ltm.graph",
         "scrutator.stats",
         "scrutator.book_package.ingest",
+        "scrutator.book_package.ingest_counted",
         "scrutator.index.batch",
         "scrutator.edges.create",
         "scrutator.index.delete",
@@ -1033,10 +1034,11 @@ def test_c1_7_scrutator_overlay_generator_seed_admission_and_policy(tmp_path: Pa
     cat = Catalog(tmp_path / "cat-ok.db")
     applied = seed_apply(cat, out1 / "seed")
     assert applied["status"] == "applied"
-    assert len(cat.operations(["scrutator"])) == 13
+    assert len(cat.operations(["scrutator"])) == 14
     assert cat.program("scrutator.ingest_book_package", "2") is not None
     assert cat.program("scrutator.ingest_book_package", "3") is not None
     assert cat.program("scrutator.ingest_book_package", "4") is not None
+    assert cat.program("scrutator.ingest_book_package", "5") is not None
     assert cat.program("scrutator.hybrid_graph_retrieve", "2") is not None
     assert cat.program("scrutator.hybrid_graph_retrieve", "3") is not None
 

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "scrutator.ingest_book_package/5 output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "package_id",
+    "namespace",
+    "chunks_indexed",
+    "objects_indexed",
+    "edges_indexed",
+    "unresolved_relations",
+    "doc_ids",
+    "verified",
+    "content_hashes",
+    "verified_paths"
+  ],
+  "properties": {
+    "status": { "enum": ["ok", "unverified", "failed"] },
+    "package_id": { "type": "string" },
+    "namespace": { "type": "string" },
+    "chunks_indexed": { "type": "integer", "minimum": 0 },
+    "objects_indexed": { "type": "integer", "minimum": 0 },
+    "edges_indexed": { "type": "integer", "minimum": 0 },
+    "unresolved_relations": { "type": "integer", "minimum": 0 },
+    "doc_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verified": { "type": "boolean" },
+    "content_hashes": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "verified_paths": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "reason": { "type": "string" }
+  }
+}

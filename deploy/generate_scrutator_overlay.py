@@ -59,9 +59,15 @@ PROGRAM_SPECS: tuple[tuple[str, str, str], ...] = (
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/2", "scrutator.ingest_book_package"),
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/3", "scrutator.ingest_book_package.r3"),
     ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/4", "scrutator.ingest_book_package.r4"),
+    ("scrutator.ingest_book_package", "programs/scrutator/scrutator.ingest_book_package/revisions/5", "scrutator.ingest_book_package.r5"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/2", "scrutator.hybrid_graph_retrieve"),
     ("scrutator.hybrid_graph_retrieve", "programs/scrutator/scrutator.hybrid_graph_retrieve/revisions/3", "scrutator.hybrid_graph_retrieve.r3"),
 )
+# Revisions whose package is a byte copy of custodium-programs in this repository (as mail.tick.open), keyed by seed
+# file stem. They are read from here and checked against the package's source closure.
+VENDORED_PACKAGES = {
+    "scrutator.ingest_book_package.r5": Path(__file__).resolve().parent / "programs/scrutator.ingest_book_package/5",
+}
 PROGRAM_DIRS: tuple[tuple[str, str], ...] = tuple((p, d) for p, d, _ in PROGRAM_SPECS)
 
 
@@ -1040,7 +1046,81 @@ def build_scrutator_operations(
             required_capabilities=[BOOKS_INGEST_CAPABILITY],
         ),
     ]
+    book_ingest = next(o for o in ops if o["operation_id"] == "scrutator.book_package.ingest")
+    ops.append(_counted_book_ingest_operation(book_ingest))
     return ops
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """The same schema, also accepting null."""
+    if "oneOf" in schema:
+        return {**schema, "oneOf": [*schema["oneOf"], {"type": "null"}]}
+    return {**schema, "type": [schema["type"], "null"]}
+
+
+def _accept_loader_fields(properties: dict[str, Any]) -> None:
+    """Widen the /3 input to the requests the book loader builds.
+
+    Null only where the service's model says Optional. page_end and relation properties are fields of that model.
+    text_language, relation_id, generation, kc2_admission and semantic_facets are NOT: the service ignores them.
+    """
+    manifest = properties["manifest"]["properties"]
+    for name in ("repository", "source_commit", "relative_path", "revision_id", "byte_digest",
+                 "semantic_content_digest", "generation_id", "semantics_status", "extraction_status",
+                 "quality_status", "package_status", "publishable_layers", "integrity_status"):
+        manifest[name] = _nullable(manifest[name])
+    reserved = {"not": {"enum": ["verified_caller", "ingest_call_key", "supplier_stated_by_sender"]}}
+    objects = properties["objects"]["items"]["properties"]
+    relations = properties["relations"]["items"]["properties"]
+    objects["metadata"] = {**objects["metadata"], "propertyNames": reserved}
+    for row, names in ((objects, ("page", "origin", "presented_as_author", "status", "qualifiers", "conditions", "facets")),
+                       (relations, ("page", "evidence", "origin", "presented_as_author", "status", "qualifiers",
+                                    "conditions", "facets"))):
+        for name in names:
+            row[name] = _nullable(row[name])
+        row["generation"] = {"type": "object", "maxProperties": 16,
+                             "additionalProperties": {"type": "string", "maxLength": 256}}
+        row["kc2_admission"] = {"type": "string", "maxLength": 128}
+    objects["page_end"] = {"type": ["integer", "null"], "minimum": 0}
+    objects["text_language"] = {"type": "string", "minLength": 1, "maxLength": 35}
+    objects["semantic_facets"] = {"type": "object", "maxProperties": 32}
+    relations["relation_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    relations["properties"] = {"type": "object", "propertyNames": reserved}
+
+
+def _counted_book_ingest_operation(book_ingest: dict[str, Any]) -> dict[str, Any]:
+    """scrutator.book_package.ingest plus chunker, expected_chunks and supplier, as a SECOND operation.
+
+    A program resolves an operation by its exact interface, so a new version of the old operation would leave
+    ingest_book_package r4 without one. The old operation stays byte for byte; the new one differs from it only in
+    these three inputs, the fields below that the book loader really sends, reserved names, its id, version,
+    interface and title.
+    """
+    op = copy.deepcopy(book_ingest)
+    op["operation_id"] = "scrutator.book_package.ingest_counted"
+    op["version"] = "1"
+    op["doc"]["title"] = "Ingest bounded book-package/2 batch with the sender's chunk count"
+    op["doc"]["purpose"] = (
+        "Ingest a bounded book-package/2 batch into arcanada-books-kb with the sender's optional chunker, chunk count "
+        "and supplier statement"
+    )
+    ex = op["exec"]
+    ex["implements"] = "scrutator.book_package.ingest/3"
+    schema = ex["input_schema"]
+    schema["properties"]["chunker"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    schema["properties"]["expected_chunks"] = {"type": "integer", "minimum": 0}
+    schema["properties"]["supplier"] = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        # "not" + search, because an anchored pattern would let a trailing newline past Python's "$".
+        "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"},
+        "description": "The sender's own statement of who supplied the book. Stored as a statement, never verified.",
+    }
+    schema["dependentRequired"] = {"chunker": ["expected_chunks"], "expected_chunks": ["chunker"]}
+    _accept_loader_fields(schema["properties"])
+    ex["adapter"]["config"]["body_fields"] += ["chunker", "expected_chunks", "supplier"]
+    return op
 
 
 def _v1_search_input_schema(v2_schema: dict[str, Any]) -> dict[str, Any]:
@@ -1144,6 +1224,16 @@ def build_scrutator_interfaces(operations: list[dict[str, Any]]) -> dict[str, di
                 "input_schema": op["exec"]["input_schema"],
                 "output_schema": op["exec"]["output_schema"],
             }
+        elif iid == "scrutator.book_package.ingest/3":
+            interfaces["scrutator.book_package.ingest.v3.json"] = {
+                "interface_id": iid,
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": op["exec"]["risk_class"],
+                "idempotency": op["exec"]["idempotency"],
+                "input_schema": op["exec"]["input_schema"],
+                "output_schema": op["exec"]["output_schema"],
+            }
         elif iid == "scrutator.chunks.list/3":
             interfaces[f"{op_id}.json"] = {
                 "interface_id": "scrutator.chunks.list/1",
@@ -1216,14 +1306,19 @@ def _load_library_program(
     *,
     file_stem: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    pkg_dir = programs_repo / rel_dir
+    stem = file_stem or program_id
+    pkg_dir = VENDORED_PACKAGES.get(stem, programs_repo / rel_dir)
     m_raw = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    if stem in VENDORED_PACKAGES:
+        for entry in m_raw["source_closure"]:
+            data = (pkg_dir / entry["path"]).read_bytes()
+            if len(data) != entry["bytes"] or _sha256_bytes(data) != entry["sha256"]:
+                raise ValueError(f"{pkg_dir / entry['path']} differs from the package's source closure")
     if m_raw.get("program_id") != program_id:
         raise ValueError(f"Expected program_id {program_id!r} in {pkg_dir}, got {m_raw.get('program_id')!r}")
     src_bytes = (pkg_dir / m_raw["entrypoint"]).read_bytes()
     in_schema = json.loads((pkg_dir / m_raw["input_schema"]).read_text(encoding="utf-8"))
     out_schema = json.loads((pkg_dir / m_raw["output_schema"]).read_text(encoding="utf-8"))
-    stem = file_stem or program_id
     seed_manifest = {
         "program_id": m_raw["program_id"],
         "revision": str(m_raw["revision"]),

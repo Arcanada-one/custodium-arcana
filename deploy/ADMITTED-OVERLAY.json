@@ -3,13 +3,13 @@
     "DEVIL-Arcana",
     "Custodium-Brain"
   ],
-  "announced_in": "PENDING-dual-co-ACK:3676d1f1+b2bc1fd6-enrol-ic+crm+games-mail-only:Custodium-Brain,DEVIL-Arcana",
+  "announced_in": "PENDING-dual-co-ACK:4019b568-ingest-counted:Custodium-Brain,DEVIL-Arcana",
   "files": {
     "oauth_pairs.json": "86415011a0391ee17319649b203609b781037d242a40f119c012c8b7e7524c83",
     "policy/POLICY-ADMISSION.json": "34ed5e7ac9be07a7d6ebc6be92e0b2b96c25709b8e951e90b4af5189327be124",
     "policy/prod-policy.json": "593d38c389e4cb9cec87d0592eac0f848e6fdc200b0e0cf835daba0ca0cbbf23",
     "secrets-map.json": "bacfd4f7a5ad95d9c26cf6c7c211c7e48c4a6ff126922c2f54f1c566730f4240",
-    "seed/SEED-MANIFEST.json": "6289c6a37521c68871410e6135ca03ff8c1313ce1df2e0f84292f6b60644e194"
+    "seed/SEED-MANIFEST.json": "a4a3e1b8d42ccabcd458a85fcfceb7448aa2dc612c21622ebc673fe7456ba91c"
   },
   "schema": "custodium.admitted-overlay/1"
 }
