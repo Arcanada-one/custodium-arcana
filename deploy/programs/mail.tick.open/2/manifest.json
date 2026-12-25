@@ -1,0 +1,89 @@
+{
+  "schema": "custodium.library-package/1",
+  "program_id": "mail.tick.open",
+  "revision": "2",
+  "semver": "0.2.0",
+  "title": "Mail tick, before judgement: unread direct letters, threads, card",
+  "purpose": "One bounded read for a mail tick: unread counts, unread direct letters (with a long backlog the newest direct ones) without marking them read, their threads, and the card with its newest comments. Cuts are flagged.",
+  "tags": [
+    "mail",
+    "mailbox",
+    "tick",
+    "card",
+    "read-only"
+  ],
+  "use_cases": [
+    "Start a mail tick in one call",
+    "Peek unread direct letters with their thread context",
+    "Read a card and its newest comments together with the mail"
+  ],
+  "runtime": {
+    "profile": "pure-step/1",
+    "abi": "step(input,state)"
+  },
+  "entrypoint": "step.js",
+  "source_closure": [
+    {
+      "path": "step.js",
+      "sha256": "bf034b53f3a40eacd111911c3210f03b18bd03c567adbcb3b85849f21bfd4daa",
+      "media_type": "text/javascript",
+      "bytes": 10037
+    },
+    {
+      "path": "input.schema.json",
+      "sha256": "bf1e5c56b8ec7096f91300b09027715ec13682899c0053e0f53831a91d1c8953",
+      "media_type": "application/schema+json",
+      "bytes": 1354
+    },
+    {
+      "path": "output.schema.json",
+      "sha256": "a79094633094dbd40eca9bbb9a163000a0eadbc244fe76715b2c6cb78c7fc907",
+      "media_type": "application/schema+json",
+      "bytes": 7041
+    }
+  ],
+  "input_schema": "input.schema.json",
+  "output_schema": "output.schema.json",
+  "dependencies": [
+    {
+      "kind": "interface",
+      "ref": "mail.mailbox.unread_count/1"
+    },
+    {
+      "kind": "interface",
+      "ref": "mail.mailbox.peek_direct/1"
+    },
+    {
+      "kind": "interface",
+      "ref": "mail.mailbox.get_history/1"
+    },
+    {
+      "kind": "interface",
+      "ref": "mail.mailbox.get_thread/1"
+    },
+    {
+      "kind": "interface",
+      "ref": "muneral.task.get/1"
+    },
+    {
+      "kind": "interface",
+      "ref": "muneral.task.comments.list/1"
+    }
+  ],
+  "effects": {
+    "max_risk_class": "read",
+    "kinds": [
+      "read"
+    ]
+  },
+  "budgets": {
+    "max_calls": 15,
+    "wall_time_ms": 60000,
+    "memory_mib": 64,
+    "max_output_bytes": 524288
+  },
+  "provenance": {
+    "authoring_basis": "generated-reviewed",
+    "license": "MIT"
+  }
+}

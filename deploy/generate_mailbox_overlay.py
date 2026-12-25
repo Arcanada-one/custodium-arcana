@@ -43,6 +43,18 @@ DEFAULT_PAGES_ADMITTED_BY = (
     "DEVIL-Arcana m3-stage-a-review-20261214 addendum 23:10Z (collective-mailbox babd2bbd54)"
 )
 
+# The read program mail.tick.open: its package (byte copy of custodium-programs) and the operations it calls, each
+# bound to the interface "<operation id>/1". Only the primary cards are bound; tenant cards do not change.
+TICK_PROGRAM = "mail.tick.open"
+TICK_PACKAGE_DIR = Path(__file__).resolve().parent / "programs" / TICK_PROGRAM / "2"
+TICK_MAIL_OPERATIONS = (
+    "mail.mailbox.get_history",
+    "mail.mailbox.get_thread",
+    "mail.mailbox.peek_direct",
+    "mail.mailbox.unread_count",
+)
+TICK_MUNERAL_OPERATIONS = ("muneral.task.comments.list", "muneral.task.get")
+
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SAFE_PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _VALID_EFFECTS = frozenset({"read", "write_reversible", "write_irreversible"})
@@ -1313,6 +1325,67 @@ def build_mailbox_operations(callers: dict[str, dict[str, Any]], base_url: str) 
     return ops
 
 
+def bind_tick_operations(operations: list[dict[str, Any]], names: tuple[str, ...]) -> None:
+    """Set ``implements`` on the named operations and give each a new version; refuse a second binding."""
+    todo = {op["operation_id"]: op for op in operations if op["operation_id"] in names}
+    if set(todo) != set(names):
+        raise ValueError(f"operations to bind are missing: {sorted(set(names) - set(todo))}")
+    for oid, op in todo.items():
+        if "implements" in op["exec"]:
+            raise ValueError(f"{oid} already implements {op['exec']['implements']}")
+        op["exec"]["implements"] = f"{oid}/1"
+        op["version"] = str(int(op["version"]) + 1)
+
+
+def tick_interfaces(cards: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+    """Derive the six interfaces from the bound operations of *cards*; None when no Muneral operation is bound.
+
+    The four signature fields are taken from the operation itself, so they are equal by construction."""
+    found: dict[str, dict[str, Any]] = {}
+    for card in cards:
+        for op in card["operations"]:
+            oid, ex = op["operation_id"], op["exec"]
+            if oid not in TICK_MAIL_OPERATIONS + TICK_MUNERAL_OPERATIONS or ex.get("implements") != f"{oid}/1":
+                continue
+            if oid in found:
+                raise ValueError(f"two bound operations named {oid}")
+            found[oid] = {
+                "interface_id": ex["implements"],
+                "title": op["doc"]["title"],
+                "purpose": op["doc"]["purpose"],
+                "risk_class": ex["risk_class"],
+                "idempotency": ex["idempotency"],
+                "input_schema": ex["input_schema"],
+                "output_schema": ex["output_schema"],
+            }
+    if not any(oid in found for oid in TICK_MUNERAL_OPERATIONS):
+        return None
+    missing = sorted(set(TICK_MAIL_OPERATIONS + TICK_MUNERAL_OPERATIONS) - set(found))
+    if missing:
+        raise ValueError(f"{TICK_PROGRAM} needs all six operations bound; missing {missing}")
+    return dict(sorted(found.items()))
+
+
+def tick_program(package_dir: Path = TICK_PACKAGE_DIR) -> tuple[dict[str, Any], bytes]:
+    """The seed manifest and source of the program, after checking every file against the package's source closure."""
+    record = json.loads((package_dir / "manifest.json").read_bytes())
+    files: dict[str, bytes] = {}
+    for entry in record["source_closure"]:
+        data = (package_dir / entry["path"]).read_bytes()
+        if len(data) != entry["bytes"] or _sha256_bytes(data) != entry["sha256"]:
+            raise ValueError(f"{package_dir / entry['path']} differs from the package's source closure")
+        files[entry["path"]] = data
+    # the same projection as custodium.library_import.project, plus the seed's source_file
+    manifest = {k: record[k] for k in ("program_id", "revision", "title", "purpose", "tags", "use_cases")}
+    manifest["requires"] = [d["ref"] for d in record["dependencies"]]
+    manifest["max_risk_class"] = record["effects"]["max_risk_class"]
+    manifest["limits"] = dict(record["budgets"])
+    for key in ("input_schema", "output_schema"):
+        manifest[key] = json.loads(files[record[key]])
+    manifest["source_file"] = f"{TICK_PROGRAM}.js"
+    return manifest, files[record["entrypoint"]]
+
+
 def _validate_roster(doc: Any, *, required_project: str = "collective-mailbox") -> dict[str, Any]:
     if not isinstance(doc, dict) or doc.get("schema") != ROSTER_SCHEMA:
         raise ValueError(f"roster must be a JSON object with schema {ROSTER_SCHEMA!r}")
@@ -1353,6 +1426,11 @@ def _validate_roster(doc: Any, *, required_project: str = "collective-mailbox") 
                 raise ValueError(f"role #{idx}: invalid project {proj_id!r}")
             if not isinstance(effects, list) or not effects or any(e not in _VALID_EFFECTS for e in effects):
                 raise ValueError(f"role #{idx}: invalid effects for {proj_id!r}")
+        programs = role.get("programs", [])
+        if not isinstance(programs, list) or any(p != TICK_PROGRAM for p in programs):
+            raise ValueError(f"role #{idx}: programs may list only {TICK_PROGRAM!r}")
+        if programs and "read" not in projects.get("collective-mailbox", []):
+            raise ValueError(f"role #{idx}: a program grant needs read on 'collective-mailbox'")
         for bucket, value, label in (
             (seen_principals, principal, "principal"),
             (seen_identities, identity, "identity"),
@@ -1633,6 +1711,8 @@ def generate_overlay(
         if not isinstance(er_pid, str) or not er_pid.strip():
             raise ValueError(f"extra roster {er_path} requires non-empty project_id")
         extra_rosters.append(_validate_roster(er_raw, required_project=er_pid))
+        if any(r.get("programs") for r in er_raw["roles"]):
+            raise ValueError(f"extra roster {er_path}: a tenant role gets no program grant")
     if extra_rosters:
         reg_projects: set[str] = {"collective-mailbox"}
         if pages_seed_path and pages_seed_path.exists():
@@ -1682,6 +1762,8 @@ def generate_overlay(
         actors_map[role["principal"]] = {
             "projects": {proj: list(effects) for proj, effects in sorted(role["projects"].items())}
         }
+        if role.get("programs"):
+            actors_map[role["principal"]]["programs"] = sorted(set(role["programs"]))
     for er in extra_rosters:
         for role in sorted(er["roles"], key=lambda r: r["principal"]):
             pr = role["principal"]
@@ -1758,6 +1840,7 @@ def generate_overlay(
         "owner_route": "arcanada/Custodium-Brain",
         "operations": build_mailbox_operations(callers, base_url),
     }
+    bind_tick_operations(card["operations"], TICK_MAIL_OPERATIONS)
     if previous_seed_path is not None:
         if not previous_seed_path.exists():
             raise FileNotFoundError(f"previous seed file not found: {previous_seed_path}")
@@ -1828,6 +1911,7 @@ def generate_overlay(
             }
         )
 
+    tick_cards = [card]
     used_seed_pids: set[str] = {card["project_id"]}
     if pages_dst.exists():
         used_seed_pids.add("pages-arcana")
@@ -1840,7 +1924,8 @@ def generate_overlay(
     extra_seed_shas: dict[str, str] = {}
     extra_admitted = extra_seed_admitted_by or mailbox_admitted_by
     for es_path in (extra_seed_paths or []):
-        es_pid, es_bytes, _es_doc = _load_extra_seed(es_path, forbidden_secret_refs=roster_secret_refs)
+        es_pid, es_bytes, es_doc = _load_extra_seed(es_path, forbidden_secret_refs=roster_secret_refs)
+        tick_cards.append(es_doc)
         if es_pid in used_seed_pids:
             raise ValueError(f"duplicate or colliding extra seed project_id {es_pid!r}")
         used_seed_pids.add(es_pid)
@@ -1855,6 +1940,21 @@ def generate_overlay(
                 "admitted_by": extra_admitted,
             }
         )
+
+    # The program and its six interfaces enter the seed only together with a bound Muneral card (--extra-seed).
+    interfaces = tick_interfaces(tick_cards)
+    if interfaces is None and any(role.get("programs") for role in roles_sorted):
+        raise ValueError(f"a role is granted {TICK_PROGRAM} but no bound Muneral card was passed with --extra-seed")
+    if interfaces is not None:
+        manifest, source = tick_program()
+        files = {f"interfaces/{oid}.json": (json.dumps(body, indent=2) + "\n").encode("utf-8")
+                 for oid, body in interfaces.items()}
+        files[f"programs/{TICK_PROGRAM}.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        files[f"programs/{TICK_PROGRAM}.js"] = source
+        for rel, raw in files.items():
+            (out_dir / "seed" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out_dir / "seed" / rel).write_bytes(raw)
+            manifest_entries.append({"path": rel, "sha256": _sha256_bytes(raw), "admitted_by": mailbox_admitted_by})
 
     seed_manifest = {"schema": "custodium.seed/1", "entries": manifest_entries}
     seed_manifest_bytes = (json.dumps(seed_manifest, indent=2) + "\n").encode("utf-8")

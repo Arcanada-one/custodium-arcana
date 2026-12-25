@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "projects/collective-mailbox.json",
-      "sha256": "611dee775116a07409b860a38df87b581ac0b6b61745bc9d04f920d8d6a11b34",
+      "sha256": "9a9201c63b835e97970e0dfc19e1bcec58534bab470efb8262d8b576343f1f95",
       "admitted_by": "DEVIL-Arcana m3-stage-a-review-20261214 addendum 22:25Z (collective-mailbox 8ccd97c511); Mail M3 25-op catalog (Pax-Arcana #13901); profiles without webhook settings (whoami 6, list_agents 5, update_profile 3), asked for in DEVIL-Arcana #20405, #20503"
     },
     {

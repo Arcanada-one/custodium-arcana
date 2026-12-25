@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 ROSTER_SCHEMA = "custodium.muneral-roster/1"
+# Bound to "<operation id>/1" on the primary card, for the read program mail.tick.open.
+TICK_OPERATIONS = ("muneral.task.comments.list", "muneral.task.get")
 DEFAULT_MUNERAL_BASE_URL = "https://api.muneral.com"
 UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 _UUID_RE = re.compile(UUID_PATTERN)
@@ -709,6 +711,11 @@ def generate_muneral_bundle(
             pinned_workspace_id=roster_doc["workspace_id"] if is_tenant else None,
             pinned_project_id=roster_doc["pinned_project_id"] if is_tenant else None,
         )
+        if not is_tenant:
+            for op in ops:
+                if op["operation_id"] in TICK_OPERATIONS:
+                    op["exec"]["implements"] = f"{op['operation_id']}/1"
+                    op["version"] = str(int(op["version"]) + 1)
         card = {
             "schema_version": "custodium.project/1",
             "namespace": ns,

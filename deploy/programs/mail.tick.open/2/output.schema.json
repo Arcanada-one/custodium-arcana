@@ -1,0 +1,352 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "enum": [
+        "ok",
+        "failed"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 240
+    },
+    "marks_read": {
+      "const": false
+    },
+    "agent": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "unread": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "direct": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "broadcast": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mentions": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "total",
+        "direct",
+        "broadcast",
+        "mentions"
+      ]
+    },
+    "letters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "in_reply_to": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "body_cut": {
+            "type": "boolean"
+          },
+          "body_chars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "answered": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "from",
+          "to",
+          "channel",
+          "kind",
+          "thread_id",
+          "in_reply_to",
+          "created_at",
+          "body",
+          "body_cut",
+          "body_chars",
+          "answered"
+        ]
+      },
+      "maxItems": 50
+    },
+    "letters_source": {
+      "enum": [
+        "unread",
+        "newest_direct"
+      ]
+    },
+    "letters_not_shown": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "threads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "thread_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "letter_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maxItems": 50
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "from": {
+                  "type": "string"
+                },
+                "in_reply_to": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "body": {
+                  "type": "string",
+                  "maxLength": 4000
+                },
+                "body_cut": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "from",
+                "in_reply_to",
+                "body",
+                "body_cut"
+              ]
+            },
+            "maxItems": 12
+          },
+          "messages_total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "messages_omitted": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "thread_id",
+          "letter_ids",
+          "messages",
+          "messages_total",
+          "messages_omitted"
+        ]
+      },
+      "maxItems": 10
+    },
+    "threads_omitted": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "maxItems": 50
+    },
+    "card": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "maxLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4000
+        },
+        "description_cut": {
+          "type": "boolean"
+        },
+        "execution_epoch": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "task_id",
+        "title",
+        "status",
+        "description",
+        "description_cut",
+        "execution_epoch"
+      ]
+    },
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "actor_type": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "body_cut": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "at",
+          "actor_type",
+          "body",
+          "body_cut"
+        ]
+      },
+      "maxItems": 20
+    },
+    "comments_total": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "cut": {
+      "type": "boolean"
+    },
+    "cuts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 40
+      },
+      "maxItems": 8
+    }
+  },
+  "required": [
+    "status",
+    "marks_read"
+  ],
+  "if": {
+    "properties": {
+      "status": {
+        "const": "ok"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "agent",
+      "unread",
+      "letters",
+      "letters_source",
+      "letters_not_shown",
+      "threads",
+      "threads_omitted",
+      "card",
+      "comments",
+      "comments_total",
+      "cut",
+      "cuts"
+    ]
+  },
+  "else": {
+    "required": [
+      "reason"
+    ]
+  }
+}

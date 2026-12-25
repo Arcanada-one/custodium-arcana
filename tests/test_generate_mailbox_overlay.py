@@ -341,8 +341,7 @@ def test_bump25_upgrades_from_live_v4_v3_v1_catalog_with_added_role(tmp_path):
     by_id = {op["operation_id"]: op for op in new_card["operations"]}
     assert len(by_id) == 25
     v4_ops = {
-        "mail.mailbox.peek_new", "mail.mailbox.get_history", "mail.mailbox.get_thread",
-        "mail.mailbox.list_channels", "mail.mailbox.list_tasks",
+        "mail.mailbox.peek_new", "mail.mailbox.list_channels", "mail.mailbox.list_tasks",
         "mail.mailbox.read_new", "mail.mailbox.send_message", "mail.mailbox.create_task",
         "mail.mailbox.claim_task", "mail.mailbox.complete_task",
     }
@@ -353,6 +352,10 @@ def test_bump25_upgrades_from_live_v4_v3_v1_catalog_with_added_role(tmp_path):
             assert op["version"] == "5"
         elif oid in v4_ops:
             assert op["version"] == "4"
+        elif oid in ("mail.mailbox.get_history", "mail.mailbox.get_thread"):
+            assert op["version"] == "5"  # bound to an interface for mail.tick.open
+        elif oid in ("mail.mailbox.peek_direct", "mail.mailbox.unread_count"):
+            assert op["version"] == "3"  # bound to an interface for mail.tick.open
         elif oid == "mail.mailbox.update_profile":
             assert op["version"] == "3"
         else:

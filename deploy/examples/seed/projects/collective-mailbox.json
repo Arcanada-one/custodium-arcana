@@ -399,7 +399,7 @@
     },
     {
       "operation_id": "mail.mailbox.get_history",
-      "version": "4",
+      "version": "5",
       "doc": {
         "title": "Get Collective Mailbox message history",
         "purpose": "Read message history with optional channel, direct, mention, sent, and peer filters",
@@ -616,12 +616,13 @@
               "with_agent": "with_agent"
             }
           }
-        }
+        },
+        "implements": "mail.mailbox.get_history/1"
       }
     },
     {
       "operation_id": "mail.mailbox.get_thread",
-      "version": "4",
+      "version": "5",
       "doc": {
         "title": "Get Collective Mailbox message thread",
         "purpose": "Read a complete message thread by any message id in that thread",
@@ -818,7 +819,8 @@
               }
             }
           }
-        }
+        },
+        "implements": "mail.mailbox.get_thread/1"
       }
     },
     {
@@ -3840,7 +3842,7 @@
     },
     {
       "operation_id": "mail.mailbox.unread_count",
-      "version": "2",
+      "version": "3",
       "doc": {
         "title": "Get Collective Mailbox unread counts",
         "purpose": "Return unread totals broken down by direct, broadcast, mentions, and channel",
@@ -4026,7 +4028,8 @@
               "channel": "channel"
             }
           }
-        }
+        },
+        "implements": "mail.mailbox.unread_count/1"
       }
     },
     {
@@ -4946,7 +4949,7 @@
     },
     {
       "operation_id": "mail.mailbox.peek_direct",
-      "version": "2",
+      "version": "3",
       "doc": {
         "title": "Peek unread direct Collective Mailbox messages",
         "purpose": "Zero-noise unread DM check without advancing read cursors",
@@ -5162,7 +5165,8 @@
               "direct_only": "true"
             }
           }
-        }
+        },
+        "implements": "mail.mailbox.peek_direct/1"
       }
     }
   ]

@@ -574,7 +574,7 @@ def test_muneral_v046_exact_head_contract_fixes(tmp_path) -> None:
     assert dep["exec"]["input_schema"]["required"] == ["task_id", "toTaskId", "type"]
 
     cmts = by_id["muneral.task.comments.list"]
-    assert cmts["version"] == "2"
+    assert cmts["version"] == "3"
     assert cmts["exec"]["adapter"]["config"]["query"] == {"page": "page", "limit": "limit"}
     assert cmts["exec"]["input_schema"]["properties"]["page"] == {"type": "integer", "minimum": 1}
     assert cmts["exec"]["input_schema"]["properties"]["limit"] == {"type": "integer", "minimum": 1, "maximum": 100}
@@ -618,7 +618,7 @@ def test_muneral_v046_exact_head_contract_fixes(tmp_path) -> None:
     reg = cat.register_project(card)
     assert any(c.get("kind") for c in reg.get("changes", []))
     assert cat.operation("arcanada-muneral", "muneral.task.dependency.add")["version"] == "2"
-    assert cat.operation("arcanada-muneral", "muneral.task.comments.list")["version"] == "2"
+    assert cat.operation("arcanada-muneral", "muneral.task.comments.list")["version"] == "3"
     assert cat.operation("arcanada-muneral", "muneral.task.update_status")["version"] == "2"
 
 
